@@ -1251,6 +1251,126 @@ final class RbacLawsSuite extends ScalaCheckSuite {
     assert(!subject.matches("team-platform"))
   }
 
+  test("ResourceAccess.anyNamedSet and connectorSet match varargs factories including parent fallback") {
+    assertEquals(
+      ResourceAccess.anyNamedSet(Resource.Topic, Set(Action.TopicCreate, Action.TopicEdit)),
+      ResourceAccess.anyNamed(Resource.Topic, Action.TopicCreate, Action.TopicEdit)
+    )
+    assertEquals(
+      ResourceAccess.anyNamedSet(Resource.Connector, Set(Action.ConnectorEdit, Action.ConnectorOperate)),
+      ResourceAccess.anyNamed(Resource.Connector, Action.ConnectorEdit, Action.ConnectorOperate)
+    )
+    assertEquals(
+      ResourceAccess.connectorSet("payments", "sink", Set(Action.ConnectorEdit, Action.ConnectorOperate)),
+      ResourceAccess.connector("payments", "sink", Action.ConnectorEdit, Action.ConnectorOperate)
+    )
+    assertEquals(
+      ResourceAccess.connectorSet("payments", "sink", Set.empty),
+      ResourceAccess.connector("payments", "sink")
+    )
+  }
+
+  test("RbacPolicy.held caches the single-role list without per-call allocation") {
+    val policy = RbacPolicy(List(readers, editors), None)
+    val query = Set(RoleName.unsafe("editors"))
+    val first = policy.held(query)
+    val second = policy.held(query)
+    assertEquals(first, List(editors))
+    assert(first eq second, "single-role held lookup must return the cached List[Role]")
+  }
+
+  test("empty-permission held role falls back to defaultRole while cross-resource held role does not") {
+    val default = DefaultRole(
+      List(
+        RbacPolicy.permission(Resource.Topic, Some(orders), Set(Action.TopicView)),
+        RbacPolicy.permission(Resource.ConsumerGroup, Some(compile("cg-.*")), Set(Action.ConsumerGroupView))
+      )
+    )
+    val emptyRole = Role(RoleName.unsafe("empty"), Set(Cluster), Nil, Nil)
+    val groupOnlyRole = Role(
+      RoleName.unsafe("group-only"),
+      Set(Cluster),
+      Nil,
+      List(
+        RbacPolicy.permission(Resource.ConsumerGroup, Some(compile("cg-1")), Set(Action.ConsumerGroupView))
+      )
+    )
+    val policy = RbacPolicy(List(emptyRole, groupOnlyRole), Some(default))
+
+    // Held role on cluster with zero permissions falls back to defaultRole.
+    assertEquals(
+      Rbac.decide(policy, user(RoleName.unsafe("empty")), Writable, viewing("orders")),
+      Decision.Allowed
+    )
+    assertEquals(
+      Rbac.visible(
+        policy,
+        user(RoleName.unsafe("empty")),
+        Writable,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicView
+      )(
+        List("orders", "payments")
+      )(identity),
+      List("orders")
+    )
+
+    // Held role on cluster granting a different resource suppresses defaultRole for Topic too.
+    assertEquals(
+      Rbac.decide(policy, user(RoleName.unsafe("group-only")), Writable, viewing("orders")),
+      Decision.Denied(DenialReason.MissingActions(Resource.Topic, Some("orders"), Set(Action.TopicView)))
+    )
+    assertEquals(
+      Rbac.visible(
+        policy,
+        user(RoleName.unsafe("group-only")),
+        Writable,
+        Some(Cluster),
+        Resource.Topic,
+        Action.TopicView
+      )(List("orders", "payments"))(identity),
+      Nil
+    )
+  }
+
+  test("overlapping roles with duplicate patterns deduplicate cleanly in visible and visibilityPredicate") {
+    val roleA = Role(
+      RoleName.unsafe("a"),
+      Set(Cluster),
+      Nil,
+      List(
+        RbacPolicy.permission(Resource.Topic, Some(compile("orders.*")), Set(Action.TopicView)),
+        RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectView)),
+        RbacPolicy.permission(Resource.Connector, Some(compile("payments/sink")), Set(Action.ConnectorView))
+      )
+    )
+    val roleB = Role(
+      RoleName.unsafe("b"),
+      Set(Cluster),
+      Nil,
+      List(
+        RbacPolicy.permission(Resource.Topic, Some(compile("orders.*")), Set(Action.TopicView)),
+        RbacPolicy.permission(Resource.Connect, Some(compile("payments")), Set(Action.ConnectView)),
+        RbacPolicy.permission(Resource.Connector, Some(compile("payments/sink")), Set(Action.ConnectorView))
+      )
+    )
+    val policy = RbacPolicy(List(roleA, roleB), None)
+    val p = user(RoleName.unsafe("a"), RoleName.unsafe("b"))
+
+    assertEquals(
+      Rbac.visible(policy, p, Writable, Some(Cluster), Resource.Topic, Action.TopicView)(
+        List("orders", "orders-dlq", "other")
+      )(identity),
+      List("orders", "orders-dlq")
+    )
+    val pred =
+      Rbac.visibilityPredicate(policy, p, Writable, Some(Cluster), Resource.Connector, Action.ConnectorView)
+    assert(pred("payments/sink"))
+    assert(pred("payments/other"))
+    assert(!pred("analytics/sink"))
+  }
+
   // -- Fixtures -------------------------------------------------------------------------------------
 
   private def compile(raw: String): ResourcePattern =

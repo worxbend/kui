@@ -85,6 +85,40 @@ final class ClusterProfileSuite extends KuiSuite {
     }
   }
 
+  test("rejectsPrefixedReservedPropertyKeysAndBootstrapControllers") {
+    val forbidden = List(
+      "producer.override.sasl.jaas.config",
+      "listener.name.sasl_ssl.sasl.jaas.config",
+      "admin.override.security.protocol",
+      "consumer.override.bootstrap.servers",
+      "producer.override.client.id",
+      "admin.override.sasl.mechanism",
+      "bootstrap.controllers",
+      "admin.override.bootstrap.controllers",
+      " PRODUCER.OVERRIDE.SASL.JAAS.CONFIG "
+    )
+
+    forbidden.foreach { key =>
+      val result = build(properties = ClientProperties((key, PropertyValue.Plain("x"))))
+      assertEquals(fieldsOf(result), List("properties"), s"'$key' must be refused")
+    }
+  }
+
+  test("rejectsPostTrimDuplicatePropertyKeys") {
+    val colliding = ClientProperties.fromRaw(
+      Map(
+        "metadata.max.age.ms" -> "1000",
+        " metadata.max.age.ms " -> "2000"
+      )
+    )
+    val result = build(properties = colliding)
+    val restrictions = result.left.toOption.toList.flatMap(_.details.flatMap(_.restrictions))
+
+    assertEquals(fieldsOf(result), List("properties"))
+    assert(restrictions.exists(_.contains("metadata.max.age.ms")), restrictions.toString)
+    assert(restrictions.exists(_.contains("more than once")), restrictions.toString)
+  }
+
   test("acceptsANonReservedPropertyKey") {
     assert(build(properties = ClientProperties(("reconnect.backoff.ms", PropertyValue.Plain("100")))).isRight)
   }

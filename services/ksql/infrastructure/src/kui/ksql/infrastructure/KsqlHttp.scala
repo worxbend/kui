@@ -133,6 +133,10 @@ final class KsqlHttp[F[_]: Async](
                 .body(payloadFor(statement.canonical))
                 .contentType(MediaType)
                 .header("Accept", MediaType)
+                // Push queries may stop reading before HTTP chunk EOF (on QueryFrame.Ended, in-stream
+                // error, or downstream close); forbid keep-alive reuse so a half-read chunked socket is
+                // always shut down rather than recycled into the streaming pool.
+                .header("Connection", "close")
                 .followRedirects(false)
                 .readTimeout(Duration.Inf)
                 .response(streamResponseAs(channel))
@@ -160,8 +164,12 @@ final class KsqlHttp[F[_]: Async](
               case Right(line) => frameOf(line)
             }
             .unNone
-            .takeThrough(_.isRight)
-            .evalMap(frame => channel.send(frame).void)
+            .takeThrough {
+              case Right(_: QueryFrame.Ended) | Left(_) => false
+              case Right(_) => true
+            }
+            .evalMap(channel.send)
+            .takeWhile(_.isRight)
             .compile
             .drain
             .as(none[String])
@@ -200,7 +208,7 @@ final class KsqlHttp[F[_]: Async](
 
     Stream
       .resource(
-        Resource.make(Async[F].unit)(_ => channel.close.void) *> pump.background
+        pump.background *> Resource.onFinalize(channel.close.void)
       )
       .flatMap(_ => channel.stream)
       .interruptAfter(streamTimeout)

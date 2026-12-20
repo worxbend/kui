@@ -105,6 +105,11 @@ object SessionMiddleware {
     case Absent, Retired
   }
 
+  private[auth] val PerIpSessionLimit: Int = 30
+  private[auth] val GlobalSessionLimit: Int = 600
+  private[auth] val SessionLimitWindow: FiniteDuration = 1.minute
+  private[auth] val GlobalSessionKey: String = "all"
+
   /** The three interceptors, in the order `GatewayWiring` installs them. */
   def interceptors[F[_]: Sync](
       store: SessionStore[F],
@@ -114,21 +119,21 @@ object SessionMiddleware {
       authenticationRequired: Boolean = false,
       trustedProxies: Set[String] = Set.empty,
       creationLimiter: Option[EdgeRateLimiter[F]] = None
-  ): List[Interceptor[F]] = {
-    val baseSegments = BasePath.segments(basePath)
-    List(
-      attachInterceptor[F](
-        store,
-        baseSegments,
-        creationLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
-        trustedProxies
-      ),
-      CsrfInterceptor[F](logger, baseSegments, authenticationRequired),
-      stampCookieInterceptor[F](basePath, baseSegments, secureCookies, authenticationRequired)
+  ): List[Interceptor[F]] =
+    interceptorsWithLimiters[F](
+      store = store,
+      logger = logger,
+      basePath = basePath,
+      secureCookies = secureCookies,
+      authenticationRequired = authenticationRequired,
+      trustedProxies = trustedProxies,
+      perIpLimiter = creationLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
+      globalLimiter = EdgeRateLimiter.unsafe[F](maxEntries = 1)
     )
-  }
 
-  /** Pure `F`-allocated variant owning a bounded [[EdgeRateLimiter]] for anonymous session creation. */
+  /** Pure `F`-allocated variant owning isolated per-IP and global [[EdgeRateLimiter]] instances for anonymous
+    * session creation.
+    */
   def makeInterceptors[F[_]: Sync](
       store: SessionStore[F],
       logger: StructuredLogger[F],
@@ -137,19 +142,47 @@ object SessionMiddleware {
       authenticationRequired: Boolean = false,
       trustedProxies: Set[String] = Set.empty
   ): F[List[Interceptor[F]]] =
-    EdgeRateLimiter
-      .make[F]()
-      .map(limiter =>
-        interceptors[F](
-          store,
-          logger,
-          basePath,
-          secureCookies,
-          authenticationRequired,
-          trustedProxies,
-          Some(limiter)
+    (EdgeRateLimiter.make[F](), EdgeRateLimiter.make[F](maxEntries = 1)).mapN {
+      (perIpLimiter, globalLimiter) =>
+        interceptorsWithLimiters[F](
+          store = store,
+          logger = logger,
+          basePath = basePath,
+          secureCookies = secureCookies,
+          authenticationRequired = authenticationRequired,
+          trustedProxies = trustedProxies,
+          perIpLimiter = perIpLimiter,
+          globalLimiter = globalLimiter
         )
-      )
+    }
+
+  private[auth] def interceptorsWithLimiters[F[_]: Sync](
+      store: SessionStore[F],
+      logger: StructuredLogger[F],
+      basePath: String,
+      secureCookies: Boolean,
+      authenticationRequired: Boolean = false,
+      trustedProxies: Set[String] = Set.empty,
+      perIpLimiter: EdgeRateLimiter[F],
+      globalLimiter: EdgeRateLimiter[F],
+      perIpLimit: Int = PerIpSessionLimit,
+      globalLimit: Int = GlobalSessionLimit
+  ): List[Interceptor[F]] = {
+    val baseSegments = BasePath.segments(basePath)
+    List(
+      attachInterceptor[F](
+        store,
+        baseSegments,
+        perIpLimiter,
+        globalLimiter,
+        trustedProxies,
+        perIpLimit,
+        globalLimit
+      ),
+      CsrfInterceptor[F](logger, baseSegments, authenticationRequired),
+      stampCookieInterceptor[F](basePath, baseSegments, secureCookies, authenticationRequired)
+    )
+  }
 
   /** The session this request should carry, if it should carry one at all.
     *
@@ -356,11 +389,38 @@ object SessionMiddleware {
   // 1. Attach a session, ahead of any endpoint's own input decoding.
   // -----------------------------------------------------------------------------------------------
 
+  private[auth] def acquireSessionBudget[F[_]: Sync](
+      clientBucket: => String,
+      perIpLimiter: EdgeRateLimiter[F],
+      globalLimiter: EdgeRateLimiter[F],
+      perIpLimit: Int = PerIpSessionLimit,
+      globalLimit: Int = GlobalSessionLimit
+  ): F[Option[FiniteDuration]] =
+    Sync[F].defer {
+      // 1. Read-only global check first: once the global cap is exhausted under a distributed flood,
+      // unseen IPs fail immediately without populating per-IP table slots.
+      globalLimiter.retryAfterIfExhausted(GlobalSessionKey, globalLimit).flatMap {
+        case denied @ Some(_) => denied.pure[F]
+        case None =>
+          // 2. Spend per-IP budget before global so one abusive IP cannot drain everyone else's allowance.
+          perIpLimiter.tryAcquireWithRetryAfter(clientBucket, perIpLimit, SessionLimitWindow).flatMap {
+            case denied @ Some(_) => denied.pure[F]
+            case None =>
+              // 3. Spend one global token from the isolated single-key limiter so per-IP table capacity
+              // can never starve "all" on window rollover.
+              globalLimiter.tryAcquireWithRetryAfter(GlobalSessionKey, globalLimit, SessionLimitWindow)
+          }
+      }
+    }
+
   private def attachInterceptor[F[_]: Sync](
       store: SessionStore[F],
       baseSegments: List[String],
-      creation: EdgeRateLimiter[F],
-      trustedProxies: Set[String]
+      perIpLimiter: EdgeRateLimiter[F],
+      globalLimiter: EdgeRateLimiter[F],
+      trustedProxies: Set[String],
+      perIpLimit: Int,
+      globalLimit: Int
   ): RequestInterceptor[F] = {
     val canonicalProxies = ClientAddress.canonicalize(trustedProxies)
     RequestInterceptor.transformServerRequest[F] { request =>
@@ -373,19 +433,13 @@ object SessionMiddleware {
           now,
           () =>
             // Deferred so ClientAddress.bucketOfCanonical runs only when actually minting a new session.
-            // A sender already blocked by its own budget must not spend everybody else's allowance.
-            Sync[F].defer {
-              creation
-                .tryAcquireWithRetryAfter(
-                  ClientAddress.bucketOfCanonical(request, canonicalProxies),
-                  30,
-                  1.minute
-                )
-                .flatMap {
-                  case denied @ Some(_) => denied.pure[F]
-                  case None => creation.tryAcquireWithRetryAfter("all", 600, 1.minute)
-                }
-            }
+            acquireSessionBudget[F](
+              ClientAddress.bucketOfCanonical(request, canonicalProxies),
+              perIpLimiter,
+              globalLimiter,
+              perIpLimit,
+              globalLimit
+            )
         )
       } yield session match {
         case active @ Resolution.Active(resolved) =>

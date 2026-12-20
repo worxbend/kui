@@ -4,10 +4,16 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
+import cats.syntax.all.*
+import io.circe.parser.decode
+import sttp.client4.{asStringAlways, basicRequest}
+import sttp.model.Uri
 
 import kui.cluster.api.ClusterApi
 import kui.cluster.application.{CapabilityReport, CapabilityReportUseCase}
-import kui.contracts.capability.CapabilityKey
+import kui.contracts.capability.{CapabilityKey, CapabilitySnapshot}
+import kui.contracts.health.ReadinessReport
 import kui.gateway.application.capability.{
   CapabilityRegistry,
   CapabilitySignals,
@@ -15,6 +21,7 @@ import kui.gateway.application.capability.{
   RegistryConfig
 }
 import kui.gateway.application.client.{ServiceClient, ServiceClients}
+import kui.gateway.contract.dto.AppInfo
 import kui.http.health.ReadinessCheck
 import kui.http.principal.PrincipalVerification
 import kui.kernel.error.InfrastructureError
@@ -133,8 +140,11 @@ final class FaultIsolationSuite extends KuiIOSuite {
   }
 
   test("anInfrastructureErrorFromAnInProcessUseCaseMarksTheCapabilityUnavailable") {
-    registryOver(clusterService(healthy = false)).use { registry =>
-      settledStatusOf(registry, "unavailable").map(status =>
+    TestControl
+      .executeEmbed(
+        registryOver(clusterService(healthy = false)).use(settledStatusOf(_, "unavailable"))
+      )
+      .map(status =>
         assertEquals(
           status,
           "unavailable",
@@ -142,22 +152,23 @@ final class FaultIsolationSuite extends KuiIOSuite {
             "browser dims its feature instead of showing an error page"
         )
       )
-    }
   }
 
   test("aHealthyInProcessServiceIsReportedAvailable") {
     // The control case. Without it, an assertion that a broken service reports `unavailable` would also
     // pass against a registry that reported everything as unavailable all the time.
-    registryOver(clusterService(healthy = true)).use { registry =>
-      settledStatusOf(registry, "available").map(status => assertEquals(status, "available"))
-    }
+    TestControl
+      .executeEmbed(
+        registryOver(clusterService(healthy = true)).use(settledStatusOf(_, "available"))
+      )
+      .map(status => assertEquals(status, "available"))
   }
 
   test("aFailingServiceDoesNotAffectTheGatewaysOwnEndpoints") {
     // The gateway's own routes are assembled without consulting any service, and its readiness depends on
-    // no upstream. That is what keeps `/api/v1/info` and the capability endpoints answering while a service
-    // is down — which is precisely when a browser most needs them, because the capability document is how
-    // the UI finds out what to dim.
+    // no upstream. That is what keeps `/api/v1/info`, `/api/v1/capabilities`, and `/api/v1/health/ready`
+    // answering while a service is down — which is precisely when a browser most needs them, because the
+    // capability document is how the UI finds out what to dim.
     val product =
       Resource.eval(FakeStructuredLogger[IO]).flatMap { logger =>
         clusterService(healthy = false).flatMap(client =>
@@ -171,24 +182,66 @@ final class FaultIsolationSuite extends KuiIOSuite {
         )
       }
 
-    product.use { gateway =>
-      val paths =
-        gateway.routes.map(route =>
-          kui.gateway.api.routing.ContractRouting.pathSegments(route.input).mkString("/", "/", "")
-        )
+    val program = product.use { gateway =>
+      val backend = InProcessServiceClient.stubBackend[IO](gateway.routes, gateway.interceptors)
+      val base = "http://gateway.in-process"
+      for {
+        // Advance virtual time so the gateway's ReadinessPoller observes the broken cluster service
+        // and the registry publishes its unavailable state before querying the gateway's own endpoints.
+        _ <- IO.sleep(25.seconds)
+        infoResp <- basicRequest
+          .get(Uri.unsafeParse(s"$base/api/v1/info"))
+          .response(asStringAlways)
+          .send(backend)
+        capsResp <- basicRequest
+          .get(Uri.unsafeParse(s"$base/api/v1/capabilities"))
+          .response(asStringAlways)
+          .send(backend)
+        readyResp <- basicRequest
+          .get(Uri.unsafeParse(s"$base/api/v1/health/ready"))
+          .response(asStringAlways)
+          .send(backend)
+        readinessResults <- gateway.readiness.traverse(_.run)
+      } yield (gateway.readiness.map(_.name), readinessResults, infoResp, capsResp, readyResp)
+    }
 
-      IO {
-        assert(paths.contains("/api/v1/info"), s"the gateway's build endpoint stopped being served: $paths")
-        assert(
-          paths.contains("/api/v1/capabilities"),
-          s"the capability endpoints stopped being served: $paths"
-        )
+    TestControl.executeEmbed(program).map {
+      case (checkNames, readinessResults, infoResp, capsResp, readyResp) =>
         assertEquals(
-          gateway.readiness.map(_.name),
+          checkNames,
           List("process"),
           "the gateway's readiness must not depend on a service, or one outage becomes a total one"
         )
-      }
+        assert(
+          readinessResults.nonEmpty && readinessResults.forall(_.healthy),
+          s"all gateway readiness checks must pass while a service is failing: $readinessResults"
+        )
+
+        assertEquals(infoResp.code.code, 200, infoResp.body)
+        val info = decode[AppInfo](infoResp.body)
+          .fold(err => fail(s"failed to decode AppInfo: $err (${infoResp.body})"), identity)
+        assert(info.services.contains(ClusterApi.Id.value), s"expected cluster service in AppInfo: $info")
+
+        assertEquals(capsResp.code.code, 200, capsResp.body)
+        val snapshot = decode[CapabilitySnapshot](capsResp.body)
+          .fold(err => fail(s"failed to decode CapabilitySnapshot: $err (${capsResp.body})"), identity)
+        val clusterEntry = snapshot.entries
+          .find(_.key == ClusterKey)
+          .getOrElse(fail(s"expected cluster capability entry in snapshot: $snapshot"))
+        assertEquals(
+          clusterEntry.state.status,
+          "unavailable",
+          s"failing cluster service should be reported unavailable in /api/v1/capabilities: $clusterEntry"
+        )
+
+        assertEquals(readyResp.code.code, 200, readyResp.body)
+        val report = decode[ReadinessReport](readyResp.body)
+          .fold(err => fail(s"failed to decode ReadinessReport: $err (${readyResp.body})"), identity)
+        assert(report.ready, s"gateway /api/v1/health/ready must stay ready while a service fails: $report")
+        assert(
+          report.checks.nonEmpty && report.checks.forall(_.healthy),
+          s"all readiness checks in /api/v1/health/ready must be healthy: $report"
+        )
     }
   }
 

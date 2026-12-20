@@ -133,6 +133,9 @@ final case class Role(
     permissions: List[Permission]
 ) {
 
+  private[rbac] lazy val permissionsByResource: Map[Resource, List[Permission]] =
+    permissions.groupBy(_.resource)
+
   /** Whether the identity attributes gathered at login put this person in this role. */
   def admits(identity: Map[Provider, IdentityAttributes]): Boolean =
     subjects.exists(subject =>
@@ -149,7 +152,10 @@ object Role {
   * It has no clusters: Kafbat applies it to every cluster, and a default role scoped to some clusters would
   * be a role, not a default.
   */
-final case class DefaultRole(permissions: List[Permission])
+final case class DefaultRole(permissions: List[Permission]) {
+  private[rbac] lazy val permissionsByResource: Map[Resource, List[Permission]] =
+    permissions.groupBy(_.resource)
+}
 
 object DefaultRole {
   given CanEqual[DefaultRole, DefaultRole] = CanEqual.derived
@@ -183,8 +189,12 @@ final case class RbacPolicy(roles: List[Role], defaultRole: Option[DefaultRole])
   def rolesFor(identity: Map[Provider, IdentityAttributes]): Set[RoleName] =
     roles.filter(_.admits(identity)).map(_.name).toSet
 
-  private lazy val rolesByName: Map[RoleName, List[(Role, Int)]] =
-    roles.zipWithIndex.groupBy(_._1.name)
+  private lazy val rolesByName: Map[RoleName, RbacPolicy.RoleBucket] =
+    roles.zipWithIndex
+      .groupBy(_._1.name)
+      .view
+      .mapValues(entries => RbacPolicy.RoleBucket(entries.map(_._1), entries))
+      .toMap
 
   /** The role definitions behind a principal's role names.
     *
@@ -194,9 +204,9 @@ final case class RbacPolicy(roles: List[Role], defaultRole: Option[DefaultRole])
     */
   def held(roleNames: Set[RoleName]): List[Role] =
     if roleNames.isEmpty || roles.isEmpty then Nil
-    else if roleNames.size == 1 then rolesByName.get(roleNames.head).fold(Nil)(_.map(_._1))
+    else if roleNames.size == 1 then rolesByName.get(roleNames.head).fold(Nil)(_.roles)
     else
-      roleNames.iterator.flatMap(rolesByName.get).flatten.toList match {
+      roleNames.iterator.flatMap(rolesByName.get).flatMap(_.indexed).toList match {
         case Nil => Nil
         case (role, _) :: Nil => List(role)
         case many => many.sortBy(_._2).map(_._1)
@@ -239,6 +249,8 @@ final case class RbacPolicy(roles: List[Role], defaultRole: Option[DefaultRole])
 }
 
 object RbacPolicy {
+
+  final private case class RoleBucket(roles: List[Role], indexed: List[(Role, Int)])
 
   /** The policy of a deployment that has not configured RBAC. Every decision it takes is `Allowed`, except
     * the ones a read-only cluster refuses.

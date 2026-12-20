@@ -10,15 +10,18 @@ import cats.syntax.all.*
 
 import kui.cluster.domain.{ClusterProfile, Connectivity, ProfileOrigin, ProfileVersion}
 import kui.config.UrlPolicy
-import kui.kernel.ClusterId
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
   ClientProperties,
   ClusterConnection,
-  ClusterSecurity
+  ClusterSecurity,
+  SaslMechanism,
+  SaslProtocol,
+  TlsConfig
 }
 import kui.kernel.error.{ApplicationError, InfrastructureError}
+import kui.kernel.{ClusterId, Secret}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -468,5 +471,179 @@ final class ConnectivityProbeAdapterSuite extends KuiIOSuite {
       assertEquals(seen(1).admin.requestTimeout, 2.seconds)
       assertEquals(seen(1).admin.apiTimeout, 2.seconds)
     }
+  }
+
+  test("strictUrlPolicyPinsResolvedIpv4LiteralForPlaintextSaslPlaintextAndUnverifiedTls") {
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+
+    val securities: List[(String, ClusterSecurity)] = List(
+      "Plaintext" -> ClusterSecurity.Plaintext,
+      "SaslPlaintext" -> ClusterSecurity.Sasl(
+        SaslProtocol.SaslPlaintext,
+        SaslMechanism.Plain("alice", Secret("pw")),
+        None
+      ),
+      "Ssl(verifyHostname=false)" -> ClusterSecurity.Ssl(TlsConfig.default.copy(verifyHostname = false)),
+      "SaslSsl(verifyHostname=false)" -> ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.Plain("alice", Secret("pw")),
+        Some(TlsConfig.default.copy(verifyHostname = false))
+      )
+    )
+
+    securities.traverse_ { case (label, security) =>
+      val target = ClusterProfile
+        .from(
+          id = ClusterId.unsafe("pinned"),
+          displayName = "Pinned",
+          bootstrap = BootstrapServers.unsafe("kafka.example.com:9092,KAFKA.EXAMPLE.COM:9093"),
+          security = security,
+          properties = ClientProperties.empty,
+          admin = AdminTuning.default,
+          readOnly = false,
+          colour = None,
+          version = ProfileVersion.unsafe(1L),
+          origin = ProfileOrigin.Stored
+        )
+        .fold(error => fail(error.message), identity)
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        captured <- Ref.of[IO, List[ClusterConnection]](Nil)
+        recordingAdmin = new kui.kafka.admin.ClusterAdmin[IO] {
+          def describeCluster(c: ClusterConnection) =
+            captured.update(_ :+ c).as(Right(KafkaFixtures.description))
+          def version(c: ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+          def describeQuorum(c: ClusterConnection) = IO.pure(Right(None))
+          def brokerConfigs(c: ClusterConnection, b: kui.kernel.BrokerId, d: Boolean) = IO.pure(Right(Nil))
+          def describeLogDirs(c: ClusterConnection, b: Set[kui.kernel.BrokerId]) =
+            IO.pure(Right(kui.kafka.BatchResult(Map.empty, Map.empty)))
+          def capabilities(c: ClusterConnection) = IO.pure(KafkaFixtures.features)
+        }
+        verdict <- ConnectivityProbeAdapter
+          .resourceWithResolver[IO](
+            Resource.pure(recordingAdmin),
+            logger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = _ => publicIp
+          )
+          .use(_.probe(target))
+        seen <- captured.get
+      } yield {
+        assertEquals(verdict, Connectivity.Reachable, label)
+        assertEquals(seen.size, 1, label)
+        assertEquals(
+          seen.head.bootstrapServers.value,
+          "93.184.216.34:9092,93.184.216.34:9093",
+          s"$label must pin validated IPv4 literal"
+        )
+      }
+    }
+  }
+
+  test("strictUrlPolicyPinsResolvedIpv6LiteralAndDeduplicatesSameIpHosts") {
+    val publicIpv6 = InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946")
+    val target = TestProfiles.profile(bootstrap = "a.example.com:9092,b.example.com:9092")
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      captured <- Ref.of[IO, List[ClusterConnection]](Nil)
+      recordingAdmin = new kui.kafka.admin.ClusterAdmin[IO] {
+        def describeCluster(c: ClusterConnection) =
+          captured.update(_ :+ c).as(Right(KafkaFixtures.description))
+        def version(c: ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+        def describeQuorum(c: ClusterConnection) = IO.pure(Right(None))
+        def brokerConfigs(c: ClusterConnection, b: kui.kernel.BrokerId, d: Boolean) = IO.pure(Right(Nil))
+        def describeLogDirs(c: ClusterConnection, b: Set[kui.kernel.BrokerId]) =
+          IO.pure(Right(kui.kafka.BatchResult(Map.empty, Map.empty)))
+        def capabilities(c: ClusterConnection) = IO.pure(KafkaFixtures.features)
+      }
+      verdict <- ConnectivityProbeAdapter
+        .resourceWithResolver[IO](
+          Resource.pure(recordingAdmin),
+          logger,
+          maxConcurrentProbes = 2,
+          urlPolicy = UrlPolicy.Strict,
+          resolve = _ => Array(publicIpv6)
+        )
+        .use(_.probe(target))
+      seen <- captured.get
+    } yield {
+      assertEquals(verdict, Connectivity.Reachable)
+      assertEquals(seen.size, 1)
+      assertEquals(seen.head.bootstrapServers.value, s"[${publicIpv6.getHostAddress}]:9092")
+    }
+  }
+
+  test("strictUrlPolicyPreservesHostnameWhenTlsVerifyHostnameIsEnabled") {
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+
+    val verifiedSecurities: List[(String, ClusterSecurity)] = List(
+      "Ssl(verifyHostname=true)" -> ClusterSecurity.Ssl(TlsConfig.default),
+      "SaslSsl(default)" -> ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.Plain("alice", Secret("pw")),
+        None
+      )
+    )
+
+    verifiedSecurities.traverse_ { case (label, security) =>
+      val target = ClusterProfile
+        .from(
+          id = ClusterId.unsafe("tls-verified"),
+          displayName = "TLS Verified",
+          bootstrap = BootstrapServers.unsafe("kafka.example.com:9093"),
+          security = security,
+          properties = ClientProperties.empty,
+          admin = AdminTuning.default,
+          readOnly = false,
+          colour = None,
+          version = ProfileVersion.unsafe(1L),
+          origin = ProfileOrigin.Stored
+        )
+        .fold(error => fail(error.message), identity)
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        captured <- Ref.of[IO, List[ClusterConnection]](Nil)
+        recordingAdmin = new kui.kafka.admin.ClusterAdmin[IO] {
+          def describeCluster(c: ClusterConnection) =
+            captured.update(_ :+ c).as(Right(KafkaFixtures.description))
+          def version(c: ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+          def describeQuorum(c: ClusterConnection) = IO.pure(Right(None))
+          def brokerConfigs(c: ClusterConnection, b: kui.kernel.BrokerId, d: Boolean) = IO.pure(Right(Nil))
+          def describeLogDirs(c: ClusterConnection, b: Set[kui.kernel.BrokerId]) =
+            IO.pure(Right(kui.kafka.BatchResult(Map.empty, Map.empty)))
+          def capabilities(c: ClusterConnection) = IO.pure(KafkaFixtures.features)
+        }
+        verdict <- ConnectivityProbeAdapter
+          .resourceWithResolver[IO](
+            Resource.pure(recordingAdmin),
+            logger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = _ => publicIp
+          )
+          .use(_.probe(target))
+        seen <- captured.get
+      } yield {
+        assertEquals(verdict, Connectivity.Reachable, label)
+        assertEquals(seen.head.bootstrapServers.value, "kafka.example.com:9093", label)
+      }
+    }
+  }
+
+  test("formatPinnedHostStripsIpv6ScopeSuffix") {
+    val scoped = java.net.Inet6Address.getByAddress(
+      "ipv6.example.com",
+      InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946").getAddress,
+      7
+    )
+    assert(scoped.getHostAddress.contains("%"), s"expected scoped host address, got ${scoped.getHostAddress}")
+    assertEquals(
+      UrlBootstrapPolicy.formatPinnedHost(scoped),
+      "[2606:2800:220:1:248:1893:25c8:1946]"
+    )
   }
 }

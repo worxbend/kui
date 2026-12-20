@@ -297,4 +297,70 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
       .mintChecked(cluster, topic, planned, at.plusSeconds(300), "topic-uuid")
       .map(result => assertEquals(result.left.map(_.code), Left(ErrorCode.InvalidState)))
   }
+
+  test("mintCheckedRejectsDuplicatePartitionsAndInvertedWatermarksWithoutMintingUnverifiableTokens") {
+    val duplicated = List(
+      PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(20L)),
+      PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(30L), Offset.unsafe(40L))
+    )
+    val inverted = List(
+      PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(20L), Offset.unsafe(10L))
+    )
+    val zeroWidth = List(
+      PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(10L))
+    )
+
+    for {
+      dupResult <- tokens.mintChecked(cluster, topic, duplicated, at.plusSeconds(300), "topic-uuid")
+      invResult <- tokens.mintChecked(cluster, topic, inverted, at.plusSeconds(300), "topic-uuid")
+      emptyResult <- tokens.mintChecked(cluster, topic, Nil, at.plusSeconds(300), "topic-uuid")
+      zeroWidthResult <- tokens.mintChecked(cluster, topic, zeroWidth, at.plusSeconds(300), "topic-uuid")
+      verifiedZero <- zeroWidthResult match {
+        case Right(token) => tokens.verifyClaims(cluster, topic, token, later)
+        case Left(error) => fail(s"expected zero-width plan to succeed, got $error")
+      }
+    } yield {
+      assertEquals(dupResult.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(dupResult.left.map(_.details.flatMap(_.field)), Left(List("partitions")))
+      assertEquals(invResult.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(invResult.left.map(_.details.flatMap(_.field)), Left(List("partitions")))
+      assert(emptyResult.isRight, s"expected empty plan to be accepted, got $emptyResult")
+      assertEquals(verifiedZero, Right(VerifiedPurgeToken(zeroWidth, "topic-uuid")))
+    }
+  }
+
+  test("mintCheckedRejectsExtremeExpiresAtInstantsInsteadOfThrowingArithmeticException") {
+    val outOfRange = List(
+      Instant.MIN,
+      Instant.ofEpochSecond(Long.MinValue / 1000L - 1L),
+      Instant.ofEpochSecond(Long.MaxValue / 1000L + 1L),
+      Instant.MAX
+    )
+    val minRepresentable = Instant.ofEpochMilli(Long.MinValue)
+    val maxRepresentable = Instant.ofEpochMilli(Long.MaxValue)
+
+    for {
+      _ <- outOfRange.foldLeft(IO.unit) { (acc, badExpiry) =>
+        acc.flatMap(_ =>
+          tokens.mintChecked(cluster, topic, planned, badExpiry, "topic-uuid").map { result =>
+            assertEquals(result.left.map(_.code), Left(ErrorCode.Validation), s"for expiresAt=$badExpiry")
+            assertEquals(
+              result.left.map(_.details.flatMap(_.field)),
+              Left(List("expiresAt")),
+              s"for expiresAt=$badExpiry"
+            )
+          }
+        )
+      }
+      minToken <- tokens.mintChecked(cluster, topic, planned, minRepresentable, "topic-uuid")
+      maxToken <- tokens.mintChecked(cluster, topic, planned, maxRepresentable, "topic-uuid")
+      verifiedMax <- maxToken match {
+        case Right(token) => tokens.verifyClaims(cluster, topic, token, later)
+        case Left(error) => fail(s"expected max representable expiry to succeed, got $error")
+      }
+    } yield {
+      assert(minToken.isRight, s"expected Long.MinValue epoch millis to succeed, got $minToken")
+      assertEquals(verifiedMax, Right(VerifiedPurgeToken(planned, "topic-uuid")))
+    }
+  }
 }

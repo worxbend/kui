@@ -11,6 +11,7 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{CacheMetrics, Snapshot, SnapshotCell, SnapshotLoadFailure, SnapshotStatus}
 import kui.cluster.client.{ClusterProfile, ClusterProfiles, ProfileChange, ProfileClientHealth}
@@ -607,33 +608,346 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
     }
   }
 
+  private def testConn(id: ClusterId, port: Int): ClusterConnection =
+    ClusterConnection(
+      id = id,
+      bootstrapServers = BootstrapServers.unsafe(s"broker-$port:9092"),
+      security = ClusterSecurity.Plaintext,
+      overrides = ClientProperties.empty,
+      admin = AdminTuning.default
+    )
+
+  private def testProfile(
+      id: ClusterId,
+      name: String,
+      readOnly: Boolean,
+      port: Int,
+      version: Long
+  ): ClusterProfile =
+    ClusterProfile(id, name, readOnly, testConn(id, port), version)
+
+  private def warnLatchLogger(
+      delegate: FakeStructuredLogger[IO],
+      warnLatch: Ref[IO, Option[Deferred[IO, Unit]]]
+  ): StructuredLogger[IO] = {
+    val signalWarn: IO[Unit] = warnLatch.getAndSet(None).flatMap(_.traverse_(_.complete(()).void))
+    new StructuredLogger[IO] {
+      def trace(message: => String): IO[Unit] = delegate.trace(message)
+      def debug(message: => String): IO[Unit] = delegate.debug(message)
+      def info(message: => String): IO[Unit] = delegate.info(message)
+      def warn(message: => String): IO[Unit] = delegate.warn(message) >> signalWarn
+      def error(message: => String): IO[Unit] = delegate.error(message)
+      def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+      def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+      def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+      def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message) >> signalWarn
+      def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.info(ctx)(message)
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] =
+        delegate.warn(ctx)(message) >> signalWarn
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.trace(ctx, t)(message)
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.debug(ctx, t)(message)
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.info(ctx, t)(message)
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.warn(ctx, t)(message) >> signalWarn
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        delegate.error(ctx, t)(message)
+    }
+  }
+
   test(
     "resourceFromProfiles reconciles add, metadata update, connection change eviction, removal, and parallel teardown"
   ) {
     val c1 = ClusterId.unsafe("alpha")
     val c2 = ClusterId.unsafe("beta")
 
-    def conn(id: ClusterId, port: Int): ClusterConnection =
-      ClusterConnection(
-        id = id,
-        bootstrapServers = BootstrapServers.unsafe(s"broker-$port:9092"),
-        security = ClusterSecurity.Plaintext,
-        overrides = ClientProperties.empty,
-        admin = AdminTuning.default
-      )
-
-    def profile(id: ClusterId, name: String, readOnly: Boolean, port: Int, version: Long): ClusterProfile =
-      ClusterProfile(id, name, readOnly, conn(id, port), version)
-
     TestControl.executeEmbed {
       for {
         state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
-          Map(c1 -> profile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
+          Map(c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
         )
         handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
         allocated <- Ref.of[IO, List[ClusterId]](Nil)
         released <- Ref.of[IO, List[ClusterId]](Nil)
         evicted <- Ref.of[IO, List[ClusterId]](Nil)
+        releaseDelay <- Ref.of[IO, FiniteDuration](0.millis)
+        metaReadLatch <- Ref.of[IO, Option[Deferred[IO, Unit]]](None)
+        c2FirstAdded <- Deferred[IO, Unit]
+        c1Reallocated <- Deferred[IO, Unit]
+        c2Evicted <- Deferred[IO, Unit]
+        c2Readded <- Deferred[IO, Unit]
+        logger <- FakeStructuredLogger[IO]
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] =
+            state.get.flatTap(_ => metaReadLatch.getAndSet(None).flatMap(_.traverse_(_.complete(()).void)))
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+            handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
+          def health: IO[ProfileClientHealth] =
+            IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
+        }
+        notifyAll = (change: ProfileChange) => handlers.get.flatMap(_.traverse_(cb => cb(change)))
+        snap = Snapshot.online(TopicSnapshot.empty(start), start)
+        makeCell = (id: ClusterId) =>
+          Resource.make(
+            allocated
+              .updateAndGet(_ :+ id)
+              .flatTap { seen =>
+                val signal =
+                  if id == c2 && seen.count(_ == c2) == 1 then c2FirstAdded.complete(()).void
+                  else if id == c1 && seen.count(_ == c1) == 2 then c1Reallocated.complete(()).void
+                  else if id == c2 && seen.count(_ == c2) == 2 then c2Readded.complete(()).void
+                  else IO.unit
+                signal
+              }
+              .as(
+                new SnapshotCell[IO, TopicSnapshot] {
+                  def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                  def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+                }
+              )
+          )(_ =>
+            releaseDelay.get.flatMap(delay => if delay > 0.millis then IO.sleep(delay) else IO.unit) >>
+              released.update(_ :+ id)
+          )
+
+        resource = LiveTopicSnapshots.resourceFromProfilesWith[IO](
+          profiles,
+          makeCell,
+          logger,
+          onConnectionEvict = id =>
+            evicted.update(_ :+ id) >>
+              (if id == c2 then c2Evicted.complete(()).void else IO.unit)
+        )
+
+        (snapshots, shutdown) <- resource.allocated
+        c1Initial <- snapshots.of(c1)
+        c2Initial <- snapshots.of(c2)
+
+        // 1. Metadata-only change (name + readOnly): must NOT tear down cell or evict pool.
+        metaRead <- Deferred[IO, Unit]
+        _ <- metaReadLatch.set(Some(metaRead))
+        _ <- state.set(
+          Map(c1 -> testProfile(c1, "Alpha Renamed", readOnly = true, port = 9092, version = 2L))
+        )
+        _ <- notifyAll(ProfileChange.Updated(c1, Some(1L), 2L))
+        _ <- metaRead.get
+
+        // 2. Add cluster c2: sequential sync guarantees step 1 finished before c2 is allocated.
+        _ <- state.update(_ + (c2 -> testProfile(c2, "Beta", readOnly = false, port = 9093, version = 1L)))
+        _ <- notifyAll(ProfileChange.Updated(c2, None, 1L))
+        _ <- c2FirstAdded.get
+        afterMetaAndAddAlloc <- allocated.get
+        afterMetaAndAddEvict <- evicted.get
+        c2AfterAdd <- snapshots.of(c2)
+
+        // 3. Change connection on c1: releases old cell, evicts pool, allocates new cell.
+        _ <- state.update(
+          _.updated(c1, testProfile(c1, "Alpha Renamed", readOnly = true, port = 9094, version = 3L))
+        )
+        _ <- notifyAll(ProfileChange.Updated(c1, Some(2L), 3L))
+        _ <- c1Reallocated.get
+        afterConnEvict <- evicted.get
+        afterConnAlloc <- allocated.get
+
+        // 4. Remove c2: releases c2 cell, evicts c2 pool, `of(c2)` becomes None.
+        _ <- state.update(_ - c2)
+        _ <- notifyAll(ProfileChange.Removed(c2))
+        _ <- c2Evicted.get
+        c2AfterRemove <- snapshots.of(c2)
+        c2Refresh <- snapshots.requestRefresh(c2)
+        evictedAfterRemove <- evicted.get
+
+        // 5. Add c2 back so shutdown tears down BOTH c1 and c2 concurrently (2s, not 4s).
+        _ <- state.update(
+          _ + (c2 -> testProfile(c2, "Beta Readded", readOnly = false, port = 9095, version = 2L))
+        )
+        _ <- notifyAll(ProfileChange.Updated(c2, None, 2L))
+        _ <- c2Readded.get
+        _ <- releaseDelay.set(2.seconds)
+        shutdownElapsed <- shutdown.timed.map(_._1)
+      } yield {
+        assert(c1Initial.isDefined)
+        assert(c2Initial.isEmpty)
+        assertEquals(afterMetaAndAddAlloc, List(c1, c2))
+        assertEquals(afterMetaAndAddEvict, Nil)
+        assert(c2AfterAdd.isDefined)
+        assertEquals(afterConnEvict, List(c1))
+        assertEquals(afterConnAlloc, List(c1, c2, c1))
+        assert(c2AfterRemove.isEmpty)
+        assert(!c2Refresh)
+        assertEquals(evictedAfterRemove, List(c1, c2))
+        assertEquals(shutdownElapsed, 2.seconds)
+      }
+    }
+  }
+
+  test("resourceFromProfiles logs a warning on initial profiles.all failure and recovers on next update") {
+    val c1 = ClusterId.unsafe("alpha")
+
+    TestControl.executeEmbed {
+      for {
+        failing <- Ref.of[IO, Boolean](true)
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+          Map(c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
+        )
+        handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+        c1Allocated <- Deferred[IO, Unit]
+        logger <- FakeStructuredLogger[IO]
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] =
+            failing.get.flatMap(isFailing =>
+              if isFailing then IO.raiseError(new RuntimeException("cluster service unavailable"))
+              else state.get
+            )
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+            handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
+          def health: IO[ProfileClientHealth] =
+            IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
+        }
+        snap = Snapshot.online(TopicSnapshot.empty(start), start)
+        makeCell = (id: ClusterId) =>
+          Resource.make(
+            (if id == c1 then c1Allocated.complete(()).void else IO.unit).as(
+              new SnapshotCell[IO, TopicSnapshot] {
+                def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+                def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+              }
+            )
+          )(_ => IO.unit)
+
+        result <- LiveTopicSnapshots
+          .resourceFromProfilesWith[IO](profiles, makeCell, logger, _ => IO.unit)
+          .use { snapshots =>
+            for {
+              beforeRecovery <- snapshots.of(c1)
+              _ <- failing.set(false)
+              _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Updated(c1, None, 1L))))
+              _ <- c1Allocated.get
+              afterRecovery <- snapshots.of(c1)
+            } yield (beforeRecovery, afterRecovery)
+          }
+        entries <- logger.entries
+      } yield {
+        assertEquals(result._1, None)
+        assert(result._2.isDefined)
+        assert(
+          entries.exists(e =>
+            e.level == "warn" &&
+              e.message.contains("initial topic snapshot reconciliation failed")
+          ),
+          entries.toString
+        )
+      }
+    }
+  }
+
+  test("resourceFromProfiles retains existing cells when a subsequent profiles.all fails") {
+    val c1 = ClusterId.unsafe("alpha")
+
+    TestControl.executeEmbed {
+      for {
+        failing <- Ref.of[IO, Boolean](false)
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+          Map(c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
+        )
+        handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+        released <- Ref.of[IO, List[ClusterId]](Nil)
+        evicted <- Ref.of[IO, List[ClusterId]](Nil)
+        warnLatch <- Ref.of[IO, Option[Deferred[IO, Unit]]](None)
+        fakeLogger <- FakeStructuredLogger[IO]
+        logger = warnLatchLogger(fakeLogger, warnLatch)
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] =
+            failing.get.flatMap(isFailing =>
+              if isFailing then IO.raiseError(new RuntimeException("transient fetch failure"))
+              else state.get
+            )
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+            handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
+          def health: IO[ProfileClientHealth] =
+            IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
+        }
+        snap = Snapshot.online(TopicSnapshot.empty(start), start)
+        makeCell = (id: ClusterId) =>
+          Resource.make(
+            IO.pure(new SnapshotCell[IO, TopicSnapshot] {
+              def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+            })
+          )(_ => released.update(_ :+ id))
+
+        cells <- LiveTopicSnapshots
+          .resourceFromProfilesWith[IO](
+            profiles,
+            makeCell,
+            logger,
+            onConnectionEvict = id => evicted.update(_ :+ id)
+          )
+          .use { snapshots =>
+            for {
+              initial <- snapshots.of(c1)
+              warnSeen <- Deferred[IO, Unit]
+              _ <- warnLatch.set(Some(warnSeen))
+              _ <- failing.set(true)
+              _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Updated(c1, Some(1L), 2L))))
+              _ <- warnSeen.get
+              afterFailure <- snapshots.of(c1)
+              releasedDuring <- released.get
+              evictedDuring <- evicted.get
+            } yield (initial, afterFailure, releasedDuring, evictedDuring)
+          }
+        entries <- fakeLogger.entries
+      } yield {
+        val initialCell = cells._1.getOrElse(fail("initial cell must exist"))
+        val retainedCell = cells._2.getOrElse(fail("existing cell must be retained"))
+        assert(initialCell eq retainedCell, "subsequent profiles.all failure must retain the existing cell")
+        assertEquals(cells._3, Nil)
+        assertEquals(cells._4, Nil)
+        assert(
+          entries.exists(e =>
+            e.level == "warn" &&
+              e.message.contains("topic snapshot reconciliation failed; retaining current snapshots")
+          ),
+          entries.toString
+        )
+      }
+    }
+  }
+
+  test(
+    "resourceFromProfiles isolates throwing release finalizers and throwing onConnectionEvict across siblings and replacements"
+  ) {
+    val c1 = ClusterId.unsafe("alpha")
+    val c2 = ClusterId.unsafe("beta")
+
+    TestControl.executeEmbed {
+      for {
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+          Map(
+            c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9092, version = 1L),
+            c2 -> testProfile(c2, "Beta", readOnly = false, port = 9093, version = 1L)
+          )
+        )
+        handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+        c1Allocations <- Ref.of[IO, Int](0)
+        c1ReplacementReady <- Deferred[IO, Unit]
+        c2Released <- Deferred[IO, Unit]
+        c2Evicted <- Deferred[IO, Unit]
         logger <- FakeStructuredLogger[IO]
         profiles = new ClusterProfiles[IO] {
           def all: IO[Map[ClusterId, ClusterProfile]] = state.get
@@ -643,80 +957,228 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
           def health: IO[ProfileClientHealth] =
             IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
         }
-        notifyAll = (change: ProfileChange) =>
-          handlers.get.flatMap(_.traverse_(cb => cb(change))) >> IO.sleep(10.millis)
         snap = Snapshot.online(TopicSnapshot.empty(start), start)
         makeCell = (id: ClusterId) =>
           Resource.make(
-            allocated
-              .update(_ :+ id)
-              .as(
-                new SnapshotCell[IO, TopicSnapshot] {
-                  def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
-                  def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
-                  def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
-                  def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
-                }
+            (if id == c1 then
+               c1Allocations.updateAndGet(_ + 1).flatMap { count =>
+                 if count == 2 then c1ReplacementReady.complete(()).void else IO.unit
+               }
+             else IO.unit).as(new SnapshotCell[IO, TopicSnapshot] {
+              def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def refresh: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+              def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+            })
+          )(_ =>
+            if id == c1 then IO.raiseError(new RuntimeException("c1 release failed"))
+            else c2Released.complete(()).void
+          )
+
+        observed <- LiveTopicSnapshots
+          .resourceFromProfilesWith[IO](
+            profiles,
+            makeCell,
+            logger,
+            onConnectionEvict = id =>
+              if id == c1 then IO.raiseError(new RuntimeException("c1 evict failed"))
+              else c2Evicted.complete(()).void
+          )
+          .use { snapshots =>
+            for {
+              beforeC1 <- snapshots.of(c1)
+              // Simultaneously update c1's connection and remove c2.
+              _ <- state.set(
+                Map(c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9094, version = 2L))
               )
-          )(_ => IO.sleep(2.seconds) >> released.update(_ :+ id))
-
-        resource = LiveTopicSnapshots.resourceFromProfilesWith[IO](
-          profiles,
-          makeCell,
-          logger,
-          onConnectionEvict = id => evicted.update(_ :+ id)
-        )
-
-        (snapshots, shutdown) <- resource.allocated
-        c1Initial <- snapshots.of(c1)
-        c2Initial <- snapshots.of(c2)
-
-        // 1. Metadata-only change (name + readOnly): must NOT tear down cell or evict pool.
-        _ <- state.set(Map(c1 -> profile(c1, "Alpha Renamed", readOnly = true, port = 9092, version = 2L)))
-        _ <- notifyAll(ProfileChange.Updated(c1, Some(1L), 2L))
-        afterMetaAlloc <- allocated.get
-        afterMetaEvict <- evicted.get
-
-        // 2. Add cluster c2: allocates cell for c2.
-        _ <- state.update(_ + (c2 -> profile(c2, "Beta", readOnly = false, port = 9093, version = 1L)))
-        _ <- notifyAll(ProfileChange.Updated(c2, None, 1L))
-        c2AfterAdd <- snapshots.of(c2)
-
-        // 3. Change connection on c1: releases old cell, evicts pool, allocates new cell.
-        _ <- state.update(
-          _.updated(c1, profile(c1, "Alpha Renamed", readOnly = true, port = 9094, version = 3L))
-        )
-        _ <- notifyAll(ProfileChange.Updated(c1, Some(2L), 3L))
-        _ <- IO.sleep(2.seconds)
-        afterConnEvict <- evicted.get
-        afterConnAlloc <- allocated.get
-
-        // 4. Remove c2: releases c2 cell, evicts c2 pool, `of(c2)` becomes None.
-        _ <- state.update(_ - c2)
-        _ <- notifyAll(ProfileChange.Removed(c2))
-        _ <- IO.sleep(2.seconds)
-        c2AfterRemove <- snapshots.of(c2)
-        c2Refresh <- snapshots.requestRefresh(c2)
-        evictedAfterRemove <- evicted.get
-
-        // 5. Add c2 back so shutdown tears down BOTH c1 and c2 concurrently (2s, not 4s).
-        _ <- state.update(
-          _ + (c2 -> profile(c2, "Beta Readded", readOnly = false, port = 9095, version = 2L))
-        )
-        _ <- notifyAll(ProfileChange.Updated(c2, None, 2L))
-        shutdownElapsed <- shutdown.timed.map(_._1)
+              _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Updated(c1, Some(1L), 2L))))
+              _ <- c1ReplacementReady.get
+              _ <- c2Released.get
+              _ <- c2Evicted.get
+              afterC1 <- snapshots.of(c1)
+              afterC2 <- snapshots.of(c2)
+            } yield (beforeC1, afterC1, afterC2)
+          }
+        entries <- logger.entries
       } yield {
-        assert(c1Initial.isDefined)
-        assert(c2Initial.isEmpty)
-        assertEquals(afterMetaAlloc, List(c1))
-        assertEquals(afterMetaEvict, Nil)
-        assert(c2AfterAdd.isDefined)
-        assertEquals(afterConnEvict, List(c1))
-        assertEquals(afterConnAlloc, List(c1, c2, c1))
-        assert(c2AfterRemove.isEmpty)
-        assert(!c2Refresh)
-        assertEquals(evictedAfterRemove, List(c1, c2))
-        assertEquals(shutdownElapsed, 2.seconds)
+        val originalC1 = observed._1.getOrElse(fail("initial c1 cell must exist"))
+        val replacedC1 = observed._2.getOrElse(fail("replacement c1 cell must be allocated"))
+        assert(
+          originalC1 ne replacedC1,
+          "c1 must receive a fresh replacement cell after failing release/evict"
+        )
+        assertEquals(observed._3, None)
+        assert(
+          entries.exists(e =>
+            e.level == "warn" &&
+              e.message.contains("failed to release topic snapshot cell for alpha")
+          ),
+          entries.toString
+        )
+        assert(
+          entries.exists(e =>
+            e.level == "warn" &&
+              e.message.contains("failed to evict topic admin client for alpha")
+          ),
+          entries.toString
+        )
+      }
+    }
+  }
+
+  test("makeDynamic requestRefresh coalesces bursts, returns to Idle, and cancels on resource shutdown") {
+    val c1 = ClusterId.unsafe("alpha")
+
+    TestControl.executeEmbed {
+      for {
+        state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+          Map(c1 -> testProfile(c1, "Alpha", readOnly = false, port = 9092, version = 1L))
+        )
+        refreshCount <- Ref.of[IO, Int](0)
+        firstStarted <- Deferred[IO, Unit]
+        releaseFirst <- Deferred[IO, Unit]
+        secondStarted <- Deferred[IO, Unit]
+        releaseSecond <- Deferred[IO, Unit]
+        thirdStarted <- Deferred[IO, Unit]
+        thirdCancelled <- Deferred[IO, Unit]
+        logger <- FakeStructuredLogger[IO]
+        profiles = new ClusterProfiles[IO] {
+          def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+          def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+          def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+          def health: IO[ProfileClientHealth] =
+            IO.pure(ProfileClientHealth(Some(start), None, None, subscribed = true))
+        }
+        snap = Snapshot.online(TopicSnapshot.empty(start), start)
+        makeCell = (_: ClusterId) =>
+          Resource.pure[IO, SnapshotCell[IO, TopicSnapshot]](new SnapshotCell[IO, TopicSnapshot] {
+            def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+            def refresh: IO[Snapshot[TopicSnapshot]] =
+              refreshCount.updateAndGet(_ + 1).flatMap {
+                case 1 => firstStarted.complete(()) >> releaseFirst.get.as(snap)
+                case 2 => secondStarted.complete(()) >> releaseSecond.get.as(snap)
+                case _ =>
+                  thirdStarted.complete(()) >>
+                    IO.never[Snapshot[TopicSnapshot]].onCancel(thirdCancelled.complete(()).void)
+              }
+            def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snap)
+            def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snap)
+          })
+
+        (snapshots, shutdown) <- LiveTopicSnapshots
+          .resourceFromProfilesWith[IO](profiles, makeCell, logger, _ => IO.unit)
+          .allocated
+        first <- snapshots.requestRefresh(c1)
+        _ <- firstStarted.get
+        burst <- (1 to 5).toList.traverse(_ => snapshots.requestRefresh(c1))
+        _ <- releaseFirst.complete(())
+        _ <- secondStarted.get
+        countDuringSecond <- refreshCount.get
+        _ <- releaseSecond.complete(())
+        _ <- IO.sleep(1.milli)
+        // After draining back to Idle, a new refresh starts and is cancelled cleanly on shutdown.
+        afterIdle <- snapshots.requestRefresh(c1)
+        _ <- thirdStarted.get
+        _ <- shutdown
+        _ <- thirdCancelled.get
+        totalRefreshes <- refreshCount.get
+      } yield {
+        assert(first)
+        assert(burst.forall(identity))
+        assertEquals(countDuringSecond, 2)
+        assert(afterIdle)
+        assertEquals(totalRefreshes, 3)
+      }
+    }
+  }
+
+  test("mid-refresh cancellation resets RefreshState to Idle from Running and Pending") {
+    TestControl.executeEmbed {
+      Supervisor[IO].use { underlying =>
+        for {
+          capturedCancel <- Ref.of[IO, Option[IO[Unit]]](None)
+          refreshCount <- Ref.of[IO, Int](0)
+          firstStarted <- Deferred[IO, Unit]
+          firstCancelled <- Deferred[IO, Unit]
+          secondDone <- Deferred[IO, Unit]
+          capturingSupervisor = new Supervisor[IO] {
+            def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+              underlying.supervise(fa).flatTap(fiber => capturedCancel.set(Some(fiber.cancel)))
+          }
+          snapshot = Snapshot.online(TopicSnapshot.empty(start), start)
+          cell = new SnapshotCell[IO, TopicSnapshot] {
+            def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def refresh: IO[Snapshot[TopicSnapshot]] =
+              refreshCount.updateAndGet(_ + 1).flatMap {
+                case 1 =>
+                  firstStarted.complete(()) >>
+                    IO.never[Snapshot[TopicSnapshot]].onCancel(firstCancelled.complete(()).void)
+                case _ => secondDone.complete(()).as(snapshot)
+              }
+            def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snapshot)
+          }
+          states <- Ref.of[IO, Map[ClusterId, LiveTopicSnapshots.RefreshState]](Map.empty)
+          registry = LiveTopicSnapshots.makeWith[IO](Map(cluster -> cell), capturingSupervisor, states)
+
+          started <- registry.requestRefresh(cluster)
+          _ <- firstStarted.get
+          // Queue a pending follow-up before cancelling so cancellation must clear Pending too.
+          pending <- registry.requestRefresh(cluster)
+          stateBeforeCancel <- states.get
+          cancelOpt <- capturedCancel.get
+          cancelFiber = cancelOpt.getOrElse(fail("supervised fiber must be captured"))
+          _ <- cancelFiber
+          _ <- firstCancelled.get
+          stateAfterCancel <- states.get
+          // Subsequent refresh starts cleanly because state was reset to Idle.
+          restarted <- registry.requestRefresh(cluster)
+          _ <- secondDone.get
+          finalCount <- refreshCount.get
+        } yield {
+          assert(started)
+          assert(pending)
+          assertEquals(stateBeforeCancel, Map(cluster -> LiveTopicSnapshots.RefreshState.Pending))
+          assertEquals(stateAfterCancel, Map.empty[ClusterId, LiveTopicSnapshots.RefreshState])
+          assert(restarted)
+          assertEquals(finalCount, 2)
+        }
+      }
+    }
+  }
+
+  test("supervisor.supervise failure rolls back RefreshState to Idle so later refreshes can start") {
+    TestControl.executeEmbed {
+      Supervisor[IO].use { underlying =>
+        for {
+          failNext <- Ref.of[IO, Boolean](true)
+          refreshDone <- Deferred[IO, Unit]
+          flakySupervisor = new Supervisor[IO] {
+            def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+              failNext.getAndSet(false).flatMap { shouldFail =>
+                if shouldFail then IO.raiseError(new IllegalStateException("supervisor closed"))
+                else underlying.supervise(fa)
+              }
+          }
+          snapshot = Snapshot.online(TopicSnapshot.empty(start), start)
+          cell = new SnapshotCell[IO, TopicSnapshot] {
+            def get: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def refresh: IO[Snapshot[TopicSnapshot]] = refreshDone.complete(()).as(snapshot)
+            def invalidate: IO[Snapshot[TopicSnapshot]] = IO.pure(snapshot)
+            def updates: Stream[IO, Snapshot[TopicSnapshot]] = Stream.emit(snapshot)
+          }
+          states <- Ref.of[IO, Map[ClusterId, LiveTopicSnapshots.RefreshState]](Map.empty)
+          registry = LiveTopicSnapshots.makeWith[IO](Map(cluster -> cell), flakySupervisor, states)
+
+          failed <- registry.requestRefresh(cluster).attempt
+          stateAfterFailure <- states.get
+          recovered <- registry.requestRefresh(cluster)
+          _ <- refreshDone.get
+        } yield {
+          assert(failed.left.exists(_.isInstanceOf[IllegalStateException]), failed.toString)
+          assertEquals(stateAfterFailure, Map.empty[ClusterId, LiveTopicSnapshots.RefreshState])
+          assert(recovered)
+        }
       }
     }
   }

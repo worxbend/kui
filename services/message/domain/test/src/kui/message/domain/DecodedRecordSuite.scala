@@ -128,4 +128,38 @@ final class DecodedRecordSuite extends ScalaCheckSuite {
       }
     }
   }
+
+  test("serialisedSizeClampsNegativeSentinelsToZeroAndAvoidsIntOverflow") {
+    val base = recordAt(Instant.EPOCH)
+    val negativeSentinels = base.copy(keySize = -1, valueSize = -1, headersSize = -1)
+    val extremeNegatives = base.copy(keySize = Int.MinValue, valueSize = -1, headersSize = -42)
+    val mixed = base.copy(keySize = -1, valueSize = 128, headersSize = -1)
+    val maxSizes = base.copy(keySize = Int.MaxValue, valueSize = Int.MaxValue, headersSize = Int.MaxValue)
+
+    assertEquals(negativeSentinels.serialisedSize, 0L)
+    assertEquals(extremeNegatives.serialisedSize, 0L)
+    assertEquals(mixed.serialisedSize, 128L)
+    assertEquals(maxSizes.serialisedSize, 3L * Int.MaxValue.toLong)
+  }
+
+  property("serialisedSizeIsAlwaysNonNegativeAndMatchesClampedComponentSum") {
+    val sizeGen = Gen.oneOf(
+      Gen.const(Int.MinValue),
+      Gen.const(-1),
+      Gen.const(0),
+      Gen.const(Int.MaxValue),
+      Gen.chooseNum(-10, 10_000)
+    )
+    forAll(sizeGen, sizeGen, sizeGen) { (keySize, valueSize, headersSize) =>
+      val rec = recordAt(Instant.EPOCH).copy(
+        keySize = keySize,
+        valueSize = valueSize,
+        headersSize = headersSize
+      )
+      val expected =
+        math.max(0, keySize).toLong + math.max(0, valueSize).toLong + math.max(0, headersSize).toLong
+      assert(rec.serialisedSize >= 0L, s"serialisedSize was negative: ${rec.serialisedSize}")
+      assertEquals(rec.serialisedSize, expected)
+    }
+  }
 }

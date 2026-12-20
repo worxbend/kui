@@ -3,7 +3,7 @@ package kui.kafka.admin
 import scala.jdk.CollectionConverters.*
 
 import org.apache.kafka.clients.admin as jadmin
-import org.apache.kafka.clients.admin.KuiTestSynonyms
+import org.apache.kafka.clients.admin.{KuiTestAdminResults, KuiTestSynonyms}
 import org.apache.kafka.common.acl.AclOperation
 import org.apache.kafka.common.errors.{
   BrokerNotAvailableException,
@@ -314,6 +314,51 @@ final class AdminConversionsSuite extends KuiSuite {
       assertEquals(voter.lagFrom(watermark), math.max(0L, watermark - offset))
       assert(voter.lagFrom(watermark) >= 0L)
     }
+  }
+
+  test("quorumInfo converts valid quorum, drops negative sentinels, and treats null or electing as None") {
+    assertEquals(AdminConversions.quorumInfo(null), None)
+    assertEquals(AdminConversions.quorumVoter(null), None)
+
+    val electing = KuiTestAdminResults.quorumInfo(
+      leaderId = -1,
+      leaderEpoch = 3L,
+      highWatermark = 42L,
+      voters = List(KuiTestAdminResults.replicaState(1, 42L, 1_000L, 1_000L)).asJava,
+      observers = Nil.asJava
+    )
+    assertEquals(AdminConversions.quorumInfo(electing), None)
+
+    val valid = KuiTestAdminResults.quorumInfo(
+      leaderId = 1,
+      leaderEpoch = 7L,
+      highWatermark = 100L,
+      voters = List(
+        KuiTestAdminResults.replicaState(1, 100L, 1_000L, 1_000L),
+        KuiTestAdminResults.replicaState(2, 90L, -1L, -1L),
+        KuiTestAdminResults.replicaState(-1, 50L, 500L, 500L)
+      ).asJava,
+      observers = List(
+        KuiTestAdminResults.replicaState(3, 85L, 900L, -1L),
+        KuiTestAdminResults.replicaState(-2, 40L, 400L, 400L)
+      ).asJava
+    )
+
+    assertEquals(
+      AdminConversions.quorumInfo(valid),
+      Some(
+        QuorumInfo(
+          leaderId = BrokerId.unsafe(1),
+          leaderEpoch = 7L,
+          highWatermark = 100L,
+          voters = List(
+            QuorumVoter(BrokerId.unsafe(1), 100L, Some(1_000L), Some(1_000L)),
+            QuorumVoter(BrokerId.unsafe(2), 90L, None, None)
+          ),
+          observers = List(QuorumVoter(BrokerId.unsafe(3), 85L, Some(900L), None))
+        )
+      )
+    )
   }
 
   test("groupDescription converts null and non-null member assignments and authorized operations") {

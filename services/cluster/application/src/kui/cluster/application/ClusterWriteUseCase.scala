@@ -6,7 +6,7 @@ import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion}
+import kui.cluster.domain.{BootstrapPolicy, ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
 
@@ -86,6 +86,14 @@ object ClusterWriteUseCase {
       registry: ClusterRegistry[F],
       store: ClusterConfigStore[F],
       logger: StructuredLogger[F]
+  ): ClusterWriteUseCase[F] =
+    make[F](registry, store, logger, BootstrapPolicy.allowAll[F])
+
+  def make[F[_]: Concurrent](
+      registry: ClusterRegistry[F],
+      store: ClusterConfigStore[F],
+      logger: StructuredLogger[F],
+      bootstrapPolicy: BootstrapPolicy[F]
   ): ClusterWriteUseCase[F] =
     new ClusterWriteUseCase[F] {
 
@@ -201,37 +209,50 @@ object ClusterWriteUseCase {
           profile: ClusterProfile,
           expected: ProfileVersion,
           actor: Option[(String, String)]
-      ): F[Either[KuiError, ClusterProfile]] = {
-        val write = actor match {
-          case Some((actorId, _)) => store.put(profile, expected, actorId)
-          case None => store.put(profile, expected)
-        }
-        write.flatMap {
+      ): F[Either[KuiError, ClusterProfile]] =
+        bootstrapPolicy.check(profile.bootstrap).flatMap {
           case Left(error) =>
             val base = context ++ Map("cluster.id" -> profile.id.value) ++
               actor.fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
-              actorFields(actor, "failed")
+              actorFields(actor, "rejected")
             logger
               .warn(base)(
-                s"the cluster could not be written: ${error.message}"
+                s"the cluster could not be written: ${error.code.wire}"
               )
               .as(error.asLeft[ClusterProfile])
 
-          case Right(written) =>
-            // Reload before answering, never after. A caller that wrote a cluster and could not
-            // immediately read it back from the same process would reasonably conclude the write was
-            // lost - and the log line below is what says otherwise when someone asks later.
-            registry.reload *>
-              logger
-                .info(
-                  context ++ Map(
-                    "cluster.id" -> written.id.value,
-                    "version.from" -> expected.value.toString,
-                    "version.to" -> written.version.value.toString
-                  ) ++ actorFields(actor, "succeeded")
-                )("a cluster was written")
-                .as(written.asRight[KuiError])
+          case Right(()) =>
+            val write = actor match {
+              case Some((actorId, _)) => store.put(profile, expected, actorId)
+              case None => store.put(profile, expected)
+            }
+            write.flatMap {
+              case Left(error) =>
+                val base = context ++ Map("cluster.id" -> profile.id.value) ++
+                  actor
+                    .fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
+                  actorFields(actor, "failed")
+                logger
+                  .warn(base)(
+                    s"the cluster could not be written: ${error.message}"
+                  )
+                  .as(error.asLeft[ClusterProfile])
+
+              case Right(written) =>
+                // Reload before answering, never after. A caller that wrote a cluster and could not
+                // immediately read it back from the same process would reasonably conclude the write was
+                // lost - and the log line below is what says otherwise when someone asks later.
+                registry.reload *>
+                  logger
+                    .info(
+                      context ++ Map(
+                        "cluster.id" -> written.id.value,
+                        "version.from" -> expected.value.toString,
+                        "version.to" -> written.version.value.toString
+                      ) ++ actorFields(actor, "succeeded")
+                    )("a cluster was written")
+                    .as(written.asRight[KuiError])
+            }
         }
-      }
     }
 }

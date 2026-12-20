@@ -101,8 +101,11 @@ final case class DecodedRecord(
     decodeErrors: List[DecodeError]
 ) {
 
-  /** Total serialised bytes, which is what a browse's byte budget is spent in. */
-  def serialisedSize: Long = keySize.toLong + valueSize.toLong + headersSize.toLong
+  /** Total non-negative serialised bytes across key, value, and headers, which is what a browse's byte budget
+    * is spent in.
+    */
+  def serialisedSize: Long =
+    math.max(0, keySize).toLong + math.max(0, valueSize).toLong + math.max(0, headersSize).toLong
 }
 
 object DecodedRecord {

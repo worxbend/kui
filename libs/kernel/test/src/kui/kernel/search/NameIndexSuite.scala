@@ -252,6 +252,26 @@ final class NameIndexSuite extends ScalaCheckSuite {
     assertEquals(fts.size, 10000)
   }
 
+  property("fromVector matches NameIndex.of identically for Plain and Fts queries") {
+    forAll(namesGen, queryGen) { (names: List[String], query: String) =>
+      val fromList = NameIndex.of(names)
+      val fromVec = NameIndex.fromVector(names.toVector)
+      assertEquals(fromVec.size, fromList.size)
+      assertEquals(fromVec.search(query, SearchMode.Plain), fromList.search(query, SearchMode.Plain))
+      assertEquals(fromVec.search(query, SearchMode.Fts), fromList.search(query, SearchMode.Fts))
+    }
+  }
+
+  test("repeated trigrams in a single document deduplicate properly across sparse and dense ranking") {
+    val names = Vector("aaaaaa", "aaabbb", "bbbccc", "foo-foo-foo", "foo-bar")
+    val index = NameIndex.fromVector(names)
+
+    assertEquals(index.search("aaa", SearchMode.Fts), List("aaaaaa", "aaabbb"))
+    assertEquals(index.search("foo-foo", SearchMode.Fts), List("foo-foo-foo", "foo-bar"))
+    assertEquals(index.search("", SearchMode.Plain), names.toList)
+    assertEquals(index.search("", SearchMode.Fts), names.toList)
+  }
+
   /** Locale-independent lowercasing, per code point, so the oracle does not copy a UTF-16 fold. */
   private def lower(raw: String): String = {
     val builder = new StringBuilder(raw.length)

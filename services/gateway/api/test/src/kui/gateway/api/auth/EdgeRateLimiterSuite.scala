@@ -150,4 +150,78 @@ final class EdgeRateLimiterSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("retryAfterIfExhausted inspects exhaustion without spending budget or mutating table size") {
+    TestControl.executeEmbed {
+      for {
+        limiter <- EdgeRateLimiter.make[IO](maxEntries = 4)
+        beforeAny <- limiter.retryAfterIfExhausted("all", maxAttempts = 2)
+        sizeBefore <- limiter.size
+        _ <- limiter.tryAcquireWithRetryAfter("all", maxAttempts = 2, window = 1.minute)
+        afterOne <- limiter.retryAfterIfExhausted("all", maxAttempts = 2)
+        _ <- limiter.tryAcquireWithRetryAfter("all", maxAttempts = 2, window = 1.minute)
+        _ <- IO.sleep(15.seconds)
+        whenExhausted <- limiter.retryAfterIfExhausted("all", maxAttempts = 2)
+        _ <- IO.sleep(45.seconds)
+        afterExpiry <- limiter.retryAfterIfExhausted("all", maxAttempts = 2)
+      } yield {
+        assertEquals(beforeAny, None)
+        assertEquals(sizeBefore, 0)
+        assertEquals(afterOne, None)
+        assertEquals(whenExhausted, Some(45.seconds))
+        assertEquals(afterExpiry, None)
+      }
+    }
+  }
+
+  test("expiry and Retry-After use monotonic time and ignore backward or forward wall-clock jumps") {
+    import scala.concurrent.duration.FiniteDuration
+    import cats.effect.kernel.{Ref, Sync}
+
+    def wallClockShiftedSync(wallShift: Ref[IO, FiniteDuration]): Sync[IO] =
+      new Sync[IO] {
+        private val base = IO.asyncForIO
+        export base.{
+          canceled,
+          flatMap,
+          forceR,
+          handleErrorWith,
+          monotonic,
+          onCancel,
+          pure,
+          raiseError,
+          rootCancelScope,
+          suspend,
+          tailRecM,
+          uncancelable
+        }
+        override def realTime: IO[FiniteDuration] =
+          (base.realTime, wallShift.get).mapN(_ + _)
+      }
+
+    TestControl.executeEmbed {
+      for {
+        wallShift <- Ref.of[IO, FiniteDuration](0.seconds)
+        given Sync[IO] = wallClockShiftedSync(wallShift)
+        limiter <- EdgeRateLimiter.make[IO](maxEntries = 8)
+        first <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        // Jump wall clock backward by 2 hours: must NOT extend Retry-After past 60s.
+        _ <- wallShift.set((-2).hours)
+        afterBackwardJump <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        // Jump wall clock forward by 2 hours: must NOT prematurely expire the window.
+        _ <- wallShift.set(2.hours)
+        _ <- IO.sleep(20.seconds)
+        afterForwardJump <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+        // Advance monotonic time to full 60s expiry (even with wall clock jumped backward again).
+        _ <- wallShift.set((-5).hours)
+        _ <- IO.sleep(40.seconds)
+        afterMonotonicExpiry <- limiter.tryAcquireWithRetryAfter("ip:1", maxAttempts = 1, window = 1.minute)
+      } yield {
+        assertEquals(first, None)
+        assertEquals(afterBackwardJump, Some(60.seconds))
+        assertEquals(afterForwardJump, Some(40.seconds))
+        assertEquals(afterMonotonicExpiry, None)
+      }
+    }
+  }
 }

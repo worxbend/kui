@@ -7,7 +7,7 @@ import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import io.circe.Json
 
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName, SerdeUse, Target}
 import kui.kernel.{ClusterId, TopicName}
 import kui.message.domain.ports.{SerdeChoice, SerdeSource}
@@ -20,7 +20,8 @@ import kui.serde.{
   Serde,
   SerdeAutodetect,
   SerdeMetrics,
-  SerializeFailure
+  SerializeFailure,
+  SerializeFailureReason
 }
 
 /** `libs/serde` behind the message domain's `SerdeSource` port.
@@ -280,21 +281,35 @@ final class ClusterSerdeSource[F[_]](
           // serialisation of an empty string, which would be an ordinary record with an empty payload.
           case None => Option.empty[Array[Byte]].asRight[KuiError].pure[F]
           case Some(input) =>
-            serdes.resolve(topic, target, requested).flatMap {
-              case Left(error) => error.asLeft[Option[Array[Byte]]].pure[F]
-              case Right(serde) =>
-                sync
-                  .defer(serde.serializer(topic, target, properties))
-                  .flatMap(serializer => sync.defer(serializer.serialize(input, List.empty[SerdeHeader])))
-                  .handleError(t => Left(SerializeFailure.encode(serde.name, classNameOnly(t))))
-                  .flatMap {
-                    case Right(bytes) => Some(bytes).asRight[KuiError].pure[F]
-                    // Terminal, unlike a decode failure: bytes KUI could not encode would put a record
-                    // in a topic that outlives the mistake.
-                    case Left(failure) =>
-                      record(metrics.serializeFailed(failure.serde, topic, failure.reason))
-                        .as(failure.toKuiError.asLeft[Option[Array[Byte]]])
-                  }
+            // Unlike browsing, which degrades to a fallback serde with a DecodeError marker so an operator
+            // can still inspect bytes, producing with no explicit serde override must never silently fall
+            // through to Json/String when the topic's configured serde (e.g. SchemaRegistry) is down — doing
+            // so would write unframed UTF-8 bytes into a schema-governed Kafka topic.
+            val unavailable: F[Option[(SerdeName, String)]] =
+              if requested.isEmpty then serdes.unavailableChoiceF(topic, target)
+              else Option.empty[(SerdeName, String)].pure[F]
+
+            unavailable.flatMap {
+              case Some((name, reason)) =>
+                record(metrics.serializeFailed(name, topic, SerializeFailureReason.Registry))
+                  .as(InfrastructureError.SerdeUnavailable(name.value, reason).asLeft[Option[Array[Byte]]])
+              case None =>
+                serdes.resolve(topic, target, requested).flatMap {
+                  case Left(error) => error.asLeft[Option[Array[Byte]]].pure[F]
+                  case Right(serde) =>
+                    sync
+                      .defer(serde.serializer(topic, target, properties))
+                      .flatMap(serializer => sync.defer(serializer.serialize(input, List.empty[SerdeHeader])))
+                      .handleError(t => Left(SerializeFailure.encode(serde.name, classNameOnly(t))))
+                      .flatMap {
+                        case Right(bytes) => Some(bytes).asRight[KuiError].pure[F]
+                        // Terminal, unlike a decode failure: bytes KUI could not encode would put a record
+                        // in a topic that outlives the mistake.
+                        case Left(failure) =>
+                          record(metrics.serializeFailed(failure.serde, topic, failure.reason))
+                            .as(failure.toKuiError.asLeft[Option[Array[Byte]]])
+                      }
+                }
             }
         }
     }

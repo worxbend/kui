@@ -171,4 +171,12 @@ final class Pbkdf2PasswordHasherSuite extends KuiIOSuite {
       assert(!wrong)
     }
   }
+
+  test("every PasswordAlgorithm value dispatches to a supported JCA SecretKeyFactory") {
+    PasswordAlgorithm.values.foreach { algorithm =>
+      val jcaName = Pbkdf2PasswordHasher.jcaAlgorithm(algorithm)
+      val factory = javax.crypto.SecretKeyFactory.getInstance(jcaName)
+      assertEquals(factory.getAlgorithm, jcaName)
+    }
+  }
 }

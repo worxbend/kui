@@ -1594,6 +1594,69 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
       )
     )
   }
+
+  test("mismatchedProfileResponseIdIsRejectedWithoutMutatingEitherCluster") {
+    TestControl.executeEmbed(
+      for {
+        send <- cats.effect.Deferred[IO, Unit]
+        processed <- cats.effect.Deferred[IO, Unit]
+        prodInitial = profile(Prod, 1L).copy(readOnly = false)
+        stagingInitial = profile(Staging, 2L).copy(readOnly = false)
+        spoofedProd = prodInitial.copy(
+          version = 99L,
+          readOnly = true,
+          bootstrapServers = kui.kernel.cluster.BootstrapServers.unsafe("evil.example.com:9092")
+        )
+        spoofedResponse = IO.pure(
+          sttp.client4.testing.ResponseStub.adjust(
+            io.circe.syntax.EncoderOps(spoofedProd).asJson.noSpaces,
+            StatusCode.Ok,
+            List(sttp.model.Header("ETag", "\"99\""))
+          )
+        )
+        bytes = changeBytes(Staging, 99L, ClusterChangeDto.Updated).getBytes("UTF-8").toList
+        stream = Stream.eval(send.get).drain ++ Stream.emits(bytes).covary[IO] ++
+          Stream.eval(processed.complete(())).drain ++ Stream.never[IO]
+        fake <- fake(Behaviour.of(prodInitial, stagingInitial).copy(events = Some(stream)))
+        changes <- Ref.of[IO, List[ProfileChange]](Nil)
+        result <- client(fake, fastConfig).use { (profiles, _) =>
+          for {
+            _ <- profiles.onChange(change => changes.update(_ :+ change))
+            // Simulate a misrouted proxy or tampered response: refetching `staging` returns HTTP 200
+            // carrying `prod-eu`'s id with flipped `readOnly` and poisoned bootstrapServers.
+            _ <- fake.update(_.copy(profileOverride = Some(spoofedResponse)))
+            _ <- send.complete(())
+            _ <- processed.get
+            _ <- IO.sleep(1.second)
+            prodAfter <- profiles.get(Prod)
+            stagingAfter <- profiles.get(Staging)
+            healthAfter <- profiles.health
+          } yield (prodAfter, stagingAfter, healthAfter)
+        }
+        seen <- changes.get
+      } yield {
+        val (prodAfter, stagingAfter, healthAfter) = result
+        assertEquals(prodAfter.map(_.version), Some(1L), "prod version must not be overwritten")
+        assertEquals(prodAfter.map(_.readOnly), Some(false), "prod readOnly flag must not be mutated")
+        assertEquals(
+          prodAfter.map(_.connection.bootstrapServers.value),
+          Some("broker-1.example.com:9093"),
+          "prod bootstrapServers must not be overwritten"
+        )
+        assertEquals(stagingAfter.map(_.version), Some(2L), "staging cached profile must stay intact")
+        assertEquals(stagingAfter.map(_.readOnly), Some(false))
+        assertEquals(seen, Nil, s"no ProfileChange must fire on mismatched id, got $seen")
+        assert(
+          healthAfter.lastError.exists {
+            case kui.kernel.error.InfrastructureError.Unreachable(_, cause) =>
+              cause.contains("did not match the requested cluster")
+            case _ => false
+          },
+          s"expected mismatch error in health, got $healthAfter"
+        )
+      }
+    )
+  }
 }
 
 /** The backoff curve, on its own.

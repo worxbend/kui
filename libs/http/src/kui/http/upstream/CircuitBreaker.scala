@@ -5,6 +5,7 @@ import java.time.Instant
 import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Success, Try}
 
+import cats.Functor
 import cats.effect.kernel.{Clock, Outcome, Ref, Resource, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -87,6 +88,14 @@ trait CircuitBreaker[F[_]] {
   def protect[A](call: F[A]): F[A] = protect(call)(_ => true)
 
   def state: F[CircuitState]
+
+  /** Returns `Some(openedAt)` while the circuit is actively open (before `resetTimeout` elapses), or `None`
+    * when closed, half-open, or eligible for a half-open probe.
+    *
+    * Defaults to `None` so external `CircuitBreaker` implementations remain source- and binary-compatible.
+    */
+  private[http] def openSince(using F: Functor[F]): F[Option[Instant]] =
+    F.as(state, None)
 
   /** Every transition, and only transitions: a circuit that stays open publishes nothing.
     *
@@ -183,6 +192,16 @@ object CircuitBreaker {
   ) extends CircuitBreaker[F] {
 
     def state: F[CircuitState] = memory.get.map(_.circuitState)
+
+    override private[http] def openSince(using Functor[F]): F[Option[Instant]] =
+      memory.get.flatMap {
+        case open: BreakerState.Open =>
+          Clock[F].monotonic.map { nowMono =>
+            if nowMono - open.openedAtMonotonic < resetTimeout then Some(open.openedAt)
+            else None
+          }
+        case _ => Temporal[F].pure(None)
+      }
 
     def events: Stream[F, CircuitEvent] = topic.subscribeUnbounded
 

@@ -12,7 +12,7 @@ import org.typelevel.log4cats.Logger
 
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
 import kui.kernel.ClusterId
-import kui.kernel.cluster.{ClientProperties, ClusterConnection}
+import kui.kernel.cluster.{BootstrapServers, ClientProperties, ClusterConnection, ClusterSecurity}
 import kui.kernel.error.KuiError
 
 /** One admin client per cluster: created on first use, shared by every caller, and replaced when a failure
@@ -69,6 +69,34 @@ object AdminClientPool {
   /** Maximum number of clients closed or abandoned concurrently during [[Impl.closeAll]]. */
   private val CloseParallelism: Int = 16
 
+  /** The connection fields that actually shape the underlying Kafka `Admin` client.
+    *
+    * Chunk sizes, parallelism, and refresh intervals are applied per call outside the client, so changing
+    * them keeps the pooled client warm. Changing bootstrap servers, security/credentials, raw overrides, or
+    * client-level timeouts produces a new fingerprint so `AdminClientPool` atomically replaces the client
+    * even if a request arrives before an asynchronous profile-watcher `evict` runs.
+    */
+  final private case class ClientFingerprint(
+      bootstrapServers: BootstrapServers,
+      security: ClusterSecurity,
+      overrides: ClientProperties,
+      requestTimeout: FiniteDuration,
+      apiTimeout: FiniteDuration
+  )
+
+  private object ClientFingerprint {
+    def of(connection: ClusterConnection): ClientFingerprint =
+      ClientFingerprint(
+        bootstrapServers = connection.bootstrapServers,
+        security = connection.security,
+        overrides = connection.overrides,
+        requestTimeout = connection.admin.requestTimeout,
+        apiTimeout = connection.admin.apiTimeout
+      )
+
+    given CanEqual[ClientFingerprint, ClientFingerprint] = CanEqual.derived
+  }
+
   /** What the pool holds for one cluster.
     *
     * `generation` is what makes invalidation idempotent under concurrency: `run` remembers the generation it
@@ -84,6 +112,7 @@ object AdminClientPool {
       client: Admin,
       clientId: ClientId,
       generation: Long,
+      fingerprint: ClientFingerprint,
       release: F[Unit]
   )
 
@@ -266,26 +295,46 @@ object AdminClientPool {
     private def closedError[A]: F[A] =
       Async[F].raiseError[A](new IllegalStateException("AdminClientPool is closed"))
 
-    private def entryFor(connection: ClusterConnection): F[Entry[F]] =
+    private def entryFor(connection: ClusterConnection): F[Entry[F]] = {
+      val wanted = ClientFingerprint.of(connection)
       state.get.flatMap { current =>
         if current.closed then closedError[Entry[F]]
         else
           current.entries.get(connection.id) match {
-            case Some(entry) => entry.pure[F]
-            case None =>
-              gateFor(connection.id).flatMap(_.permit.use(_ => getOrCreateUnderGate(connection)))
+            case Some(entry) if entry.fingerprint == wanted => entry.pure[F]
+            case _ =>
+              gateFor(connection.id).flatMap(_.permit.use(_ => getOrCreateUnderGate(connection, wanted)))
           }
       }
+    }
 
-    private def getOrCreateUnderGate(connection: ClusterConnection): F[Entry[F]] =
-      // Re-read inside the gate: ten concurrent first calls all miss above, and exactly one
-      // of them should create a client.
+    private def getOrCreateUnderGate(
+        connection: ClusterConnection,
+        wanted: ClientFingerprint
+    ): F[Entry[F]] =
+      // Re-read inside the gate: ten concurrent first calls (or callers observing a connection change)
+      // all miss above, and exactly one of them should replace or create the client.
       state.get.flatMap { inside =>
         if inside.closed then closedError[Entry[F]]
         else
           inside.entries.get(connection.id) match {
-            case Some(entry) => entry.pure[F]
-            case None => create(connection)
+            case Some(entry) if entry.fingerprint == wanted => entry.pure[F]
+            case Some(stale) =>
+              remove(connection.id, stale.generation).flatMap { removed =>
+                AdminLogging
+                  .bestEffort(log)(
+                    _.debug(
+                      s"admin client for cluster ${connection.id.value} (generation ${stale.generation}) " +
+                        "replaced after connection change"
+                    )
+                  )
+                  .whenA(removed) >>
+                  state.get.flatMap { afterRemove =>
+                    if afterRemove.closed then closedError[Entry[F]]
+                    else create(connection, wanted)
+                  }
+              }
+            case None => create(connection, wanted)
           }
       }
 
@@ -303,7 +352,7 @@ object AdminClientPool {
           }
       }
 
-    private def create(connection: ClusterConnection): F[Entry[F]] =
+    private def create(connection: ClusterConnection, fingerprint: ClientFingerprint): F[Entry[F]] =
       for {
         clientId <- ClientId.next[F](ClientPurpose.Admin, connection.id)
         // Uncancellable from the moment the keystore files exist to the moment the entry is in the
@@ -320,7 +369,7 @@ object AdminClientPool {
                 releaseProperties.attempt.void >> Async[F]
                   .raiseError[Entry[F]](KafkaClientConfigurationFailure(error))
               case Right(properties) =>
-                openClient(connection, clientId, properties, releaseProperties)
+                openClient(connection, clientId, fingerprint, properties, releaseProperties)
             }
           } yield entry
         }
@@ -329,6 +378,7 @@ object AdminClientPool {
     private def openClient(
         connection: ClusterConnection,
         clientId: ClientId,
+        fingerprint: ClientFingerprint,
         properties: ClientProperties,
         releaseProperties: F[Unit]
     ): F[Entry[F]] =
@@ -354,6 +404,7 @@ object AdminClientPool {
               client,
               clientId,
               generation,
+              fingerprint,
               Async[F].uncancelable(_ => releaseClient.attempt.void >> releaseProperties.attempt.void)
             )
             inserted <- state.modify { current =>

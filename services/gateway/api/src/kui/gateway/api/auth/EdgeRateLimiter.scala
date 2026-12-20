@@ -1,8 +1,5 @@
 package kui.gateway.api.auth
 
-import java.time.{Duration, Instant}
-import java.util.concurrent.TimeUnit
-
 import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
@@ -32,7 +29,7 @@ final class EdgeRateLimiter[F[_]: Sync] private (
       maxAttempts: Int,
       window: FiniteDuration
   ): F[Option[FiniteDuration]] =
-    Clock[F].realTimeInstant.flatMap { now =>
+    Clock[F].monotonic.flatMap { now =>
       state.modify { current =>
         val live = current.prune(now)
         live.entries.get(key) match {
@@ -48,7 +45,7 @@ final class EdgeRateLimiter[F[_]: Sync] private (
               .getOrElse(EdgeRateLimiter.MinRetryAfter)
             (live, Some(retryAfter))
           case None =>
-            val expiresAt = now.plusNanos(window.toNanos)
+            val expiresAt = now + window
             val seq = live.nextSeq
             val next = EdgeRateLimiter.State(
               entries = live.entries.updated(key, EdgeRateLimiter.Window(1, expiresAt, seq)),
@@ -56,6 +53,23 @@ final class EdgeRateLimiter[F[_]: Sync] private (
               nextSeq = seq + 1L
             )
             (next, None)
+        }
+      }
+    }
+
+  /** Read-only check for whether `key` has already exhausted `maxAttempts` in its live window, without
+    * spending budget or inserting new entries.
+    */
+  private[auth] def retryAfterIfExhausted(
+      key: String,
+      maxAttempts: Int
+  ): F[Option[FiniteDuration]] =
+    Clock[F].monotonic.flatMap { now =>
+      state.get.map { current =>
+        current.entries.get(key) match {
+          case Some(EdgeRateLimiter.Window(count, expiresAt, _)) if now < expiresAt && count >= maxAttempts =>
+            Some(EdgeRateLimiter.remainingDuration(now, expiresAt))
+          case _ => None
         }
       }
     }
@@ -77,14 +91,13 @@ object EdgeRateLimiter {
 
   private[auth] val MinRetryAfter: FiniteDuration = 1.second
 
-  private[auth] def remainingDuration(now: Instant, expiresAt: Instant): FiniteDuration = {
-    val remaining = Duration.between(now, expiresAt)
-    if remaining.isZero || remaining.isNegative then MinRetryAfter
-    else {
-      val nanos = remaining.toNanos
-      if nanos < MinRetryAfter.toNanos then MinRetryAfter
-      else FiniteDuration(nanos, TimeUnit.NANOSECONDS)
-    }
+  private[auth] def remainingDuration(
+      now: FiniteDuration,
+      expiresAt: FiniteDuration
+  ): FiniteDuration = {
+    val remaining = expiresAt - now
+    if remaining <= MinRetryAfter then MinRetryAfter
+    else remaining
   }
 
   /** Formats a retry delay as RFC 9110 `Retry-After` delta-seconds (ceiling, minimum 1). */
@@ -96,24 +109,22 @@ object EdgeRateLimiter {
     math.max(1L, seconds).toString
   }
 
-  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
-
-  final private case class Window(count: Int, expiresAt: Instant, seq: Long)
+  final private case class Window(count: Int, expiresAt: FiniteDuration, seq: Long)
 
   final private case class State(
       entries: Map[String, Window],
-      byExpiry: TreeMap[(Instant, Long), String],
+      byExpiry: TreeMap[(FiniteDuration, Long), String],
       nextSeq: Long
   ) {
-    def prune(now: Instant): State = {
+    def prune(now: FiniteDuration): State = {
       @annotation.tailrec
       def loop(
           curEntries: Map[String, Window],
-          curExpiry: TreeMap[(Instant, Long), String],
+          curExpiry: TreeMap[(FiniteDuration, Long), String],
           changed: Boolean
       ): State =
         curExpiry.headOption match {
-          case Some((expiryKey @ (expiresAt, _), key)) if !now.isBefore(expiresAt) =>
+          case Some((expiryKey @ (expiresAt, _), key)) if now >= expiresAt =>
             loop(curEntries - key, curExpiry - expiryKey, changed = true)
           case _ =>
             if changed then State(curEntries, curExpiry, nextSeq) else this
@@ -124,7 +135,7 @@ object EdgeRateLimiter {
   }
 
   private object State {
-    val Empty: State = State(Map.empty, TreeMap.empty[(Instant, Long), String], 0L)
+    val Empty: State = State(Map.empty, TreeMap.empty[(FiniteDuration, Long), String], 0L)
   }
 
   /** Allocates a fresh limiter suspended in `F`. Preferred in production wiring (ADR-010). */

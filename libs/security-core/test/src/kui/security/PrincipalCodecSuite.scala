@@ -190,6 +190,40 @@ final class PrincipalCodecSuite extends FunSuite {
         assertEquals(failure.message, "'bad\\r\\n\\u001bkind' is not a principal kind")
       case other => fail(s"expected DecodingFailure for control-char kind, got $other")
     }
+
+    val fieldHistoryCases = List(
+      "sub" -> mutate("sub", io.circe.Json.fromString("")),
+      "roles" -> mutate("roles", io.circe.Json.arr(io.circe.Json.fromString(""))),
+      "iat" -> mutate("iat", io.circe.Json.fromLong(Long.MaxValue)),
+      "exp" -> mutate("exp", io.circe.Json.fromLong(Long.MinValue)),
+      "aud" -> mutate("aud", io.circe.Json.fromString("Invalid Aud"))
+    )
+    fieldHistoryCases.foreach { case (field, token) =>
+      io.circe.parser.decode[PrincipalClaims](token.value) match {
+        case Left(failure: io.circe.DecodingFailure) =>
+          assertEquals(failure.history, List(io.circe.CursorOp.DownField(field)), clue = field)
+        case other => fail(s"expected DecodingFailure with DownField($field), got $other")
+      }
+    }
+
+    val missingReqBody = SignedPrincipal.unsafe(
+      validJson
+        .mapObject(
+          _.add(
+            "req",
+            io.circe.Json.obj("m" -> io.circe.Json.fromString("GET"), "p" -> io.circe.Json.fromString("/x"))
+          )
+        )
+        .noSpaces
+    )
+    io.circe.parser.decode[PrincipalClaims](missingReqBody.value) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(
+          failure.history,
+          List(io.circe.CursorOp.DownField("b"), io.circe.CursorOp.DownField("req"))
+        )
+      case other => fail(s"expected DecodingFailure for req.b, got $other")
+    }
   }
 
   test("an empty header is not a token") {

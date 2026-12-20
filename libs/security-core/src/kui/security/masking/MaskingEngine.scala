@@ -1,10 +1,11 @@
 package kui.security.masking
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.matching.Regex
 
 import cats.Eval
-import io.circe.{parser, Json, JsonObject}
+import io.circe.{parser, Json, JsonNumber, JsonObject}
 
 import kui.kernel.TopicName
 import kui.kernel.serde.{PayloadKind, Target}
@@ -165,7 +166,8 @@ object MaskingEngine {
         case PayloadKind.Json =>
           try
             parser.parse(text) match {
-              case Right(json) => renderNoSpaces(maskJsonApplicable(applicable, json))
+              case Right(json) =>
+                renderNoSpacesWithCapacity(maskJsonApplicable(applicable, json), text.length)
               case Left(_) => maskTextApplicable(applicable, text)
             }
           catch {
@@ -173,85 +175,164 @@ object MaskingEngine {
           }
       }
 
+  private val HexDigits: String = "0123456789abcdef"
+
   private enum RenderStep {
     case Emit(json: Json)
-    case ArrayNext(values: Vector[Json], index: Int)
-    case ObjectNext(entries: Vector[(String, Json)], index: Int)
+    case ArrayNext(iter: Iterator[Json])
+    case ObjectNext(iter: Iterator[(String, Json)])
+    case CloseArray
+    case CloseObject
   }
 
   /** Stack-safe compact JSON serializer matching Circe's `Json.noSpaces` byte for byte.
     *
     * Circe 0.14's `Printer.noSpaces` recurses directly on the JVM call stack for nested arrays and objects,
-    * which throws `StackOverflowError` on documents nested several thousand levels deep. Leaf encoding still
-    * delegates to Circe so string escaping and number formatting stay identical.
+    * which throws `StackOverflowError` on documents nested several thousand levels deep. Numbers and strings
+    * are written directly into the target `StringBuilder` using Circe 0.14's exact escaping rules.
     */
-  private[masking] def renderNoSpaces(root: Json): String = {
-    val sb = new java.lang.StringBuilder()
+  private[masking] def renderNoSpaces(root: Json): String =
+    renderNoSpacesWithCapacity(root, 64)
 
-    @tailrec
-    def loop(stack: List[RenderStep]): Unit =
-      stack match {
-        case Nil => ()
-        case RenderStep.Emit(json) :: rest =>
-          val next = json.fold(
-            jsonNull = {
-              val _ = sb.append("null")
-              rest
-            },
-            jsonBoolean = flag => {
-              val _ = sb.append(if flag then "true" else "false")
-              rest
-            },
-            jsonNumber = _ => {
-              val _ = sb.append(json.noSpaces)
-              rest
-            },
-            jsonString = _ => {
-              val _ = sb.append(json.noSpaces)
-              rest
-            },
-            jsonArray = values =>
-              if values.isEmpty then {
-                val _ = sb.append("[]")
-                rest
-              } else {
-                val _ = sb.append('[')
-                RenderStep.Emit(values(0)) :: RenderStep.ArrayNext(values, 1) :: rest
-              },
-            jsonObject = obj => {
-              val entries = obj.toVector
-              if entries.isEmpty then {
-                val _ = sb.append("{}")
-                rest
-              } else {
-                val first = entries(0)
-                val _ = sb.append('{').append(Json.fromString(first._1).noSpaces).append(':')
-                RenderStep.Emit(first._2) :: RenderStep.ObjectNext(entries, 1) :: rest
-              }
-            }
-          )
-          loop(next)
-        case RenderStep.ArrayNext(values, index) :: rest =>
-          if index >= values.length then {
-            val _ = sb.append(']')
-            loop(rest)
-          } else {
-            val _ = sb.append(',')
-            loop(RenderStep.Emit(values(index)) :: RenderStep.ArrayNext(values, index + 1) :: rest)
-          }
-        case RenderStep.ObjectNext(entries, index) :: rest =>
-          if index >= entries.length then {
-            val _ = sb.append('}')
-            loop(rest)
-          } else {
-            val entry = entries(index)
-            val _ = sb.append(',').append(Json.fromString(entry._1).noSpaces).append(':')
-            loop(RenderStep.Emit(entry._2) :: RenderStep.ObjectNext(entries, index + 1) :: rest)
-          }
+  private def renderNoSpacesWithCapacity(root: Json, initialCapacity: Int): String = {
+    val sb = new java.lang.StringBuilder(math.max(16, initialCapacity))
+    val stack = new mutable.ArrayDeque[RenderStep](8)
+
+    val folder: Json.Folder[Unit] = new Json.Folder[Unit] {
+      def onNull: Unit = {
+        val _ = sb.append("null")
       }
 
-    loop(List(RenderStep.Emit(root)))
+      def onBoolean(value: Boolean): Unit = {
+        val _ = sb.append(if value then "true" else "false")
+      }
+
+      def onNumber(value: JsonNumber): Unit = {
+        val _ = sb.append(value.toString)
+      }
+
+      def onString(value: String): Unit =
+        appendJsonString(sb, value)
+
+      def onArray(values: Vector[Json]): Unit =
+        if values.isEmpty then {
+          val _ = sb.append("[]")
+        } else {
+          val _ = sb.append('[')
+          val iter = values.iterator
+          val first = iter.next()
+          val _ = stack.append(if iter.hasNext then RenderStep.ArrayNext(iter) else RenderStep.CloseArray)
+          if first.isArray || first.isObject then {
+            val _ = stack.append(RenderStep.Emit(first))
+          } else first.foldWith(this)
+        }
+
+      def onObject(obj: JsonObject): Unit = {
+        val entries = obj.toIterable.iterator
+        if !entries.hasNext then {
+          val _ = sb.append("{}")
+        } else {
+          val first = entries.next()
+          val _ = sb.append('{')
+          appendJsonString(sb, first._1)
+          val _ = sb.append(':')
+          val _ =
+            stack.append(if entries.hasNext then RenderStep.ObjectNext(entries) else RenderStep.CloseObject)
+          if first._2.isArray || first._2.isObject then {
+            val _ = stack.append(RenderStep.Emit(first._2))
+          } else first._2.foldWith(this)
+        }
+      }
+    }
+
+    @tailrec
+    def loop(): Unit =
+      if stack.isEmpty then ()
+      else {
+        stack.last match {
+          case RenderStep.Emit(json) =>
+            val _ = stack.removeLast()
+            json.foldWith(folder)
+          case RenderStep.ArrayNext(iter) =>
+            if iter.hasNext then {
+              val _ = sb.append(',')
+              iter.next().foldWith(folder)
+            } else {
+              val _ = stack.removeLast()
+              val _ = sb.append(']')
+            }
+          case RenderStep.ObjectNext(iter) =>
+            if iter.hasNext then {
+              val entry = iter.next()
+              val _ = sb.append(',')
+              appendJsonString(sb, entry._1)
+              val _ = sb.append(':')
+              entry._2.foldWith(folder)
+            } else {
+              val _ = stack.removeLast()
+              val _ = sb.append('}')
+            }
+          case RenderStep.CloseArray =>
+            val _ = stack.removeLast()
+            val _ = sb.append(']')
+          case RenderStep.CloseObject =>
+            val _ = stack.removeLast()
+            val _ = sb.append('}')
+        }
+        loop()
+      }
+
+    root.foldWith(folder)
+    loop()
     sb.toString
+  }
+
+  private def appendJsonString(sb: java.lang.StringBuilder, value: String): Unit = {
+    val _ = sb.append('"')
+    val len = value.length
+
+    @tailrec
+    def loop(index: Int, chunkStart: Int): Unit =
+      if index >= len then {
+        if chunkStart < len then {
+          val _ = sb.append(value, chunkStart, len)
+        }
+        val _ = sb.append('"')
+      } else {
+        val ch = value.charAt(index)
+        val escaped: Char = ch match {
+          case '"' => '"'
+          case '\\' => '\\'
+          case '\b' => 'b'
+          case '\f' => 'f'
+          case '\n' => 'n'
+          case '\r' => 'r'
+          case '\t' => 't'
+          case c if Character.isISOControl(c) => '\u0001'
+          case _ => '\u0000'
+        }
+        if escaped == '\u0000' then loop(index + 1, chunkStart)
+        else {
+          if chunkStart < index then {
+            val _ = sb.append(value, chunkStart, index)
+          }
+          val _ = sb.append('\\')
+          if escaped == '\u0001' then {
+            val code = ch.toInt
+            val _ = sb
+              .append('u')
+              .append(HexDigits.charAt((code >>> 12) & 0xf))
+              .append(HexDigits.charAt((code >>> 8) & 0xf))
+              .append(HexDigits.charAt((code >>> 4) & 0xf))
+              .append(HexDigits.charAt(code & 0xf))
+          } else {
+            val _ = sb.append(escaped)
+          }
+          loop(index + 1, index + 1)
+        }
+      }
+
+    loop(0, 0)
   }
 
   private def maskHeadersApplicable(
@@ -337,75 +418,112 @@ object MaskingEngine {
     * terminating without a depth counter because `Json` is a finite tree.
     */
   private def walk(rule: MaskingRule, json: Json): Eval[Json] =
-    json.fold(
-      jsonNull = Eval.now(json),
-      jsonBoolean = _ => Eval.now(json),
-      jsonNumber = _ => Eval.now(json),
-      jsonString = _ => Eval.now(json),
-      jsonArray = values => walkArray(rule, values, json),
-      jsonObject = obj => walkObject(rule, obj, json)
-    )
-
-  final private case class CopyOnWriteState[A](changed: Boolean, reversed: List[A])
-
-  private def advanceCopyOnWrite[A](
-      items: Vector[A],
-      index: Int,
-      state: CopyOnWriteState[A],
-      unchanged: Boolean,
-      replacement: => Option[A]
-  ): CopyOnWriteState[A] =
-    if !state.changed && unchanged then state
-    else {
-      val base = if state.changed then state.reversed else prependPrefix(items, 0, index, Nil)
-      CopyOnWriteState(changed = true, reversed = replacement.fold(base)(_ :: base))
-    }
+    if !json.isArray && !json.isObject then Eval.now(json)
+    else
+      json.arrayOrObject(
+        or = Eval.now(json),
+        jsonArray = values => walkArray(rule, values, json),
+        jsonObject = obj => walkObject(rule, obj, json)
+      )
 
   private def walkArray(rule: MaskingRule, values: Vector[Json], original: Json): Eval[Json] = {
     val len = values.length
-    def loop(index: Int, state: CopyOnWriteState[Json]): Eval[Json] =
-      if index >= len then
-        Eval.now(if state.changed then Json.fromValues(state.reversed.reverse) else original)
-      else {
-        val current = values(index)
-        Eval.defer(walk(rule, current)).flatMap { walked =>
-          val next = advanceCopyOnWrite(values, index, state, walked eq current, Some(walked))
-          loop(index + 1, next)
+
+    def step(index: Int, changed: Boolean, reversed: List[Json]): Eval[Json] = {
+      @tailrec
+      def loop(i: Int, ch: Boolean, rev: List[Json]): Eval[Json] =
+        if i >= len then Eval.now(if ch then Json.fromValues(rev.reverse) else original)
+        else {
+          val current = values(i)
+          if !current.isArray && !current.isObject then loop(i + 1, ch, if ch then current :: rev else rev)
+          else
+            Eval.defer(walk(rule, current)).flatMap { walked =>
+              if walked eq current then step(i + 1, ch, if ch then current :: rev else rev)
+              else {
+                val base = if ch then rev else prependPrefix(values, 0, i, Nil)
+                step(i + 1, changed = true, walked :: base)
+              }
+            }
         }
-      }
-    loop(0, CopyOnWriteState(changed = false, Nil))
+
+      loop(index, changed, reversed)
+    }
+
+    step(0, changed = false, Nil)
   }
 
-  private def walkObjectEntry(rule: MaskingRule, name: String, value: Json): Eval[Option[Json]] =
-    if fieldMatches(rule, name) then maskLeaf(rule.kind, value)
-    else walk(rule, value).map(Some(_))
-
   private def walkObject(rule: MaskingRule, obj: JsonObject, original: Json): Eval[Json] = {
-    val entries = obj.toVector
-    val len = entries.length
-    def loop(index: Int, state: CopyOnWriteState[(String, Json)]): Eval[Json] =
-      if index >= len then
-        Eval.now(
-          if state.changed then Json.fromJsonObject(JsonObject.fromIterable(state.reversed.reverse))
-          else original
-        )
-      else {
-        val entry = entries(index)
-        val name = entry._1
-        val value = entry._2
-        Eval.defer(walkObjectEntry(rule, name, value)).flatMap { updated =>
-          val unchanged = updated.exists(_ eq value)
-          val next = advanceCopyOnWrite(entries, index, state, unchanged, updated.map(name -> _))
-          loop(index + 1, next)
+    val iter = obj.toIterable.iterator
+
+    def step(index: Int, changed: Boolean, reversed: List[(String, Json)]): Eval[Json] = {
+      @tailrec
+      def loop(i: Int, ch: Boolean, rev: List[(String, Json)]): Eval[Json] =
+        if !iter.hasNext then
+          Eval.now(
+            if ch then Json.fromJsonObject(JsonObject.fromIterable(rev.reverse))
+            else original
+          )
+        else {
+          val entry = iter.next()
+          val name = entry._1
+          val value = entry._2
+          if fieldMatches(rule, name) then
+            rule.kind match {
+              case MaskingKind.Remove =>
+                val base = if ch then rev else prependPrefixFromObject(obj, i)
+                loop(i + 1, ch = true, base)
+
+              case MaskingKind.Replace(replacement) =>
+                val base = if ch then rev else prependPrefixFromObject(obj, i)
+                loop(i + 1, ch = true, (name -> Json.fromString(replacement)) :: base)
+
+              case mask @ MaskingKind.Mask(_, _) =>
+                if value.isNull then loop(i + 1, ch, if ch then entry :: rev else rev)
+                else if !value.isArray && !value.isObject then {
+                  val masked = maskPrimitiveJson(mask, value)
+                  val base = if ch then rev else prependPrefixFromObject(obj, i)
+                  loop(i + 1, ch = true, (name -> masked) :: base)
+                } else
+                  Eval.defer(maskJsonValue(mask, value)).flatMap { masked =>
+                    if masked eq value then step(i + 1, ch, if ch then entry :: rev else rev)
+                    else {
+                      val base = if ch then rev else prependPrefixFromObject(obj, i)
+                      step(i + 1, changed = true, (name -> masked) :: base)
+                    }
+                  }
+            }
+          else if !value.isArray && !value.isObject then loop(i + 1, ch, if ch then entry :: rev else rev)
+          else
+            Eval.defer(walk(rule, value)).flatMap { walked =>
+              if walked eq value then step(i + 1, ch, if ch then entry :: rev else rev)
+              else {
+                val base = if ch then rev else prependPrefixFromObject(obj, i)
+                step(i + 1, changed = true, (name -> walked) :: base)
+              }
+            }
         }
-      }
-    loop(0, CopyOnWriteState(changed = false, Nil))
+
+      loop(index, changed, reversed)
+    }
+
+    step(0, changed = false, Nil)
   }
 
   @tailrec
   private def prependPrefix[A](items: Vector[A], index: Int, end: Int, acc: List[A]): List[A] =
     if index >= end then acc
     else prependPrefix(items, index + 1, end, items(index) :: acc)
+
+  private def prependPrefixFromObject(obj: JsonObject, count: Int): List[(String, Json)] = {
+    val prefixIter = obj.toIterable.iterator
+
+    @tailrec
+    def copy(remaining: Int, acc: List[(String, Json)]): List[(String, Json)] =
+      if remaining <= 0 || !prefixIter.hasNext then acc
+      else copy(remaining - 1, prefixIter.next() :: acc)
+
+    copy(count, Nil)
+  }
 
   /** One matched value.
     *
@@ -425,15 +543,25 @@ object MaskingEngine {
     }
 
   private def maskJsonValue(mask: MaskingKind.Mask, value: Json): Eval[Json] =
+    if value.isNull then Eval.now(value)
+    else if !value.isArray && !value.isObject then Eval.now(maskPrimitiveJson(mask, value))
+    else
+      value.arrayOrObject(
+        or = Eval.now(value),
+        jsonArray = values => traverseEval(values)(v => maskJsonValue(mask, v)).map(Json.fromValues),
+        jsonObject = obj =>
+          traverseEvalIter(obj.toIterable.iterator)(entry => maskJsonValue(mask, entry._2).map(entry._1 -> _))
+            .map(entries => Json.fromJsonObject(JsonObject.fromIterable(entries)))
+      )
+
+  private def maskPrimitiveJson(mask: MaskingKind.Mask, value: Json): Json =
     value.fold(
-      jsonNull = Eval.now(value),
-      jsonBoolean = flag => Eval.now(Json.fromString(maskKeepingEnds(flag.toString, mask))),
-      jsonNumber = number => Eval.now(Json.fromString(maskKeepingEnds(number.toString, mask))),
-      jsonString = text => Eval.now(Json.fromString(maskKeepingEnds(text, mask))),
-      jsonArray = values => traverseEval(values)(v => maskJsonValue(mask, v)).map(Json.fromValues),
-      jsonObject = obj =>
-        traverseEval(obj.toVector)(entry => maskJsonValue(mask, entry._2).map(entry._1 -> _))
-          .map(entries => Json.fromJsonObject(JsonObject.fromIterable(entries)))
+      jsonNull = value,
+      jsonBoolean = flag => Json.fromString(maskKeepingEnds(flag.toString, mask)),
+      jsonNumber = number => Json.fromString(maskKeepingEnds(number.toString, mask)),
+      jsonString = text => Json.fromString(maskKeepingEnds(text, mask)),
+      jsonArray = _ => value,
+      jsonObject = _ => value
     )
 
   private def traverseEval[A, B](items: Vector[A])(f: A => Eval[B]): Eval[List[B]] = {
@@ -442,6 +570,13 @@ object MaskingEngine {
       if index >= len then Eval.now(reversed.reverse)
       else Eval.defer(f(items(index))).flatMap(mapped => loop(index + 1, mapped :: reversed))
     loop(0, Nil)
+  }
+
+  private def traverseEvalIter[A, B](iter: Iterator[A])(f: A => Eval[B]): Eval[List[B]] = {
+    def loop(reversed: List[B]): Eval[List[B]] =
+      if !iter.hasNext then Eval.now(reversed.reverse)
+      else Eval.defer(f(iter.next())).flatMap(mapped => loop(mapped :: reversed))
+    loop(Nil)
   }
 
   /** The string form of a rule, which is what a non-JSON payload and a header value get.

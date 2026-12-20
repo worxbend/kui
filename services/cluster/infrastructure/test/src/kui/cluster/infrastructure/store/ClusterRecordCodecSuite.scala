@@ -224,6 +224,52 @@ final class ClusterRecordCodecSuite extends KuiSuite {
     }
   }
 
+  test("aRecordWithPrefixedReservedPropertyOrBootstrapControllersIsRefused") {
+    List(
+      "producer.override.sasl.jaas.config",
+      "listener.name.internal.sasl.jaas.config",
+      "admin.override.security.protocol",
+      "bootstrap.controllers"
+    ).foreach { key =>
+      val payload = ClusterRecordCodec
+        .encode(loud)
+        .deepMerge(
+          Json.obj(
+            "properties" -> Json.obj(
+              key -> Json.obj("value" -> Json.fromString("anything"))
+            )
+          )
+        )
+
+      ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+        case Right(profile) => fail(s"prefixed reserved key '$key' must not decode: $profile")
+        case Left(why) =>
+          assert(why.contains("not configured correctly"), why)
+          assert(why.contains(key), s"expected '$key' in failure: $why")
+      }
+    }
+  }
+
+  test("aRecordWithPostTrimCollidingPropertyKeysIsRefused") {
+    val payload = ClusterRecordCodec
+      .encode(loud)
+      .deepMerge(
+        Json.obj(
+          "properties" -> Json.obj(
+            "metadata.max.age.ms" -> Json.obj("value" -> Json.fromString("1000")),
+            " metadata.max.age.ms " -> Json.obj("value" -> Json.fromString("2000"))
+          )
+        )
+      )
+
+    ClusterRecordCodec.decode(loud.id, loud.version, loud.origin, payload) match {
+      case Right(profile) => fail(s"colliding property keys must not decode: $profile")
+      case Left(why) =>
+        assert(why.contains("not configured correctly"), why)
+        assert(why.contains("more than once"), s"expected duplicate detail in failure: $why")
+    }
+  }
+
   List(
     "Long.MinValue" -> Long.MinValue,
     "Long.MaxValue" -> Long.MaxValue,

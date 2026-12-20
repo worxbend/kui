@@ -147,6 +147,7 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
     val bearerFromSecret = SchemaRegistryAuth.bearer(Secret(token))
 
     assertEquals(SchemaRegistryAuth.Anonymous.toString, "Anonymous")
+    assertEquals(SchemaRegistryAuth.External.toString, "External")
     assertEquals(basic.toString, "Basic(kui-user, ***)")
     assertEquals(basicFromSecret, basic)
     assertEquals(bearer.toString, "Bearer(***)")
@@ -157,11 +158,13 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
 
     val basicConfig = SchemaRegistryConfig(NonEmptyList.one(base), auth = basic)
     val bearerConfig = SchemaRegistryConfig(NonEmptyList.one(base), auth = bearer)
+    val externalConfig = SchemaRegistryConfig(NonEmptyList.one(base), auth = SchemaRegistryAuth.External)
 
     RedactionAssertions.assertNoLeak(basicConfig.toString, password)
     RedactionAssertions.assertNoLeak(bearerConfig.toString, token)
     assert(basicConfig.toString.contains("Basic(kui-user, ***)"), basicConfig.toString)
     assert(bearerConfig.toString.contains("Bearer(***)"), bearerConfig.toString)
+    assert(externalConfig.toString.contains("External"), externalConfig.toString)
   }
 
   test(
@@ -528,6 +531,28 @@ final class SchemaRegistryHttpSuite extends KuiIOSuite {
       assertEquals(serverError._1, Left(InfrastructureError.Upstream(SchemaRegistry.UpstreamName, 502)))
       assertEquals(serverError._2, 0)
       assert(!serverError._1.left.exists(_.message.contains("hunter2")))
+    }
+  }
+
+  test("SchemaRegistryAuth.External fails closed in SchemaRegistry.http with zero HTTP requests") {
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.Ok)))
+      client = SchemaRegistry.http[IO](backend, base, SchemaRegistryAuth.External)
+      byId <- client.schemaById(1)
+      bySubject <- client.latestForSubject("orders-value")
+      invalidId <- client.schemaById(0)
+      invalidSubject <- client.latestForSubject("../secret")
+      made <- calls.get
+    } yield {
+      assertEquals(made, 0, "External auth passed to SchemaRegistry.http must never send anonymous requests")
+      assertEquals(byId, Left(InfrastructureError.AuthFailed(SchemaRegistry.UpstreamName)))
+      assertEquals(byId.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(bySubject, Left(InfrastructureError.AuthFailed(SchemaRegistry.UpstreamName)))
+      assertEquals(bySubject.left.map(_.code), Left(ErrorCode.UpstreamAuth))
+      assertEquals(invalidId.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(invalidSubject.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
 

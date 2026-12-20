@@ -19,6 +19,12 @@ import kui.security.{Principal, SignedPrincipal}
   */
 trait TypedStreamRejection {
   def error: KuiError
+
+  /** Whether this rejection originated from a local client pool, shutdown, or URL-policy refusal rather than
+    * an upstream failure. Local refusals still surface their typed error to the browser without dimming a
+    * healthy upstream in `CapabilityRegistry`.
+    */
+  def isLocalRefusal: Boolean = false
 }
 
 /** Everything a call carries that is not part of the endpoint's own input.

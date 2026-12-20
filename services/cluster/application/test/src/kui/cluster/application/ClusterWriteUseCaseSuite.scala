@@ -8,8 +8,8 @@ import cats.effect.kernel.Resource
 import kui.cluster.application.fakes.FakeClusterConfigStore
 import kui.cluster.domain.*
 import kui.kernel.ClusterId
-import kui.kernel.cluster.ClusterSecurity
-import kui.kernel.error.{ErrorCode, InfrastructureError}
+import kui.kernel.cluster.{BootstrapServers, ClusterSecurity}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -47,13 +47,19 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
 
   private def rig(
       static: List[ClusterProfile],
-      stored: List[ClusterProfile]
+      stored: List[ClusterProfile],
+      bootstrapPolicy: BootstrapPolicy[IO] = BootstrapPolicy.allowAll[IO]
   ): Resource[IO, Rig] =
     for {
       logger <- Resource.eval(FakeStructuredLogger[IO])
       store <- Resource.eval(FakeClusterConfigStore.make[IO](stored))
       registry <- ClusterRegistry.make[IO](static, store, clock, logger)
-    } yield Rig(registry, store, ClusterWriteUseCase.make[IO](registry, store, logger), logger)
+    } yield Rig(
+      registry,
+      store,
+      ClusterWriteUseCase.make[IO](registry, store, logger, bootstrapPolicy),
+      logger
+    )
 
   test("put creates a new cluster at ProfileVersion.Static and reloads the registry before returning") {
     val candidate = profile("prod", ProfileVersion.Static, ProfileOrigin.Stored, name = Some("Prod EU"))
@@ -319,6 +325,41 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
         assertEquals(deleteLog.context.get("principal.kind"), Some("bearer"))
         assertEquals(deleteLog.context.get("outcome"), Some("succeeded"))
         assertEquals(deleteLog.context.get("version.from"), Some("1"))
+      }
+    }
+  }
+
+  test("put rejects targets refused by bootstrapPolicy before touching the store or registry") {
+    val refusedError = ApplicationError.Invalid(
+      "the cluster is not valid",
+      List(FieldError.of("bootstrapServers", "bootstrap address is not allowed by the deployment URL policy"))
+    )
+    val denyingPolicy = new BootstrapPolicy[IO] {
+      def check(bootstrap: BootstrapServers) = IO.pure(Left(refusedError))
+    }
+    val candidate = profile("prod", ProfileVersion.Static, ProfileOrigin.Stored, name = Some("Prod EU"))
+
+    rig(static = Nil, stored = Nil, bootstrapPolicy = denyingPolicy).use { env =>
+      for {
+        before <- env.registry.snapshot
+        _ <- env.logger.reset
+        outcome <- env.writes.put(candidate, ProfileVersion.Static, "0123456789abcdef", "session")
+        after <- env.registry.snapshot
+        calls <- env.store.calls
+        entries <- env.logger.entries
+      } yield {
+        assertEquals(outcome, Left(refusedError))
+        assertEquals(after, before)
+        assert(
+          !calls.exists(_.startsWith("put:")),
+          s"store.put must not be called when bootstrapPolicy refuses: $calls"
+        )
+
+        val warnings = entries.filter(_.level == "warn")
+        assertEquals(warnings.size, 1, entries.toString)
+        assertEquals(warnings.head.context.get("outcome"), Some("rejected"))
+        assertEquals(warnings.head.context.get("user.id"), Some("0123456789abcdef"))
+        assertEquals(warnings.head.context.get("cluster.id"), Some("prod"))
       }
     }
   }

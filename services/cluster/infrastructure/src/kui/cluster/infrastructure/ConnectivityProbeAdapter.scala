@@ -1,6 +1,7 @@
 package kui.cluster.infrastructure
 
 import java.net.InetAddress
+import java.util.Locale
 
 import scala.concurrent.duration.*
 
@@ -11,9 +12,9 @@ import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.{ClusterProfile, Connectivity, ConnectivityProbe}
-import kui.config.{SafeUrl, UrlPolicy}
+import kui.config.UrlPolicy
 import kui.kafka.admin as adm
-import kui.kernel.cluster.ClusterConnection
+import kui.kernel.cluster.{BootstrapServers, ClusterConnection}
 import kui.kernel.error.{ErrorCode, KuiError}
 
 /** "Can KUI talk to this cluster, and if not, what kind of no?"
@@ -56,18 +57,18 @@ final class ConnectivityProbeAdapter[F[_]] private (
       else
         withBulkhead {
           checkResolvedPolicy(profile).flatMap {
-            case ConnectivityProbeAdapter.PolicyVerdict.Refused =>
+            case UrlBootstrapPolicy.PolicyVerdict.Refused =>
               policyRefused(profile)
 
-            case ConnectivityProbeAdapter.PolicyVerdict.Unresolvable =>
+            case UrlBootstrapPolicy.PolicyVerdict.Unresolvable =>
               logger
                 .info(Map("cluster.id" -> profile.id.value))(
                   "connectivity probe could not resolve bootstrap host"
                 )
                 .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
 
-            case ConnectivityProbeAdapter.PolicyVerdict.Allowed =>
-              val connection = ConnectivityProbeAdapter.clampedConnection(profile, bound)
+            case UrlBootstrapPolicy.PolicyVerdict.Allowed(resolved) =>
+              val connection = ConnectivityProbeAdapter.clampedConnection(profile, bound, resolved)
               admin.use(_.describeCluster(connection)).flatMap {
                 case Right(_) => Async[F].pure(Connectivity.Reachable)
                 case Left(error) => refused(profile, bound, error)
@@ -102,30 +103,8 @@ final class ConnectivityProbeAdapter[F[_]] private (
   private def withBulkhead[A](effect: F[A]): F[A] =
     bulkhead.fold(effect)(_.permit.use(_ => effect))
 
-  private def checkResolvedPolicy(profile: ClusterProfile): F[ConnectivityProbeAdapter.PolicyVerdict] =
-    if urlPolicy.allowLoopback && urlPolicy.allowPrivate then
-      Async[F].pure(ConnectivityProbeAdapter.PolicyVerdict.Allowed)
-    else
-      profile.bootstrap.hosts
-        .map(ConnectivityProbeAdapter.hostOf)
-        .distinct
-        .foldM(ConnectivityProbeAdapter.PolicyVerdict.Allowed: ConnectivityProbeAdapter.PolicyVerdict) {
-          case (ConnectivityProbeAdapter.PolicyVerdict.Allowed, host) => checkResolvedHost(host)
-          case (denied, _) => Async[F].pure(denied)
-        }
-
-  private def checkResolvedHost(host: String): F[ConnectivityProbeAdapter.PolicyVerdict] =
-    resolve(host).attempt.map {
-      case Left(_) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-      case Right(resolved) =>
-        resolved.toList match {
-          case Nil => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-          case addresses =>
-            if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
-              ConnectivityProbeAdapter.PolicyVerdict.Allowed
-            else ConnectivityProbeAdapter.PolicyVerdict.Refused
-        }
-    }
+  private def checkResolvedPolicy(profile: ClusterProfile): F[UrlBootstrapPolicy.PolicyVerdict] =
+    UrlBootstrapPolicy.checkResolved(profile.bootstrap, urlPolicy, resolve)
 
   private def refused(
       profile: ClusterProfile,
@@ -143,10 +122,6 @@ object ConnectivityProbeAdapter {
     * thread creation when multiple probes target blackhole addresses.
     */
   val DefaultMaxConcurrentProbes: Int = 8
-
-  private[infrastructure] enum PolicyVerdict {
-    case Allowed, Refused, Unresolvable
-  }
 
   /** Builds a bulkhead- and URL-policy-enforced probe adapter for production wiring. */
   def resource[F[_]: Async](
@@ -189,31 +164,58 @@ object ConnectivityProbeAdapter {
       profile: ClusterProfile,
       urlPolicy: UrlPolicy
   ): Boolean =
-    (urlPolicy.allowLoopback && urlPolicy.allowPrivate) ||
-      profile.bootstrap.hosts.forall(entry =>
-        SafeUrl.from(s"http://${rawHostOf(entry)}:9092", urlPolicy).isRight
-      )
+    UrlBootstrapPolicy.passesSyntacticPolicy(profile.bootstrap, urlPolicy)
 
+  /** Clamps admin timeouts to the probe deadline and, when DNS resolution ran under a restrictive
+    * [[UrlPolicy]] and TLS hostname verification is disabled (`Plaintext`, `SaslPlaintext`, or TLS with
+    * `verifyHostname = false`), rewrites each bootstrap host to its validated numeric IP literal so Kafka's
+    * `AdminClient` never performs a second DNS lookup (closing the DNS-rebinding TOCTOU window).
+    *
+    * Residual limitation: when TLS hostname verification is enabled (`verifyHostname = true`), the original
+    * hostname must be kept so TLS SNI and X.509 SAN/CN verification succeed; Kafka's `AdminClient` does not
+    * expose a custom DNS resolver hook that pins the socket address while preserving SNI.
+    */
   private[infrastructure] def clampedConnection(
       profile: ClusterProfile,
-      bound: FiniteDuration
+      bound: FiniteDuration,
+      resolved: Map[String, InetAddress] = Map.empty
   ): ClusterConnection = {
     val connection = ClusterProfileConnection.of(profile)
     val clampedAdmin = connection.admin.copy(
       requestTimeout = connection.admin.requestTimeout.min(bound),
       apiTimeout = connection.admin.apiTimeout.min(bound)
     )
-    connection.copy(admin = clampedAdmin)
+    val bootstrap =
+      if resolved.isEmpty || connection.security.tlsConfig.exists(_.verifyHostname) then
+        connection.bootstrapServers
+      else pinBootstrapServers(connection.bootstrapServers, resolved)
+    connection.copy(bootstrapServers = bootstrap, admin = clampedAdmin)
   }
 
-  private[infrastructure] def rawHostOf(entry: String): String = {
-    val separator = entry.lastIndexOf(':')
-    val host = if separator > 0 then entry.substring(0, separator) else entry
-    host.trim
+  private def pinBootstrapServers(
+      bootstrap: BootstrapServers,
+      resolved: Map[String, InetAddress]
+  ): BootstrapServers = {
+    val rewritten = bootstrap.hosts.map { entry =>
+      val separator = entry.lastIndexOf(':')
+      if separator <= 0 then entry
+      else {
+        val port = entry.substring(separator + 1)
+        val hostKey = hostOf(entry).toLowerCase(Locale.ROOT)
+        resolved.get(hostKey) match {
+          case Some(address) => s"${UrlBootstrapPolicy.formatPinnedHost(address)}:$port"
+          case None => entry
+        }
+      }
+    }
+    BootstrapServers.fromList(rewritten.distinct).getOrElse(bootstrap)
   }
+
+  private[infrastructure] def rawHostOf(entry: String): String =
+    UrlBootstrapPolicy.rawHostOf(entry)
 
   private[infrastructure] def hostOf(entry: String): String =
-    rawHostOf(entry).stripPrefix("[").stripSuffix("]")
+    UrlBootstrapPolicy.hostOf(entry)
 
   /** The probe's own bound, and the reason it is not the admin client's.
     *

@@ -1,6 +1,7 @@
 package kui.metrics.app
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Resource, Temporal}
 import cats.effect.syntax.all.*
@@ -80,21 +81,35 @@ object BrokerScrapeLoop {
         // A port that raised rather than answering `Left` is a bug in an adapter, and it must not be able
         // to end the fibre: the cluster would go unmeasured for the life of the process with nothing on any
         // screen saying so. Logged as an error precisely because it should be impossible.
-        logger.error(error)(
-          s"the metrics scrape for cluster ${cluster.value} raised instead of answering; " +
-            "the previous samples are kept and the next pass runs as scheduled"
+        safeLog(
+          logger.error(error)(
+            s"the metrics scrape for cluster ${cluster.value} raised instead of answering; " +
+              "the previous samples are kept and the next pass runs as scheduled"
+          )
         )
       )
 
-  private def logFailure[F[_]](
+  private def logFailure[F[_]: Temporal](
       cluster: ClusterId,
       failure: KuiError,
       logger: StructuredLogger[F]
   ): F[Unit] =
-    logger.warn(
-      Map("cluster" -> cluster.value, "error.code" -> failure.code.wire)
-    )(
-      s"the metrics exporter for cluster ${cluster.value} could not be read: ${failure.message}; " +
-        "the samples already collected are kept and the throughput card shows them with a gap on the end"
+    safeLog(
+      logger.warn(
+        Map("cluster" -> cluster.value, "error.code" -> failure.code.wire)
+      )(
+        s"the metrics exporter for cluster ${cluster.value} could not be read: ${failure.message}; " +
+          "the samples already collected are kept and the throughput card shows them with a gap on the end"
+      )
     )
+
+  private def safeLog[F[_]: Temporal](write: => F[Unit]): F[Unit] =
+    Temporal[F].unit
+      .flatMap { _ =>
+        try write
+        catch {
+          case NonFatal(_) => Temporal[F].unit
+        }
+      }
+      .handleError(_ => ())
 }

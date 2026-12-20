@@ -449,6 +449,38 @@ final class CircuitBreakerSuite extends CatsEffectSuite {
     assertEquals(CircuitState.HalfOpen.code, 2L)
   }
 
+  test("openSince reports Some(openedAt) only while Open and before resetTimeout elapses") {
+    val program = for {
+      b <- breaker
+      whenClosed <- b.openSince
+      _ <- fail(b).replicateA_(3)
+      whenOpen <- b.openSince
+      _ <- IO.sleep(reset - 1.second)
+      stillOpen <- b.openSince
+      _ <- IO.sleep(1.second)
+      afterResetElapsed <- b.openSince
+      // Admit a half-open probe that blocks while we inspect `openSince`.
+      probeEntered <- Deferred[IO, Unit]
+      releaseProbe <- Deferred[IO, Unit]
+      probeFiber <- b.protect(probeEntered.complete(()) *> releaseProbe.get).start
+      _ <- probeEntered.get
+      whenHalfOpen <- b.openSince
+      _ <- releaseProbe.complete(())
+      _ <- probeFiber.joinWithNever
+      afterRecovered <- b.openSince
+    } yield (whenClosed, whenOpen, stillOpen, afterResetElapsed, whenHalfOpen, afterRecovered)
+
+    TestControl.executeEmbed(program).map {
+      case (whenClosed, whenOpen, stillOpen, afterResetElapsed, whenHalfOpen, afterRecovered) =>
+        assertEquals(whenClosed, None)
+        assert(whenOpen.isDefined, "openSince must be defined while circuit is Open before resetTimeout")
+        assertEquals(stillOpen, whenOpen)
+        assertEquals(afterResetElapsed, None, "openSince must become None once resetTimeout elapses")
+        assertEquals(whenHalfOpen, None, "openSince must be None while HalfOpen")
+        assertEquals(afterRecovered, None, "openSince must be None after closing")
+    }
+  }
+
   test("concurrent closed-state failures after Open do not reset openedAt or emit duplicate Open events") {
     val program = for {
       b <- CircuitBreaker.make[IO](upstream, PositiveInt.unsafe(2), reset)

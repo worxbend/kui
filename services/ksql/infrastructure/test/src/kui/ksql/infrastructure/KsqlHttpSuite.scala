@@ -1322,4 +1322,165 @@ final class KsqlHttpSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("rows halts immediately on QueryFrame.Ended even when upstream body stays open with trailing lines") {
+    val payload =
+      "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n" +
+        "{\"row\":{\"columns\":[\"17\"]}},\n" +
+        "{\"finalMessage\":\"Limit Reached\"}]\n" +
+        "{\"row\":{\"columns\":[\"should-never-appear\"]}},\n"
+
+    val calls: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+
+    val streaming: StreamBackend[IO, Fs2Streams[IO]] =
+      StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.pure(
+            ResponseStub.adjust(
+              Stream.emits(payload.getBytes(StandardCharsets.UTF_8).toList).covary[IO] ++ Stream.never[IO],
+              StatusCode.Ok
+            ): sttp.client4.Response[StubBody]
+          )
+        )
+
+    val client = new KsqlHttp[IO](
+      calls,
+      streaming,
+      base,
+      30.seconds,
+      KsqlCredentials.anonymous[IO]
+    )
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES LIMIT 1;").toOption.get
+
+    client
+      .rows(statement)
+      .compile
+      .toList
+      .timeout(5.seconds)
+      .map { frames =>
+        assertEquals(
+          frames,
+          List(
+            Right(QueryFrame.Header(List("ID"))),
+            Right(QueryFrame.Row(QueryRow(List(Some("17"))))),
+            Right(QueryFrame.Ended(exhausted = true))
+          )
+        )
+      }
+  }
+
+  test(
+    "rows releases HttpTls(streaming = 1) slot immediately on QueryFrame.Ended even if server stays open"
+  ) {
+    val headerLine = "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n"
+    val rowLine = "{\"row\":{\"columns\":[\"17\"]}},\n"
+    val finalLine = "{\"finalMessage\":\"Limit Reached\"}]\n"
+    val calls = new AtomicInteger(0)
+
+    val loopback: Resource[IO, (HttpServer, CountDownLatch)] =
+      for {
+        pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(exec =>
+          IO.blocking(exec.shutdownNow()).void
+        )
+        releaseStalled <- Resource.eval(IO.delay(new CountDownLatch(1)))
+        running <- Resource.make(IO.blocking {
+          val srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          srv.setExecutor(pool)
+          val _ = srv.createContext(
+            "/query",
+            exchange => {
+              val n = calls.incrementAndGet()
+              val _ = exchange.getRequestBody.readAllBytes()
+              exchange.getResponseHeaders.add("Content-Type", KsqlHttp.MediaType)
+              exchange.sendResponseHeaders(200, 0L)
+              val out = exchange.getResponseBody
+              out.write((headerLine + rowLine + finalLine).getBytes(StandardCharsets.UTF_8))
+              out.flush()
+              if n == 1 then {
+                // Keep the chunked response open after sending finalMessage; client must halt and free its slot.
+                val _ = releaseStalled.await(15L, TimeUnit.SECONDS)
+              }
+              out.close()
+              exchange.close()
+            }
+          )
+          srv.start()
+          srv
+        })(srv => IO.blocking(srv.stop(0)))
+        _ <- Resource.onFinalize(IO.delay(releaseStalled.countDown()))
+      } yield (running, releaseStalled)
+
+    val statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES LIMIT 1;").toOption.get
+    val callsStub: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+
+    loopback.use { case (running, _) =>
+      val url = SafeUrl.unsafe(s"http://127.0.0.1:${running.getAddress.getPort}")
+      val capacity = HttpTls.Capacity(finite = 1, streaming = 1, queuedPerPool = 0)
+      HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev, capacity).use { transport =>
+        val client = new KsqlHttp[IO](
+          callsStub,
+          transport,
+          url,
+          10.seconds,
+          KsqlCredentials.anonymous[IO]
+        )
+        val expected = List(
+          Right(QueryFrame.Header(List("ID"))),
+          Right(QueryFrame.Row(QueryRow(List(Some("17"))))),
+          Right(QueryFrame.Ended(exhausted = true))
+        )
+
+        for {
+          first <- client.rows(statement).compile.toList.timeout(5.seconds)
+          // Allow Http4sBackend's detached response-lifecycle fiber to finish releasing the pool permit
+          // after `first` completes normally, then verify the sole streaming slot is free (streaming = 1,
+          // queuedPerPool = 0 fails immediately with CapacityExceeded if the slot or socket leaked).
+          _ <- IO.sleep(100.millis)
+          second <- client.rows(statement).compile.toList.timeout(5.seconds)
+        } yield {
+          assertEquals(first, expected)
+          assertEquals(second, expected)
+        }
+      }
+    }
+  }
+
+  test("stopping early on a fast multi-frame push query closes the channel first and halts upstream reads") {
+    val headerLine = "[{\"header\":{\"queryId\":\"q\",\"schema\":\"`ID` STRING\"}},\n"
+    val rowLine = "{\"row\":{\"columns\":[\"17\"]}},\n"
+    val callsStub: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.pure(ResponseStub.adjust("[]", StatusCode.Ok): sttp.client4.Response[StubBody]))
+
+    for {
+      pulled <- Ref.of[IO, Int](0)
+      infiniteRows: Stream[IO, Byte] =
+        Stream.chunk(Chunk.array(headerLine.getBytes(StandardCharsets.UTF_8))) ++
+          Stream
+            .eval(pulled.update(_ + 1).as(Chunk.array(rowLine.getBytes(StandardCharsets.UTF_8))))
+            .repeat
+            .flatMap(Stream.chunk)
+      streamingStub: StreamBackend[IO, Fs2Streams[IO]] =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ =>
+            IO.pure(ResponseStub.adjust(infiniteRows, StatusCode.Ok): sttp.client4.Response[StubBody])
+          )
+      client = new KsqlHttp[IO](
+        callsStub,
+        streamingStub,
+        base,
+        30.seconds,
+        KsqlCredentials.anonymous[IO]
+      )
+      statement = KsqlStatement.parse("SELECT * FROM ORDERS EMIT CHANGES;").toOption.get
+      taken <- client.rows(statement).take(1).compile.toList.timeout(5.seconds)
+      pulledAfter <- pulled.get
+      _ <- IO.sleep(20.millis)
+      pulledLater <- pulled.get
+    } yield {
+      assertEquals(taken, List(Right(QueryFrame.Header(List("ID")))))
+      assertEquals(pulledLater, pulledAfter, "upstream pump must stop pulling once channel closes")
+    }
+  }
 }

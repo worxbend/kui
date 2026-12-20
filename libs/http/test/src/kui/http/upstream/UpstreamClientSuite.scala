@@ -1040,4 +1040,35 @@ final class UpstreamClientSuite extends CatsEffectSuite {
     assertEquals(UpstreamClient.sanitizeUpstreamMessage("abc", maxLength = 0), None)
     assertEquals(UpstreamClient.sanitizeUpstreamMessage("abcdef", maxLength = 3), Some("abc"))
   }
+
+  test("openCircuitSince reflects the breaker open window and clears once resetTimeout elapses") {
+    val cfg = UpstreamFixture
+      .single()
+      .copy(
+        maxRetries = 0,
+        failureThreshold = PositiveInt.unsafe(2),
+        resetTimeout = 30.seconds
+      )
+
+    val program = UpstreamFixture.recording(ResponseKind.Refused).flatMap { stub =>
+      UpstreamFixture.client(cfg, stub.backend).use { client =>
+        for {
+          initially <- client.openCircuitSince
+          _ <- request(Method.POST).send(client.backend).attempt.replicateA_(2)
+          whileOpen <- client.openCircuitSince
+          _ <- IO.sleep(29.seconds)
+          stillOpen <- client.openCircuitSince
+          _ <- IO.sleep(1.second)
+          afterReset <- client.openCircuitSince
+        } yield (initially, whileOpen, stillOpen, afterReset)
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (initially, whileOpen, stillOpen, afterReset) =>
+      assertEquals(initially, None)
+      assert(whileOpen.isDefined, "expected Some(openedAt) while circuit is open")
+      assertEquals(stillOpen, whileOpen)
+      assertEquals(afterReset, None, "expected None once resetTimeout has elapsed")
+    }
+  }
 }

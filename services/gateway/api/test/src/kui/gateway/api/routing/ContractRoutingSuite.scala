@@ -512,4 +512,43 @@ final class ContractRoutingSuite extends CatsEffectSuite {
       case Right(path) => fail(s"a contract at /internal/v2 must not produce a route, but it produced $path")
     }
   }
+
+  test(
+    "proxy does not double-report transport failures when client is wrapped in CapabilityReportingServiceClient"
+  ) {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+    import kui.gateway.application.client.CapabilityReportingServiceClient
+
+    val down = InfrastructureError.Unreachable("cluster", "connection refused")
+
+    for {
+      reports <- Ref.of[IO, List[CapabilityKey]](Nil)
+      countingRegistry = new CapabilityRegistry[IO] {
+        def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+        def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+        def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+        def changes: Stream[IO, CapabilityChange] = Stream.empty
+        def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+        def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+          reports.update(_ :+ key)
+        def probeNow(service: ServiceId): IO[Unit] = IO.unit
+        def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+      }
+      signal <- CapabilitySignals.make[IO](RegistryConfig.Default, countingRegistry, List(cluster))
+      _ <- reports.set(Nil)
+      (rawClient, _) <- stubClient(answer = Left(down))
+      wrapped = CapabilityReportingServiceClient.wrap[IO](rawClient, signal)
+      response <- GatewayTestServer
+        .resource(extraRoutes = derived(wrapped, signal))
+        .use(_.get("/api/v1/clusters"))
+      reported <- reports.get
+    } yield {
+      assertEquals(response.code.code, 503)
+      assertEquals(
+        reported,
+        List(clusterKey),
+        s"expected exactly one transport failure report for wrapped client, got $reported"
+      )
+    }
+  }
 }

@@ -11,7 +11,7 @@ import org.apache.kafka.clients.admin.Admin
 import kui.cluster.application.{ClusterRegistry, RegistrySnapshot}
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion, StoreHealth}
 import kui.cluster.infrastructure.ClusterAdminClients
-import kui.config.{ClusterConfig, StoreConfig}
+import kui.config.{ClusterConfig, StoreConfig, UrlPolicy}
 import kui.http.health.HealthEndpoints
 import kui.kafka.AdminClientPool
 import kui.kernel.ClusterId
@@ -255,6 +255,82 @@ final class ClusterBootstrapSuite extends CatsEffectSuite {
         )
       }
     }
+  }
+
+  test("bootstrappedWriteEnforcesStrictUrlPolicyByDefaultWhileStaticYamlStartupStaysUnaffected") {
+    def candidate(id: String, bootstrap: String): ClusterProfile =
+      ClusterProfile
+        .from(
+          id = ClusterId.unsafe(id),
+          displayName = id,
+          bootstrap = BootstrapServers.unsafe(bootstrap),
+          security = ClusterSecurity.Plaintext,
+          properties = ClientProperties.empty,
+          admin = AdminTuning.default,
+          readOnly = false,
+          colour = None,
+          version = ProfileVersion.Static,
+          origin = ProfileOrigin.Stored
+        )
+        .fold(error => fail(error.message), identity)
+
+    // Static YAML `kui.clusters[]` pointing at localhost still starts normally under default Strict policy.
+    bootstrapped(List(cluster("local-static", "localhost:9092"))).use { started =>
+      for {
+        snapshot <- started.registry.snapshot
+        metadataWrite <- started.write.put(
+          candidate("ssrf-meta", "169.254.169.254:9092"),
+          ProfileVersion.Static
+        )
+        loopbackWrite <- started.write.put(
+          candidate("ssrf-loop", "127.0.0.1:6379"),
+          ProfileVersion.Static
+        )
+        privateWrite <- started.write.put(
+          candidate("ssrf-priv", "10.0.0.5:9092"),
+          ProfileVersion.Static
+        )
+      } yield {
+        assertEquals(snapshot.size, 1)
+        List(metadataWrite, loopbackWrite, privateWrite).foreach {
+          case Left(invalid: kui.kernel.error.ApplicationError.Invalid) =>
+            assertEquals(invalid.code, ErrorCode.Validation)
+            assertEquals(invalid.details.flatMap(_.field), List("bootstrapServers"))
+          case other =>
+            fail(s"expected Validation refusal before reaching store, got $other")
+        }
+      }
+    }
+  }
+
+  test("bootstrappedWriteWithDevUrlPolicyAdmitsPrivateTargetsToTheStore") {
+    val privateCandidate = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("dev-local"),
+        displayName = "Dev Local",
+        bootstrap = BootstrapServers.unsafe("127.0.0.1:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.Static,
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => fail(error.message), identity)
+
+    FakeStructuredLogger[IO].toResource
+      .flatMap { logger =>
+        given org.typelevel.log4cats.LoggerFactory[IO] = kui.http.ProcessLoggerFactory.of(logger)
+        ClusterBootstrap.resource[IO](Nil, StoreConfig.Default, Telemetry.noop[IO], logger, UrlPolicy.Dev)
+      }
+      .use { started =>
+        // With no store configured, passing UrlPolicy.Dev reaches the store and gets StoreNotConfigured
+        // rather than Validation (400).
+        started.write.put(privateCandidate, ProfileVersion.Static).map { result =>
+          assertEquals(result.left.map(_.code), Left(ErrorCode.StoreNotConfigured))
+        }
+      }
   }
 
   private def storedProfile(id: String): ClusterProfile =

@@ -1,9 +1,6 @@
 package kui.http.principal
 
-import java.util.concurrent.ConcurrentHashMap
-
 import scala.annotation.unused
-import scala.compiletime.asMatchable
 
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
@@ -15,8 +12,8 @@ import kui.config.{ClusterConfig, LiveClusterState}
 import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
-import kui.observability.ContextKeys
 import kui.observability.audit.LoggingAuditSink
+import kui.observability.{ContextKeys, EndpointCache}
 import kui.security.Principal
 import kui.security.rbac.{
   AccessRequest,
@@ -402,7 +399,7 @@ object RbacGuard {
     private val refusal: KuiError =
       ApplicationError.Forbidden("You do not have permission to do that")
 
-    private val compiledCache = new ConcurrentHashMap[EndpointRef, CompiledCacheEntry]()
+    private val compiledCache = new EndpointCache[CompiledEndpoint]()(buildCompiledEndpoint)
 
     def authorize(
         principal: Principal,
@@ -416,24 +413,10 @@ object RbacGuard {
         endpoint: AnyEndpoint,
         requestPath: String,
         requestSegments: List[String]
-    ): F[Either[KuiError, Unit]] = {
-      val entry = compiledEntry(endpoint)
-      resolveCluster(entry, requestSegments) match {
-        case Left(problem) =>
-          evaluate(principal, requestPath, None, Left(problem))
-
-        case Right(cluster) =>
-          currentFlags.flatMap { flagsFor =>
-            val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
-            evaluate(
-              principal,
-              requestPath,
-              cluster,
-              EndpointDecision.decide(policy, principal, flags, entry.compiled, cluster, requestSegments)
-            )
-          }
-      }
-    }
+    ): F[Either[KuiError, Unit]] =
+      authorizeEndpoint(principal, endpoint, requestPath, requestSegments)((flags, compiled, cluster) =>
+        EndpointDecision.decide(policy, principal, flags, compiled, cluster, requestSegments)
+      )
 
     override def authorizeWithBody(
         principal: Principal,
@@ -449,8 +432,32 @@ object RbacGuard {
         requestPath: String,
         requestSegments: List[String],
         bodyResources: Map[String, List[String]]
+    ): F[Either[KuiError, Unit]] =
+      authorizeEndpoint(principal, endpoint, requestPath, requestSegments)((flags, compiled, cluster) =>
+        EndpointDecision.decideWithBody(
+          policy,
+          principal,
+          flags,
+          compiled,
+          cluster,
+          requestSegments,
+          bodyResources
+        )
+      )
+
+    private def authorizeEndpoint(
+        principal: Principal,
+        endpoint: AnyEndpoint,
+        requestPath: String,
+        requestSegments: List[String]
+    )(
+        decide: (
+            ClusterFlags,
+            EndpointAuthorization.Compiled,
+            Option[ClusterId]
+        ) => Either[String, Decision]
     ): F[Either[KuiError, Unit]] = {
-      val entry = compiledEntry(endpoint)
+      val entry = compiledCache.get(endpoint)
       resolveCluster(entry, requestSegments) match {
         case Left(problem) =>
           evaluate(principal, requestPath, None, Left(problem))
@@ -458,20 +465,7 @@ object RbacGuard {
         case Right(cluster) =>
           currentFlags.flatMap { flagsFor =>
             val flags = cluster.fold(ClusterFlags.Writable)(flagsFor)
-            evaluate(
-              principal,
-              requestPath,
-              cluster,
-              EndpointDecision.decideWithBody(
-                policy,
-                principal,
-                flags,
-                entry.compiled,
-                cluster,
-                requestSegments,
-                bodyResources
-              )
-            )
+            evaluate(principal, requestPath, cluster, decide(flags, entry.compiled, cluster))
           }
       }
     }
@@ -520,7 +514,7 @@ object RbacGuard {
         endpoint: AnyEndpoint,
         cluster: ClusterId
     )(using @unused functor: Functor[F]): F[Boolean] = {
-      val entry = compiledEntry(endpoint)
+      val entry = compiledCache.get(endpoint)
       currentFlags.flatMap { flagsFor =>
         EndpointDecision.decide(
           policy,
@@ -563,19 +557,6 @@ object RbacGuard {
             }
         }
 
-    private def compiledEntry(endpoint: AnyEndpoint): CompiledEndpoint = {
-      val ref = new EndpointRef(endpoint)
-      compiledCache.getOrDefault(ref, CompiledCacheEntry.Uncached) match {
-        case cached: CompiledEndpoint => cached
-        case CompiledCacheEntry.Uncached =>
-          val computed = buildCompiledEndpoint(endpoint)
-          if compiledCache.size() < MaxCachedEndpoints then {
-            val _ = compiledCache.putIfAbsent(ref, computed)
-          }
-          computed
-      }
-    }
-
     private def evaluate(
         principal: Principal,
         requestPath: String,
@@ -612,31 +593,14 @@ object RbacGuard {
       }
   }
 
-  private val MaxCachedEndpoints: Int = 1024
   private val NoClusterResult: Either[String, Option[ClusterId]] = Right(None)
-
-  final private class EndpointRef(val endpoint: AnyEndpoint) {
-    override def hashCode(): Int = System.identityHashCode(endpoint)
-
-    override def equals(other: Any): Boolean =
-      other.asMatchable match {
-        case that: EndpointRef => endpoint eq that.endpoint
-        case _ => false
-      }
-  }
-
-  sealed private trait CompiledCacheEntry
-
-  private object CompiledCacheEntry {
-    case object Uncached extends CompiledCacheEntry
-  }
 
   final private case class CompiledEndpoint(
       compiled: EndpointAuthorization.Compiled,
       hasClusterParam: Boolean,
       missingClusterError: Either[String, Option[ClusterId]],
       invalidClusterError: Either[String, Option[ClusterId]]
-  ) extends CompiledCacheEntry
+  )
 
   private def clusterRequestPath(endpoint: AnyEndpoint, cluster: ClusterId): String =
     EndpointAuthorization

@@ -52,13 +52,25 @@ final class ChangePasswordUseCase[F[_]: Sync](
       now <- Clock[F].realTimeInstant
       claimed <- challenges.redeem(challenge, now)
       result <- claimed match {
-        case None => Sync[F].pure(ChangePasswordUseCase.Refusal.asLeft[Unit])
+        case None =>
+          AuthAuditing
+            .recordBestEffort(
+              audit,
+              AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, "unknown")
+            )
+            .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
         case Some(name) =>
           users.find(name.value).flatMap {
             // The account was there a moment ago and is not now — a configuration reload between the
             // login and the change. Refused with the same sentence as an invalid challenge: the caller
             // can do nothing different either way, and the two are not worth distinguishing to them.
-            case None => Sync[F].pure(ChangePasswordUseCase.Refusal.asLeft[Unit])
+            case None =>
+              AuthAuditing
+                .recordBestEffort(
+                  audit,
+                  AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, name.value)
+                )
+                .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
             case Some(account) =>
               hasher.hash(newPassword).flatMap { hashed =>
                 val principal = Principal(account.name, Set.empty, PrincipalKind.Session)

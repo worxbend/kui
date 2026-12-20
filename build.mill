@@ -2132,7 +2132,6 @@ object services extends Module {
         def mvnDeps = super.mvnDeps() ++ Seq(
           mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
           mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
-          mvn"org.typelevel::otel4s-oteljava-testkit::${Versions.otel4s}",
           mvn"com.softwaremill.sttp.tapir::tapir-sttp-stub4-server::${Versions.tapir}",
           mvn"com.softwaremill.sttp.client4::core::${Versions.sttp}",
           mvn"com.softwaremill.sttp.client4::cats::${Versions.sttp}",

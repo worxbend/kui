@@ -1633,4 +1633,63 @@ final class EndpointDecisionSuite extends FunSuite {
         .isLeft
     )
   }
+
+  test("compiled accessRequest handles single-param fast path and multi-param alignment identically") {
+    val dualTopicEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" /
+            path[String]("sourceTopic") / "copy" / path[String]("targetTopic")
+        )
+        .name("topic.copy")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization(
+            "topic.copy",
+            List(
+              ResourceRequirement.named(Resource.Topic, "sourceTopic", Action.TopicMessagesRead),
+              ResourceRequirement.named(Resource.Topic, "targetTopic", Action.TopicMessagesProduce)
+            )
+          )
+        )
+
+    val compiledDual = EndpointAuthorization.compile(dualTopicEndpoint)
+    val segs = List("api", "v1", "clusters", "local", "topics", "orders", "copy", "orders-copy")
+    assertEquals(
+      compiledDual.accessRequest(Some(cluster), segs),
+      Right(
+        AccessRequest(
+          Some(cluster),
+          List(
+            ResourceAccess.named(Resource.Topic, "orders", Action.TopicMessagesRead),
+            ResourceAccess.named(Resource.Topic, "orders-copy", Action.TopicMessagesProduce)
+          ),
+          OperationName("topic.copy")
+        )
+      )
+    )
+    assert(
+      compiledDual
+        .accessRequest(Some(cluster), List("api", "v1", "wrong", "local", "topics", "a", "copy", "b"))
+        .isLeft
+    )
+
+    val compiledSingle = EndpointAuthorization.compile(readTopic)
+    val singleSegs = List("api", "v1", "clusters", "local", "topics", "payments.orders")
+    assertEquals(
+      compiledSingle.accessRequest(Some(cluster), singleSegs),
+      Right(
+        AccessRequest(
+          Some(cluster),
+          List(ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicView)),
+          OperationName("topic.get")
+        )
+      )
+    )
+    assert(
+      compiledSingle
+        .accessRequest(Some(cluster), List("api", "v1", "wrong", "local", "topics", "payments.orders"))
+        .isLeft
+    )
+  }
 }

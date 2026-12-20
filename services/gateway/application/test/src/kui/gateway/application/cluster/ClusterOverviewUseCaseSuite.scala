@@ -1029,4 +1029,77 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       }
     } yield ()
   }
+
+  test("wrapped clients report each transport failure to CapabilitySignals exactly once") {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+    import kui.gateway.application.client.CapabilityReportingServiceClient
+
+    val topicService = ServiceId.unsafe("topic")
+    val consumerService = ServiceId.unsafe("consumer")
+    val singleCluster = ClustersResponse(List(row("prod-eu", healthy)), at)
+
+    def countingRegistry(reports: Ref[IO, List[CapabilityKey]]): CapabilityRegistry[IO] =
+      new CapabilityRegistry[IO] {
+        def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+        def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+        def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+        def changes: Stream[IO, CapabilityChange] = Stream.empty
+        def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+        def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+          reports.update(_ :+ key)
+        def probeNow(service: ServiceId): IO[Unit] = IO.unit
+        def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+      }
+
+    val program = for {
+      reports <- Ref.of[IO, List[CapabilityKey]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      registry = countingRegistry(reports)
+      signals <- CapabilitySignals.make[IO](
+        RegistryConfig.Default,
+        registry,
+        List(clusterService, topicService, consumerService)
+      )
+      // Reset initial Starting reports from CapabilitySignals.make.
+      _ <- reports.set(Nil)
+
+      // 1. Failing cluster list through wrapped client -> exactly 1 report for cluster.
+      failingClusters = CapabilityReportingServiceClient.wrap[IO](
+        client(Left(InfrastructureError.Unreachable("cluster", "refused"))),
+        signals
+      )
+      _ <- ClusterOverviewUseCase
+        .resource[IO](failingClusters, registry, signals, logger)
+        .use(_.overview(caller, correlationId))
+      clusterReports <- reports.getAndSet(Nil)
+
+      // 2. Healthy cluster list + failing wrapped topic and consumer clients -> 1 report each.
+      okClusters = CapabilityReportingServiceClient.wrap[IO](client(Right(singleCluster)), signals)
+      failingTopics = CapabilityReportingServiceClient.wrap[IO](
+        answering[TopicsResponse](topicService, Left(InfrastructureError.Timeout("topic", 1000L))),
+        signals
+      )
+      failingGroups = CapabilityReportingServiceClient.wrap[IO](
+        answering[GroupsResponse](consumerService, Left(InfrastructureError.Unreachable("consumer", "down"))),
+        signals
+      )
+      _ <- ClusterOverviewUseCase
+        .resource[IO](
+          okClusters,
+          registry,
+          signals,
+          logger,
+          topics = Some(failingTopics),
+          groups = Some(failingGroups)
+        )
+        .use(_.overview(caller, correlationId))
+      secondaryReports <- reports.get
+    } yield (clusterReports, secondaryReports)
+
+    TestControl.executeEmbed(program).map { case (clusterReports, secondaryReports) =>
+      assertEquals(clusterReports, List(CapabilityKey(clusterService, None)))
+      assertEquals(secondaryReports.count(_ == CapabilityKey(topicService, None)), 1)
+      assertEquals(secondaryReports.count(_ == CapabilityKey(consumerService, None)), 1)
+    }
+  }
 }

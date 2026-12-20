@@ -680,6 +680,99 @@ final class ChangePasswordUseCaseSuite extends KuiIOSuite {
       assert(raised.left.exists(_ eq boom), s"sink error masked persistence error: $raised")
     }
   }
+
+  test(
+    "refused password changes (unissued, replayed, and missing account) emit Refused audit records without echoing the challenge"
+  ) {
+    val unissuedSecret = "secret-unissued-challenge-canary-001"
+    for {
+      (login, change, users, audit) <- rig()
+      // 1. Unissued challenge
+      unissuedResult <- change(Secret(unissuedSecret), Secret("a much longer new password"))
+      // 2. Replayed challenge
+      first <- login(Credentials("ada", Secret("correct horse battery staple")))
+      challenge1 = challengeFrom(first)
+      succeeded <- change(challenge1, Secret("a much longer new password"))
+      replayed <- change(challenge1, Secret("another much longer password"))
+      // 3. Missing account after challenge issuance
+      usersAfterReload <- FakeDirectory.make(Nil)
+      challenges2 <- SingleUseTokens.make[IO, UserName]()
+      hasher <- FakeHasher.make
+      audit2 <- RecordingAudit.make
+      now <- IO.realTimeInstant
+      missingAccountChallenge <- challenges2.issue(Ada, now)
+      changeMissing = new ChangePasswordUseCase[IO](
+        formConfig(),
+        usersAfterReload,
+        hasher,
+        challenges2,
+        audit2
+      )
+      missingResult <- changeMissing(missingAccountChallenge, Secret("a much longer new password"))
+      entries <- audit.entries.get
+      missingEntries <- audit2.entries.get
+      _ <- users.snapshot
+    } yield {
+      assertEquals(unissuedResult, Left(ChangePasswordUseCase.Refusal))
+      assertEquals(succeeded, Right(()))
+      assertEquals(replayed, Left(ChangePasswordUseCase.Refusal))
+      assertEquals(missingResult, Left(ChangePasswordUseCase.Refusal))
+
+      val passwordChangeEntries = entries.filter(_.event == AuthenticationEvent.PasswordChange)
+      assertEquals(
+        passwordChangeEntries.map(e => (e.subject, e.principal, e.outcome)),
+        List(
+          ("unknown", SecurityPrincipal.Anonymous, MutationOutcome.Refused),
+          (Ada.value, SecurityPrincipal(Ada, Set.empty, PrincipalKind.Session), MutationOutcome.Succeeded),
+          ("unknown", SecurityPrincipal.Anonymous, MutationOutcome.Refused)
+        )
+      )
+      passwordChangeEntries.foreach { entry =>
+        val rendered = (entry.detail.values.toList :+ entry.subject).mkString(" ")
+        assert(!rendered.contains(unissuedSecret), s"unissued challenge leaked into audit: $entry")
+        assert(!rendered.contains(challenge1.value), s"replayed challenge leaked into audit: $entry")
+      }
+
+      assertEquals(
+        missingEntries.map(e => (e.event, e.subject, e.principal, e.outcome)),
+        List(
+          (
+            AuthenticationEvent.PasswordChange,
+            Ada.value,
+            SecurityPrincipal.Anonymous,
+            MutationOutcome.Refused
+          )
+        )
+      )
+      missingEntries.foreach { entry =>
+        val rendered = (entry.detail.values.toList :+ entry.subject).mkString(" ")
+        assert(
+          !rendered.contains(missingAccountChallenge.value),
+          s"missing-account challenge leaked into audit: $entry"
+        )
+      }
+    }
+  }
+
+  test("a failing audit sink on a refused password change still returns the typed refusal") {
+    val brokenAudit = new AuthAuditSink[IO] {
+      def record(entry: AuthenticationRecord): IO[Unit] =
+        IO.raiseError(new IllegalStateException("audit sink down"))
+    }
+    for {
+      users <- FakeDirectory.make(Nil)
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      now <- IO.realTimeInstant
+      issued <- challenges.issue(Ada, now)
+      change = new ChangePasswordUseCase[IO](formConfig(), users, hasher, challenges, brokenAudit)
+      unissued <- change(Secret("never-issued"), Secret("a much longer new password"))
+      missing <- change(issued, Secret("a much longer new password"))
+    } yield {
+      assertEquals(unissued, Left(ChangePasswordUseCase.Refusal))
+      assertEquals(missing, Left(ChangePasswordUseCase.Refusal))
+    }
+  }
 }
 
 /** The permission answer, which is the one thing four microfrontends all read. */

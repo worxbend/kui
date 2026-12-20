@@ -86,9 +86,11 @@ final class ValuesSuite extends ScalaCheckSuite {
   }
 
   test("a host refuses the shapes that are a mis-split configuration line") {
-    List("", "host name", "host/path", "x" * 254).foreach { raw =>
+    List("", "host name", "host/path", "host\n", "host\r\n", "host\t1", "x" * 254).foreach { raw =>
       assert(Host.from(raw).isLeft, s"'$raw' should not be a legal host")
     }
+    val maxHost = "a" * 253
+    assertEquals(Host.from(maxHost).map(_.value), Right(maxHost))
   }
 
   test("topic partitions sort by topic first and then by partition number") {

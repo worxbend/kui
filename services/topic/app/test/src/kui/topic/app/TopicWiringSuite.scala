@@ -1,12 +1,24 @@
 package kui.topic.app
 
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.{IO, Ref}
+import cats.effect.kernel.Resource
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import io.circe.parser.parse
+import sttp.client4.*
+import sttp.client4.impl.cats.implicits.*
+import sttp.client4.testing.BackendStub
+import sttp.model.{StatusCode, Uri}
+import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.cluster.client.{
   ClusterProfile,
@@ -14,18 +26,28 @@ import kui.cluster.client.{
   ProfileChange,
   ProfileClientHealth
 }
-import kui.config.{ClusterConfig, KuiConfig, TopicsConfig, UrlPolicy}
+import kui.config.{
+  ClusterConfig,
+  GatewayConfig,
+  KuiConfig,
+  ProfileClientConfig,
+  SafeUrl,
+  TopicsConfig,
+  UpstreamServiceConfig,
+  UrlPolicy
+}
+import kui.contracts.KuiEndpoint
 import kui.contracts.capability.ReasonCode
 import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.error.ErrorCode
-import kui.kernel.{ClusterId, PageSize, Secret}
+import kui.kernel.{ClusterId, PageSize, PositiveInt, Secret, ServiceId, UserName}
 import kui.observability.Telemetry
 import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.security.{Principal, PrincipalCodec}
+import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
-import kui.topic.api.TopicListDefaults
+import kui.topic.api.{TopicApi, TopicListDefaults}
 import kui.topic.application.{MutationGuard, TopicSnapshots}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.domain.{TopicError, TopicMutation}
@@ -243,6 +265,94 @@ final class TopicWiringSuite extends KuiIOSuite {
     }
   }
 
+  private val expectedRouteTemplates: List[String] =
+    TopicApi.documented[IO].map(_.showPathTemplate(showQueryParam = None)).sorted
+
+  private def backendFor(server: TopicServer[IO]): Backend[IO] = {
+    val catsMonadError: sttp.monad.MonadError[IO] = summon
+    TapirStubInterpreter(server.interceptors, BackendStub[IO](catsMonadError))
+      .whenServerEndpointsRunLogic(server.routes)
+      .backend()
+  }
+
+  private def signedHeader(codec: PrincipalCodec[IO], method: String, path: String): IO[String] =
+    IO.realTimeInstant.flatMap(now =>
+      codec
+        .sign(
+          PrincipalClaims(
+            subject = UserName.unsafe("alice"),
+            roles = Set.empty,
+            kind = PrincipalKind.Session,
+            sessionRef = None,
+            issuedAt = now,
+            expiresAt = now.plusSeconds(60L),
+            audience = TopicApi.Id,
+            requestDigest = RequestDigest.ofRequestLine(method, path)
+          )
+        )
+        .map(_.value)
+    )
+
+  private def jsonField(raw: String, field: String): Option[String] =
+    parse(raw)
+      .fold(err => fail(s"expected valid JSON, got $err: $raw"), identity)
+      .hcursor
+      .downField(field)
+      .as[String]
+      .toOption
+
+  final private class LoopbackProfileServer(val url: SafeUrl, val requests: AtomicInteger)
+
+  private def loopbackProfileServer: Resource[IO, LoopbackProfileServer] =
+    for {
+      pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(exec =>
+        IO.blocking(exec.shutdownNow()).void
+      )
+      requests <- Resource.eval(IO.delay(new AtomicInteger(0)))
+      server <- Resource.make(
+        IO.blocking {
+          val srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+          srv.setExecutor(pool)
+          srv.createContext(
+            "/",
+            (exchange: HttpExchange) => {
+              val _ = exchange.getRequestBody.readAllBytes()
+              val _ = requests.incrementAndGet()
+              val path = exchange.getRequestURI.getPath
+              if path.endsWith("/stream") then {
+                val body = "unavailable".getBytes(StandardCharsets.UTF_8)
+                exchange.sendResponseHeaders(503, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              } else {
+                val body =
+                  """{"items":[],"generatedAt":"2026-09-03T10:11:12Z"}""".getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              }
+            }
+          )
+          srv.start()
+          srv
+        }
+      )(srv => IO.blocking(srv.stop(0)))
+    } yield new LoopbackProfileServer(
+      SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"),
+      requests
+    )
+
+  private def profileClientConfig(url: SafeUrl): ProfileClientConfig =
+    ProfileClientConfig(
+      url = url,
+      pollInterval = 1.minute,
+      requestTimeout = 2.seconds,
+      reconnectBackoff = 1.second,
+      maxReconnectBackoff = 5.seconds,
+      startupTimeout = 2.seconds
+    )
+
   test("make is makeWithLiveReadOnly with no live opinion, and both serve the same routes") {
     // `make` delegates rather than keeping a second composition, so a static-only deployment is wired
     // exactly as before: the same routes, and every flag the static list's.
@@ -264,7 +374,7 @@ final class TopicWiringSuite extends KuiIOSuite {
           "_",
           Some(Secret("0123456789abcdef0123456789abcdef")),
           Telemetry.noop[IO],
-          PrincipalCodec.inProcess[IO],
+          PrincipalCodec.unsigned[IO],
           logger
         )
       )
@@ -276,33 +386,37 @@ final class TopicWiringSuite extends KuiIOSuite {
           "_",
           Some(Secret("0123456789abcdef0123456789abcdef")),
           Telemetry.noop[IO],
-          PrincipalCodec.inProcess[IO],
+          PrincipalCodec.unsigned[IO],
           logger,
           readOnlyOf = IO.pure(_ => Some(true))
         )
       )
     } yield {
-      assert(viaMake.nonEmpty)
-      assertEquals(viaLive, viaMake)
+      assertEquals(viaMake, expectedRouteTemplates)
+      assertEquals(viaLive, expectedRouteTemplates)
     }
   }
 
-  test("fromProfiles reflects runtime cluster additions and removals in capabilities without restart") {
+  test(
+    "fromProfiles reflects runtime cluster additions and removals in capabilities and enforces wired routes"
+  ) {
     val dynamicCluster = clusterConfig(prod, readOnly = false)
     val dynamicProfile = ClusterProfile(prod, "Prod", readOnly = false, dynamicCluster.connection, 1L)
-
-    def await[A](read: IO[A])(holds: A => Boolean): IO[A] = {
-      def loop: IO[A] =
-        read.flatMap(value => if holds(value) then IO.pure(value) else IO.sleep(10.millis) >> loop)
-      loop.timeout(5.seconds)
-    }
+    val codec = PrincipalCodec.unsigned[IO]
+    val customDefaults = TopicListDefaults(
+      defaultSearchMode = kui.kernel.search.SearchMode.Fts,
+      defaultPageSize = PageSize.unsafe(5),
+      maxPageSize = PageSize.unsafe(25)
+    )
 
     for {
       state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
       handlers <- Ref.of[IO, List[ProfileChange => IO[Unit]]](Nil)
+      syncReadLatch <- Ref.of[IO, Option[Deferred[IO, Unit]]](None)
       logger <- FakeStructuredLogger[IO]
       profiles = new ClientClusterProfiles[IO] {
-        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def all: IO[Map[ClusterId, ClusterProfile]] =
+          state.get.flatTap(_ => syncReadLatch.getAndSet(None).flatMap(_.traverse_(_.complete(()).void)))
         def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
         def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
           handlers.update(_ :+ handler).as(handlers.update(_.filterNot(_ eq handler)))
@@ -317,29 +431,58 @@ final class TopicWiringSuite extends KuiIOSuite {
           "__",
           Some(Secret("0123456789abcdef0123456789abcdef")),
           Telemetry.noop[IO],
-          PrincipalCodec.inProcess[IO],
+          codec,
           logger,
-          scrapeTimeout = Some(200.millis)
+          scrapeTimeout = Some(200.millis),
+          listDefaults = customDefaults
         )
         .use { server =>
+          val backend = backendFor(server)
+          val topicsPath = s"/internal/v1/clusters/${prod.value}/topics"
           for {
             initial <- server.capabilities
+            addLatch <- Deferred[IO, Unit]
+            _ <- syncReadLatch.set(Some(addLatch))
             _ <- state.set(Map(prod -> dynamicProfile))
             _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Updated(prod, None, 1L))))
-            afterAdd <- await(server.capabilities)(_.clusters.contains(prod))
+            _ <- addLatch.get
+            afterAdd <- server.capabilities
+            capsAfterAdd <- basicRequest
+              .get(uri"http://topic/capabilities")
+              .response(asStringAlways)
+              .send(backend)
+            oversizedToken <- signedHeader(codec, "GET", topicsPath)
+            oversized <- basicRequest
+              .get(Uri.unsafeParse(s"http://topic$topicsPath?pageSize=26"))
+              .header(KuiEndpoint.PrincipalHeader, oversizedToken)
+              .response(asStringAlways)
+              .send(backend)
+            removeLatch <- Deferred[IO, Unit]
+            _ <- syncReadLatch.set(Some(removeLatch))
             _ <- state.set(Map.empty)
             _ <- handlers.get.flatMap(_.traverse_(_(ProfileChange.Removed(prod))))
-            afterRemove <- await(server.capabilities)(_.clusters.isEmpty)
+            _ <- removeLatch.get
+            afterRemove <- server.capabilities
           } yield {
+            assertEquals(
+              server.routes.map(_.endpoint.showPathTemplate(showQueryParam = None)).sorted,
+              expectedRouteTemplates
+            )
             assertEquals(initial.clusters, Map.empty)
             assertEquals(afterAdd.clusters.keySet, Set(prod))
+            assertEquals(capsAfterAdd.code, StatusCode.Ok)
+            val capsJson = parse(capsAfterAdd.body).fold(err => fail(err.toString), identity)
+            assertEquals(capsJson.hcursor.downField("service").as[String], Right("topic"))
+            assert(capsJson.hcursor.downField("clusters").downField(prod.value).succeeded, capsAfterAdd.body)
+            assertEquals(oversized.code, StatusCode.BadRequest)
+            assertEquals(jsonField(oversized.body, "code"), Some(ErrorCode.Validation.wire))
             assertEquals(afterRemove.clusters, Map.empty)
           }
         }
     } yield ()
   }
 
-  test("standalone falls back to static clusters when no clusterProfiles URL is configured") {
+  test("standalone falls back to static clusters and wired routes enforce listDefaults.maxPageSize") {
     val config = KuiConfig.Default.copy(
       topics = TopicsConfig.Default.copy(
         defaultSearchMode = kui.kernel.search.SearchMode.Fts,
@@ -347,6 +490,7 @@ final class TopicWiringSuite extends KuiIOSuite {
         maxPageSize = PageSize.unsafe(50)
       )
     )
+    val codec = PrincipalCodec.unsigned[IO]
 
     assertEquals(
       TopicWiring.listDefaultsOf(config.topics),
@@ -360,13 +504,177 @@ final class TopicWiringSuite extends KuiIOSuite {
     for {
       logger <- FakeStructuredLogger[IO]
       _ <- TopicWiring
-        .standalone[IO](config, Telemetry.noop[IO], PrincipalCodec.inProcess[IO], logger, UrlPolicy.Strict)
-        .use(server => IO(assert(server.routes.nonEmpty)))
+        .standalone[IO](config, Telemetry.noop[IO], codec, logger, UrlPolicy.Strict)
+        .use { server =>
+          val backend = backendFor(server)
+          val path = "/internal/v1/clusters/local/topics"
+          for {
+            tooBigToken <- signedHeader(codec, "GET", path)
+            tooBig <- basicRequest
+              .get(Uri.unsafeParse(s"http://topic$path?pageSize=51"))
+              .header(KuiEndpoint.PrincipalHeader, tooBigToken)
+              .response(asStringAlways)
+              .send(backend)
+            withinMaxToken <- signedHeader(codec, "GET", path)
+            withinMax <- basicRequest
+              .get(Uri.unsafeParse(s"http://topic$path?pageSize=50"))
+              .header(KuiEndpoint.PrincipalHeader, withinMaxToken)
+              .response(asStringAlways)
+              .send(backend)
+            caps <- basicRequest
+              .get(uri"http://topic/capabilities")
+              .response(asStringAlways)
+              .send(backend)
+          } yield {
+            assertEquals(
+              server.routes.map(_.endpoint.showPathTemplate(showQueryParam = None)).sorted,
+              expectedRouteTemplates
+            )
+            assertEquals(tooBig.code, StatusCode.BadRequest)
+            assertEquals(jsonField(tooBig.body, "code"), Some(ErrorCode.Validation.wire))
+            assertEquals(withinMax.code, StatusCode.NotFound)
+            assertEquals(jsonField(withinMax.body, "code"), Some(ErrorCode.ClusterNotFound.wire))
+            assertEquals(caps.code, StatusCode.Ok)
+            assertEquals(jsonField(caps.body, "service"), Some("topic"))
+          }
+        }
       entries <- logger.entries
     } yield assert(
       entries.exists(_.message.contains("falling back to static kui.clusters[]")),
       entries.toString
     )
+  }
+
+  test(
+    "standalone prefers kui.clusterProfiles.url over kui.gateway.services.cluster.url and falls back to gateway"
+  ) {
+    val codec = PrincipalCodec.unsigned[IO]
+    val clusterServiceId = ServiceId.unsafe("cluster")
+
+    (loopbackProfileServer, loopbackProfileServer).tupled.use { case (primary, gateway) =>
+      val gatewayUpstream = UpstreamServiceConfig(gateway.url, 2.seconds, PositiveInt.unsafe(4))
+
+      val bothConfigured = KuiConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(services = Map(clusterServiceId -> gatewayUpstream)),
+        topics = TopicsConfig.Default.copy(
+          maxPageSize = PageSize.unsafe(30),
+          clusterProfiles = Some(profileClientConfig(primary.url))
+        )
+      )
+
+      val gatewayOnly = KuiConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(services = Map(clusterServiceId -> gatewayUpstream)),
+        topics = TopicsConfig.Default.copy(clusterProfiles = None)
+      )
+
+      for {
+        loggerBoth <- FakeStructuredLogger[IO]
+        _ <- TopicWiring
+          .standalone[IO](bothConfigured, Telemetry.noop[IO], codec, loggerBoth, UrlPolicy.Dev)
+          .use { server =>
+            val backend = backendFor(server)
+            val path = "/internal/v1/clusters/local/topics"
+            for {
+              token <- signedHeader(codec, "GET", path)
+              oversized <- basicRequest
+                .get(Uri.unsafeParse(s"http://topic$path?pageSize=31"))
+                .header(KuiEndpoint.PrincipalHeader, token)
+                .response(asStringAlways)
+                .send(backend)
+            } yield {
+              assertEquals(oversized.code, StatusCode.BadRequest)
+              assertEquals(jsonField(oversized.body, "code"), Some(ErrorCode.Validation.wire))
+            }
+          }
+        primaryHits <- IO.delay(primary.requests.get())
+        gatewayHitsWhenBoth <- IO.delay(gateway.requests.get())
+        bothLogs <- loggerBoth.entries
+
+        loggerGateway <- FakeStructuredLogger[IO]
+        _ <- TopicWiring
+          .standalone[IO](gatewayOnly, Telemetry.noop[IO], codec, loggerGateway, UrlPolicy.Dev)
+          .use(server =>
+            IO(
+              assertEquals(
+                server.routes.map(_.endpoint.showPathTemplate(showQueryParam = None)).sorted,
+                expectedRouteTemplates
+              )
+            )
+          )
+        gatewayHitsAfterFallback <- IO.delay(gateway.requests.get())
+        gatewayLogs <- loggerGateway.entries
+      } yield {
+        assert(primaryHits > 0, s"expected kui.clusterProfiles.url server to be contacted, hits=$primaryHits")
+        assertEquals(gatewayHitsWhenBoth, 0)
+        assert(
+          bothLogs.exists(_.message.contains("using live cluster profiles from the cluster service")),
+          bothLogs.toString
+        )
+        assert(
+          gatewayHitsAfterFallback > 0,
+          s"expected gateway cluster service URL to be contacted as fallback, hits=$gatewayHitsAfterFallback"
+        )
+        assert(
+          gatewayLogs.exists(_.message.contains("using live cluster profiles from the cluster service")),
+          gatewayLogs.toString
+        )
+      }
+    }
+  }
+
+  test("standalone rejects invalid live cluster profile URLs with IllegalArgumentException") {
+    val badUrl = SafeUrl.unsafe("http://cluster.internal:notaport")
+    val clusterServiceId = ServiceId.unsafe("cluster")
+    val codec = PrincipalCodec.unsigned[IO]
+
+    val badClusterProfiles = KuiConfig.Default.copy(
+      topics = TopicsConfig.Default.copy(clusterProfiles = Some(profileClientConfig(badUrl)))
+    )
+    val badGatewayCluster = KuiConfig.Default.copy(
+      gateway = GatewayConfig.Default.copy(
+        services = Map(clusterServiceId -> UpstreamServiceConfig(badUrl, 2.seconds, PositiveInt.unsafe(4)))
+      ),
+      topics = TopicsConfig.Default.copy(clusterProfiles = None)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      first <- TopicWiring
+        .standalone[IO](badClusterProfiles, Telemetry.noop[IO], codec, logger, UrlPolicy.Strict)
+        .use_
+        .attempt
+      second <- TopicWiring
+        .standalone[IO](badGatewayCluster, Telemetry.noop[IO], codec, logger, UrlPolicy.Strict)
+        .use_
+        .attempt
+    } yield {
+      first match {
+        case Left(err: IllegalArgumentException) =>
+          assert(err.getMessage.contains("invalid cluster profiles URL"), err.getMessage)
+        case other =>
+          fail(s"expected IllegalArgumentException for invalid clusterProfiles URL, got $other")
+      }
+      second match {
+        case Left(err: IllegalArgumentException) =>
+          assert(err.getMessage.contains("invalid cluster profiles URL"), err.getMessage)
+        case other =>
+          fail(s"expected IllegalArgumentException for invalid gateway cluster URL, got $other")
+      }
+    }
+  }
+
+  test("clock reads from the effect Clock deterministically under TestControl") {
+    TestControl.executeEmbed {
+      val clock = TopicWiring.clock[IO]
+      for {
+        t0 <- clock.now
+        _ <- IO.sleep(42.seconds)
+        t1 <- clock.now
+      } yield {
+        assertEquals(t0, Instant.EPOCH)
+        assertEquals(t1, Instant.EPOCH.plusSeconds(42L))
+      }
+    }
   }
 
   test("liveProfileFlags resolves live readOnly flags in O(1) and reflects live updates") {

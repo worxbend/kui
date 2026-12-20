@@ -323,6 +323,75 @@ final class ResetPlannerSuite extends ScalaCheckSuite {
     )
   }
 
+  test("foreign-topic partitions in ResetScope are refused even when present in the offset window") {
+    val foreign = TopicPartition(kui.kernel.TopicName.unsafe("payments"), kui.kernel.PartitionId.unsafe(0))
+    val smuggledScope = ResetScope(GroupFixtures.Orders, Set(partition(0), foreign))
+    val smuggledWindow = window.copy(
+      begin = window.begin + (foreign -> Offset.unsafe(0L)),
+      end = window.end + (foreign -> Offset.unsafe(10L)),
+      committed = window.committed + (foreign -> Offset.unsafe(5L))
+    )
+
+    assertEquals(
+      ResetPlanner.plan(group, smuggledScope, ResetSpec.ToEarliest, smuggledWindow, now),
+      Left(ResetRefusal.UnknownPartition(Set(foreign)))
+    )
+  }
+
+  test("ResetSpec.ToOffsets refuses explicit targets outside scope.partitions") {
+    val single = ResetScope(GroupFixtures.Orders, Set(partition(0)))
+    val foreign = TopicPartition(kui.kernel.TopicName.unsafe("payments"), kui.kernel.PartitionId.unsafe(0))
+
+    assertEquals(
+      ResetPlanner.plan(group, single, ResetSpec.ToOffsets(offsets(0 -> 20L, 1 -> 30L)), window, now),
+      Left(ResetRefusal.UnknownPartition(Set(partition(1))))
+    )
+    assertEquals(
+      ResetPlanner.plan(
+        group,
+        single,
+        ResetSpec.ToOffsets(Map(partition(0) -> Offset.unsafe(20L), foreign -> Offset.unsafe(5L))),
+        window,
+        now
+      ),
+      Left(ResetRefusal.UnknownPartition(Set(foreign)))
+    )
+  }
+
+  test("ResetSpec.ToOffsets keeps committed unmentioned partitions as no-ops and omits uncommitted ones") {
+    val twoPartitions = ResetScope(GroupFixtures.Orders, Set(partition(0), partition(1)))
+    val p0OnlyCommitted = window.copy(committed = offsets(0 -> 40L))
+
+    // p1 is uncommitted and unmentioned: omitted rather than fabricating begin=0.
+    val omittedPlan = ResetPlanner
+      .plan(group, twoPartitions, ResetSpec.ToOffsets(offsets(0 -> 60L)), p0OnlyCommitted, now)
+      .fold(r => fail(s"expected plan, got refusal: ${r.message}"), identity)
+
+    assertEquals(omittedPlan.partitions.map(_.partition), List(partition(0)))
+    assertEquals(omittedPlan.offsets, Map(partition(0) -> Offset.unsafe(60L)))
+    assertEquals(omittedPlan.scope.partitions, Set(partition(0)))
+    assertEquals(omittedPlan.warnings, Nil)
+
+    // p1 is committed and unmentioned: kept at current=25 with NoChange warning.
+    val keptPlan = ResetPlanner
+      .plan(group, twoPartitions, ResetSpec.ToOffsets(offsets(0 -> 60L)), window, now)
+      .fold(r => fail(s"expected plan, got refusal: ${r.message}"), identity)
+
+    assertEquals(keptPlan.partitions.map(_.partition), List(partition(0), partition(1)))
+    assertEquals(
+      keptPlan.offsets,
+      Map(partition(0) -> Offset.unsafe(60L), partition(1) -> Offset.unsafe(25L))
+    )
+    assertEquals(keptPlan.warnings, List(ResetWarning.NoChange(partition(1))))
+
+    // No explicit targets and no committed offsets: refuses with NoPartitionsInScope.
+    val emptyUncommitted = window.copy(committed = Map.empty)
+    assertEquals(
+      ResetPlanner.plan(group, twoPartitions, ResetSpec.ToOffsets(Map.empty), emptyUncommitted, now),
+      Left(ResetRefusal.NoPartitionsInScope)
+    )
+  }
+
   // ------------------------------------------------------------------ properties
 
   private val anyOffset: Gen[Long] = Gen.choose(-1000L, 1000000L)

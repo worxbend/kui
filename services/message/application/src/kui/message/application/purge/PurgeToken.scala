@@ -4,15 +4,27 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 
 import scala.annotation.unused
+import scala.util.Try
 
 import cats.Functor
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
 import kui.message.application.SignedEnvelope
 import kui.message.domain.PlannedPurge
+
+/** Authenticated payload recovered from a [[PurgeToken]] after HMAC, expiry, cluster, and topic verification.
+  *
+  * Carrying `topicId` out lets `PurgeUseCase.apply` verify the token completely before issuing a live Kafka
+  * `describeTopics` RPC, and then compare the signed `topicId` against the broker's current topic UUID.
+  */
+final case class VerifiedPurgeToken(partitions: List[PlannedPurge], topicId: String)
+
+object VerifiedPurgeToken {
+  given CanEqual[VerifiedPurgeToken, VerifiedPurgeToken] = CanEqual.derived
+}
 
 /** The token that says "delete exactly the records the operator was shown" (ADR-045).
   *
@@ -30,17 +42,6 @@ import kui.message.domain.PlannedPurge
   * secret, one rotation procedure, and the two uses kept apart by the payload's version prefix and by the
   * operation name inside it.
   */
-/** Authenticated payload recovered from a [[PurgeToken]] after HMAC, expiry, cluster, and topic verification.
-  *
-  * Carrying `topicId` out lets `PurgeUseCase.apply` verify the token completely before issuing a live Kafka
-  * `describeTopics` RPC, and then compare the signed `topicId` against the broker's current topic UUID.
-  */
-final case class VerifiedPurgeToken(partitions: List[PlannedPurge], topicId: String)
-
-object VerifiedPurgeToken {
-  given CanEqual[VerifiedPurgeToken, VerifiedPurgeToken] = CanEqual.derived
-}
-
 trait PurgeToken[F[_]] {
 
   /** Maximum encoded token length this instance accepts during verification and permits during
@@ -149,8 +150,11 @@ object PurgeToken {
         topicId: String
     )(using @unused F: Functor[F]): F[Either[KuiError, String]] =
       Sync[F].delay {
-        val encoded = mintSync(cluster, topic, partitions, expiresAt, topicId)
-        PurgeToken.checkSize(encoded, partitions.size, maxBytes)
+        for {
+          expiresAtMillis <- PurgeToken.validateForMint(partitions, expiresAt)
+          encoded = envelope.sealUtf8(render(cluster, topic, partitions, expiresAtMillis, topicId))
+          checked <- PurgeToken.checkSize(encoded, partitions.size, maxBytes)
+        } yield checked
       }
 
     private def mintSync(
@@ -160,7 +164,7 @@ object PurgeToken {
         expiresAt: Instant,
         topicId: String
     ): String =
-      envelope.sealUtf8(render(cluster, topic, partitions, expiresAt, topicId))
+      envelope.sealUtf8(render(cluster, topic, partitions, expiresAt.toEpochMilli, topicId))
 
     def verify(
         cluster: ClusterId,
@@ -244,6 +248,40 @@ object PurgeToken {
       case _ => None
     }
 
+  /** Validates the partition plan and expiry before signing so [[PurgeToken.mintChecked]] never mints a token
+    * that [[parse]] / [[parseOffsets]] would reject or throws `ArithmeticException` on extreme `expiresAt`.
+    */
+  private def validateForMint(
+      partitions: List[PlannedPurge],
+      expiresAt: Instant
+  ): Either[KuiError, Long] =
+    for {
+      _ <- partitions.foldLeftM(Set.empty[PartitionId]) { (seen, one) =>
+        if seen.contains(one.partition) then
+          Left(
+            ApplicationError.Invalid(
+              s"purge plan contains duplicate partition ${one.partition.value}",
+              List(FieldError.of("partitions", "each partition may appear at most once"))
+            )
+          )
+        else if one.highWatermark.value < one.lowWatermark.value then
+          Left(
+            ApplicationError.Invalid(
+              s"purge plan partition ${one.partition.value} has highWatermark " +
+                s"(${one.highWatermark.value}) before lowWatermark (${one.lowWatermark.value})",
+              List(FieldError.of("partitions", "highWatermark must be greater than or equal to lowWatermark"))
+            )
+          )
+        else Right(seen + one.partition)
+      }
+      expiresAtMillis <- Try(expiresAt.toEpochMilli).toEither.leftMap(_ =>
+        ApplicationError.Invalid(
+          "purge token expiry timestamp is outside the supported epoch-millisecond range",
+          List(FieldError.of("expiresAt", "an instant representable in epoch milliseconds"))
+        )
+      )
+    } yield expiresAtMillis
+
   /** The canonical rendering. Partitions are sorted, because the token is only as good as the guarantee that
     * the same plan renders to the same bytes.
     *
@@ -255,7 +293,7 @@ object PurgeToken {
       cluster: ClusterId,
       topic: TopicName,
       partitions: List[PlannedPurge],
-      expiresAt: Instant,
+      expiresAtMillis: Long,
       topicId: String
   ): String = {
     val rendered = partitions
@@ -263,7 +301,7 @@ object PurgeToken {
       .map(one => s"${one.partition.value}$Pair${one.lowWatermark.value}$Pair${one.highWatermark.value}")
       .mkString(Entry.toString)
 
-    List(Version, subjectOf(cluster, topic, topicId), Operation, rendered, expiresAt.toEpochMilli.toString)
+    List(Version, subjectOf(cluster, topic, topicId), Operation, rendered, expiresAtMillis.toString)
       .mkString(Field.toString)
   }
 

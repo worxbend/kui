@@ -75,16 +75,23 @@ object RegistrySchema {
   * Basic and bearer, never both: a registry configured with two credentials is a registry whose operator does
   * not know which one is in use, and the one that silently loses is the one they will change when the other
   * expires (ADR-014).
+  *
+  * `External` represents caller-managed credentials (such as OAuth client credentials) that must be supplied
+  * explicitly via [[SchemaRegistry.httpWithCredentials]] or [[SchemaRegistrySerdeFactory.withCredentials]].
+  * Passing `External` to static [[SchemaRegistry.http]] or [[SchemaRegistrySerdeFactory.apply]] fails closed
+  * with an authentication error rather than downgrading to anonymous requests.
   */
 enum SchemaRegistryAuth {
   case Anonymous
   case Basic(user: String, password: String)
   case Bearer(token: String)
+  case External
 
   final override def toString: String = this match {
     case Anonymous => "Anonymous"
     case Basic(user, _) => s"Basic($user, ***)"
     case Bearer(_) => "Bearer(***)"
+    case External => "External"
   }
 }
 
@@ -215,7 +222,12 @@ object SchemaRegistry {
       auth: SchemaRegistryAuth,
       maxResponseBytes: Long
   ): SchemaRegistry[F] =
-    httpWithCredentials[F](backend, baseUrl, credentialsFor[F](auth), maxResponseBytes)
+    credentialsFor[F](auth) match {
+      case Right(credentials) =>
+        httpWithCredentials[F](backend, baseUrl, credentials, maxResponseBytes)
+      case Left(error) =>
+        failing[F](error)
+    }
 
   /** The registry over HTTP authenticated through [[UpstreamCredentials]], supporting both static credentials
     * and dynamic OAuth client-credentials token providers.
@@ -228,12 +240,80 @@ object SchemaRegistry {
   ): SchemaRegistry[F] =
     new Http[F](backend, baseUrl, credentials, math.max(1L, maxResponseBytes))
 
-  private[confluent] def credentialsFor[F[_]: Async](auth: SchemaRegistryAuth): UpstreamCredentials[F] =
+  private[confluent] val ExternalAuthError: KuiError =
+    InfrastructureError.AuthFailed(UpstreamName)
+
+  private[confluent] def credentialsFor[F[_]: Async](
+      auth: SchemaRegistryAuth
+  ): Either[KuiError, UpstreamCredentials[F]] =
     auth match {
-      case SchemaRegistryAuth.Anonymous => UpstreamCredentials.anonymous[F]
-      case SchemaRegistryAuth.Basic(user, password) => UpstreamCredentials.basic[F](user, Secret(password))
-      case SchemaRegistryAuth.Bearer(token) => UpstreamCredentials.bearer[F](Secret(token))
+      case SchemaRegistryAuth.Anonymous => Right(UpstreamCredentials.anonymous[F])
+      case SchemaRegistryAuth.Basic(user, password) =>
+        Right(UpstreamCredentials.basic[F](user, Secret(password)))
+      case SchemaRegistryAuth.Bearer(token) => Right(UpstreamCredentials.bearer[F](Secret(token)))
+      case SchemaRegistryAuth.External => Left(ExternalAuthError)
     }
+
+  private def failing[F[_]: Async](error: KuiError): SchemaRegistry[F] =
+    new SchemaRegistry[F] {
+      def schemaById(id: Int): F[Either[KuiError, RegistrySchema]] =
+        if id <= 0 then
+          Async[F].pure(
+            Left(
+              ApplicationError.Invalid(
+                s"schema id must be positive, got $id",
+                List(FieldError.of("id", "must be greater than 0"))
+              )
+            )
+          )
+        else Async[F].pure(Left(error))
+
+      def latestForSubject(subject: String): F[Either[KuiError, Option[RegistrySchema]]] =
+        validateSubject(subject) match {
+          case Left(invalid) => Async[F].pure(Left(invalid))
+          case Right(_) => Async[F].pure(Left(error))
+        }
+    }
+
+  private def validateSubject(subject: String): Either[KuiError, String] = {
+    val trimmed = subject.trim
+    if trimmed.isEmpty then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be blank",
+          List(FieldError.of("subject", "must not be blank"))
+        )
+      )
+    else if subject.length > MaxSubjectLength then
+      Left(
+        ApplicationError.Invalid(
+          s"schema registry subject must be at most $MaxSubjectLength characters",
+          List(FieldError.of("subject", s"must be at most $MaxSubjectLength characters"))
+        )
+      )
+    else if subject == "." || subject == ".." || trimmed == "." || trimmed == ".." then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not be a dot path segment",
+          List(FieldError.of("subject", "must not be '.' or '..'"))
+        )
+      )
+    else if subject.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain '/', '\\', '?' or '#'",
+          List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
+        )
+      )
+    else if subject.exists(ch => ch < 0x20 || ch == 0x7f) then
+      Left(
+        ApplicationError.Invalid(
+          "schema registry subject must not contain control characters",
+          List(FieldError.of("subject", "must not contain control characters"))
+        )
+      )
+    else Right(subject)
+  }
 
   final private class Http[F[_]: Async](
       backend: Backend[F],
@@ -281,46 +361,6 @@ object SchemaRegistry {
             case Some(body) => parseSchema(body, None).map(Some(_))
           })
       }
-
-    private def validateSubject(subject: String): Either[KuiError, String] = {
-      val trimmed = subject.trim
-      if trimmed.isEmpty then
-        Left(
-          ApplicationError.Invalid(
-            "schema registry subject must not be blank",
-            List(FieldError.of("subject", "must not be blank"))
-          )
-        )
-      else if subject.length > MaxSubjectLength then
-        Left(
-          ApplicationError.Invalid(
-            s"schema registry subject must be at most $MaxSubjectLength characters",
-            List(FieldError.of("subject", s"must be at most $MaxSubjectLength characters"))
-          )
-        )
-      else if subject == "." || subject == ".." || trimmed == "." || trimmed == ".." then
-        Left(
-          ApplicationError.Invalid(
-            "schema registry subject must not be a dot path segment",
-            List(FieldError.of("subject", "must not be '.' or '..'"))
-          )
-        )
-      else if subject.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
-        Left(
-          ApplicationError.Invalid(
-            "schema registry subject must not contain '/', '\\', '?' or '#'",
-            List(FieldError.of("subject", "must not contain '/', '\\', '?' or '#'"))
-          )
-        )
-      else if subject.exists(ch => ch < 0x20 || ch == 0x7f) then
-        Left(
-          ApplicationError.Invalid(
-            "schema registry subject must not contain control characters",
-            List(FieldError.of("subject", "must not contain control characters"))
-          )
-        )
-      else Right(subject)
-    }
 
     /** One GET. `None` is a 404, which both callers treat as an answer rather than a failure.
       *

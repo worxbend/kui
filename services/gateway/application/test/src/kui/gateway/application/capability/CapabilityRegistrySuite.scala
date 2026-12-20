@@ -659,4 +659,46 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       assertEquals(warnings, Nil)
     }
   }
+
+  test("stale debounce timer from recovered outage never prematurely publishes a subsequent outage") {
+    val outage1 =
+      CapabilityState.Unavailable(ReasonCode.UpstreamUnavailable, "first blip", Instant.EPOCH)
+    val outage2 =
+      CapabilityState.Unavailable(ReasonCode.UpstreamTimeout, "second blip", Instant.EPOCH.plusSeconds(10))
+
+    val program = registry(RegistryConfig.Default.copy(debounce = 10.seconds)).flatMap { (resource, _) =>
+      resource.use { reg =>
+        for {
+          _ <- reg.report(cluster, CapabilityState.Available)
+          // T=0: Outage #1 starts Timer #1 (would expire at T=10s).
+          _ <- reg.report(cluster, outage1)
+          // T=8s: Service recovers inside the debounce window -> clears pending & cancels Timer #1.
+          _ <- IO.sleep(8.seconds)
+          _ <- reg.report(cluster, CapabilityState.Available)
+          // T=9.5s: Outage #2 begins; its full 10s debounce window expires at T=19.5s.
+          _ <- IO.sleep(1500.millis)
+          _ <- reg.report(cluster, outage2)
+          // T=11s (past stale Timer #1 at T=10s, well before Timer #2 at T=19.5s): must stay Available.
+          _ <- IO.sleep(1500.millis)
+          at11s <- reg.state(cluster)
+          // T=19s: still inside Outage #2's debounce window -> must stay Available.
+          _ <- IO.sleep(8.seconds)
+          at19s <- reg.state(cluster)
+          // T=20s (past Timer #2 at T=19.5s): Outage #2 must now be published.
+          _ <- IO.sleep(1.second)
+          at20s <- reg.state(cluster)
+        } yield (at11s, at19s, at20s)
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (at11s, at19s, at20s) =>
+      assertEquals(
+        at11s,
+        CapabilityState.Available,
+        "stale Timer #1 prematurely published Outage #2 after only 1.5s"
+      )
+      assertEquals(at19s, CapabilityState.Available)
+      assertEquals(at20s, outage2)
+    }
+  }
 }

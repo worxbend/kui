@@ -178,7 +178,8 @@ object EndpointAuthorization {
       val authorization: Option[EndpointAuthorization],
       private val declaredSlots: Vector[Slot],
       private val paramIndices: Map[String, Int],
-      private[rbac] val validatedDeclaration: Either[String, EndpointAuthorization]
+      private[rbac] val validatedDeclaration: Either[String, EndpointAuthorization],
+      private[EndpointAuthorization] val cacheAlignedPath: Boolean
   ) {
 
     /** How many path segments this endpoint's own path is made of. */
@@ -317,7 +318,16 @@ object EndpointAuthorization {
           .traverse_(validateRequirement(label, _))
           .as(declaration)
     }
-    new Compiled(label, auth, declared, indices, validated)
+    val pathCaptureCount = auth.fold(0) { declaration =>
+      declaration.requirements.foldLeft(0) { (count, req) =>
+        req.name match {
+          case NameSource.PathParam(_) => count + 1
+          case NameSource.ConnectorPath(_, _) => count + 2
+          case NameSource.Unnamed | NameSource.Fixed(_) | NameSource.RequestBody(_) => count
+        }
+      }
+    }
+    new Compiled(label, auth, declared, indices, validated, cacheAlignedPath = pathCaptureCount > 1)
   }
 
   /** The endpoint's path, slot by slot, in the order a URL spells them.
@@ -414,7 +424,8 @@ object EndpointAuthorization {
     private lazy val aligned: Option[Vector[String]] = compiled.align(requestSegments)
 
     def capture(param: String): Option[String] =
-      aligned.flatMap(compiled.captureFromAligned(_, param))
+      if !compiled.cacheAlignedPath then compiled.pathValue(param, requestSegments)
+      else aligned.flatMap(compiled.captureFromAligned(_, param))
   }
 
   final private[rbac] case class ResolvedAuthorization(
@@ -473,12 +484,25 @@ object EndpointAuthorization {
       compiled: Compiled,
       cluster: Option[ClusterId],
       requestSegments: List[String]
-  ): Either[String, ResolvedAuthorization] = {
-    val path = new PathContext(compiled, requestSegments)
-    buildRequest(compiled, cluster)(requirement =>
-      access(compiled.endpointLabel, path, requirement).map(List(_))
-    )
-  }
+  ): Either[String, ResolvedAuthorization] =
+    compiled.validatedDeclaration.flatMap { declared =>
+      val resolved: Either[String, List[ResourceAccess]] =
+        if declared.requirements.isEmpty then Right(Nil)
+        else {
+          val path = new PathContext(compiled, requestSegments)
+          declared.requirements.traverse(access(compiled.endpointLabel, path, _))
+        }
+      resolved.map(resources =>
+        ResolvedAuthorization(
+          declared,
+          AccessRequest(
+            effectiveCluster(declared, cluster),
+            resources,
+            OperationName(declared.operation)
+          )
+        )
+      )
+    }
 
   private[rbac] def resolveForDecisionWithBody(
       endpoint: AnyEndpoint,
@@ -535,7 +559,7 @@ object EndpointAuthorization {
     if requirement.resource == Resource.Connector then
       ResourceAccess.parseConnectorName(value) match {
         case Some((connect, connector)) =>
-          Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+          Right(ResourceAccess.connectorSet(connect, connector, requirement.actions))
         case None =>
           Left(malformedConnectorError)
       }
@@ -600,7 +624,7 @@ object EndpointAuthorization {
       // the read-only gate (preserving altering actions) and the coarse resource gate inside one `Rbac`
       // engine while leaving exact name matching to the owning service.
       case NameSource.RequestBody(_) =>
-        Right(ResourceAccess.anyNamed(requirement.resource, requirement.actions.toSeq*))
+        Right(ResourceAccess.anyNamedSet(requirement.resource, requirement.actions))
 
       case NameSource.PathParam(param) =>
         path.capture(param) match {
@@ -642,7 +666,7 @@ object EndpointAuthorization {
                   s"parameter '$connectorParam', which contained a blank connector name"
               )
             case (Some(connect), Some(connector)) =>
-              Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+              Right(ResourceAccess.connectorSet(connect, connector, requirement.actions))
             case (None, _) =>
               Left(
                 s"$endpointName names its connect cluster with the " +

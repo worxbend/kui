@@ -14,6 +14,7 @@ import org.apache.kafka.common.errors.{
 }
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicPartitionInfo, Uuid}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.alerts.domain.{FactReading, LogDirectoryFact, PartitionFacts}
 import kui.kafka.admin.{ClusterAdmin, ClusterDescription, GroupAdmin, GroupListingResult, KafkaNode, LogDir}
@@ -28,7 +29,7 @@ import kui.kernel.cluster.{
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{BrokerId, ClusterId}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** `KafkaClusterFacts`' topic sweep, against the real `AdminClientPool` and a fake `Admin`.
   *
@@ -128,9 +129,17 @@ final class KafkaClusterFactsReadSuite extends KuiIOSuite {
 
   private def sweep(client: Admin): IO[Swept] =
     for {
+      logger <- FakeStructuredLogger[IO]
+      result <- sweepWithLogger(client, logger)
+    } yield Swept(result._1, result._2, result._3, logger)
+
+  private def sweepWithLogger(
+      client: Admin,
+      logger: StructuredLogger[IO]
+  ): IO[(FactReading[PartitionFacts], Int, List[(String, Boolean)])] =
+    for {
       built <- Ref.of[IO, Int](0)
       recorded <- Ref.of[IO, List[(String, Boolean)]](Nil)
-      logger <- FakeStructuredLogger[IO]
       factory: AdminClientPool.Factory[IO] = (_: ClusterConnection, _: ClientId, _: ClientProperties) =>
         Resource.make(built.update(_ + 1).as(client))(_ => IO.unit)
       partitions <- AdminClientPool.resourceWith[IO](new RecordingMetrics(recorded), factory).use { pool =>
@@ -147,7 +156,7 @@ final class KafkaClusterFactsReadSuite extends KuiIOSuite {
       }
       clients <- built.get
       measured <- recorded.get
-    } yield Swept(partitions, clients, measured, logger)
+    } yield (partitions, clients, measured)
 
   private def outcomesOf(measured: List[(String, Boolean)], operation: String): List[Boolean] =
     measured.collect { case (`operation`, succeeded) => succeeded }
@@ -462,6 +471,53 @@ final class KafkaClusterFactsReadSuite extends KuiIOSuite {
       case FactReading.Read(dirs) =>
         assertEquals(dirs, List(LogDirectoryFact(b1, "/var/lib/kafka", Some(80))))
       case other => fail(s"expected FactReading.Read, got $other")
+    }
+  }
+
+  test(
+    "a throwing sibling cancel(true) in describeChunk still cancels remaining futures without masking failure"
+  ) {
+    val cancelAttempts = new java.util.concurrent.atomic.AtomicInteger(0)
+    val throwingCancel = new KafkaFutureImpl[TopicDescription]() {
+      override def cancel(mayInterruptIfRunning: Boolean): Boolean = {
+        val _ = cancelAttempts.incrementAndGet()
+        throw new RuntimeException("cancel threw")
+      }
+    }
+    val pendingAudit = new KafkaFutureImpl[TopicDescription]()
+    val client = admin(
+      List("orders", "payments", "audit"),
+      futures(
+        "orders" -> KuiAlertsAdminResults.failed[TopicDescription](new TimeoutException("timed out")),
+        "payments" -> throwingCancel,
+        "audit" -> pendingAudit
+      )
+    )
+
+    sweep(client).map { swept =>
+      assertEquals(swept.partitions, FactReading.Read(PartitionFacts(0, 0, complete = false)))
+      assertEquals(cancelAttempts.get(), 1)
+      assert(pendingAudit.isCancelled, "sibling pending future must still be cancelled after throwing cancel")
+      assertEquals(swept.clientsBuilt, 2)
+      assertEquals(outcomesOf(swept.measured, KafkaClusterFacts.DescribeTopics), List(false))
+    }
+  }
+
+  test("a failing debug logger on TopicAuthorizationException does not invalidate a healthy AdminClient") {
+    val client = admin(
+      List("orders", "audit.internal"),
+      futures(
+        "orders" -> KafkaFuture.completedFuture(description("orders")),
+        "audit.internal" ->
+          KuiAlertsAdminResults.failed[TopicDescription](new TopicAuthorizationException("denied"))
+      )
+    )
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("appender down"))
+
+    sweepWithLogger(client, failingLogger).map { case (partitions, clientsBuilt, measured) =>
+      assertEquals(partitions, FactReading.Read(PartitionFacts(0, 0, complete = false)))
+      assertEquals(clientsBuilt, 1, "debug logging error must not invalidate a healthy AdminClient")
+      assertEquals(outcomesOf(measured, KafkaClusterFacts.DescribeTopics), List(true))
     }
   }
 }

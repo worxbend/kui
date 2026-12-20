@@ -26,7 +26,8 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       matcher: TrackMatch = TrackMatch(MatchSource.Header("orderId"), MatchOperator.Equals, "4471"),
       limit: Option[Int] = None,
       correlationKey: Option[CorrelationKey] = None,
-      maxWindow: Duration = TrackQuery.DefaultMaxWindow
+      maxWindow: Duration = TrackQuery.DefaultMaxWindow,
+      maxLimit: Int = TrackQuery.DefaultLimit
   ) =
     TrackQuery.of(
       cluster = cluster,
@@ -37,7 +38,8 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       limit = limit,
       isolation = None,
       correlationKey = correlationKey,
-      maxWindow = maxWindow
+      maxWindow = maxWindow,
+      maxLimit = maxLimit
     )
 
   test("windowIsMandatoryAndOrdered") {
@@ -177,6 +179,39 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       build(limit = asked) match {
         case Right(query) =>
           assert(query.limit >= 1 && query.limit <= TrackQuery.DefaultLimit, s"limit was ${query.limit}")
+        case Left(error) => fail(s"a limit should never be refused, got $error")
+      }
+    }
+  }
+
+  test("nonPositiveMaxLimitStillFloorsQueryLimitAtOne") {
+    List(Int.MinValue, -100, -1, 0).foreach { nonPositiveMax =>
+      List(None, Some(Int.MinValue), Some(-5), Some(0), Some(1), Some(50)).foreach { asked =>
+        assertEquals(
+          build(limit = asked, maxLimit = nonPositiveMax).map(_.limit),
+          Right(1),
+          s"for limit=$asked maxLimit=$nonPositiveMax"
+        )
+      }
+    }
+  }
+
+  property("theLimitIsAlwaysAtLeastOneRegardlessOfConfiguredMaxLimit") {
+    val maxLimitGen = Gen.oneOf(
+      Gen.const(Int.MinValue),
+      Gen.const(-1),
+      Gen.const(0),
+      Gen.const(1),
+      Gen.chooseNum(-100, 5000)
+    )
+    forAll(Gen.option(Gen.chooseNum(Int.MinValue, Int.MaxValue)), maxLimitGen) { (asked, maxLimit) =>
+      val effectiveMax = math.max(1, maxLimit)
+      build(limit = asked, maxLimit = maxLimit) match {
+        case Right(query) =>
+          assert(
+            query.limit >= 1 && query.limit <= effectiveMax,
+            s"limit=${query.limit} outside [1, $effectiveMax] for asked=$asked, maxLimit=$maxLimit"
+          )
         case Left(error) => fail(s"a limit should never be refused, got $error")
       }
     }

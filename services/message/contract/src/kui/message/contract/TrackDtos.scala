@@ -80,13 +80,28 @@ object TrackMatchDto {
     */
   private def validated(dto: TrackMatchDto, cursor: HCursor): Either[DecodingFailure, TrackMatchDto] =
     if !Source.all.contains(dto.source) then
-      Left(DecodingFailure(s"source must be one of ${Source.all.mkString(", ")}", cursor.history))
+      Left(
+        DecodingFailure(
+          s"source must be one of ${Source.all.mkString(", ")}",
+          cursor.downField("source").history
+        )
+      )
     else if !Operator.all.contains(dto.operator) then
-      Left(DecodingFailure(s"operator must be one of ${Operator.all.mkString(", ")}", cursor.history))
+      Left(
+        DecodingFailure(
+          s"operator must be one of ${Operator.all.mkString(", ")}",
+          cursor.downField("operator").history
+        )
+      )
     else if dto.source == Source.Header && dto.header.forall(_.isEmpty) then
-      Left(DecodingFailure("source 'header' requires a header name", cursor.history))
+      Left(DecodingFailure("source 'header' requires a header name", cursor.downField("header").history))
     else if dto.source != Source.Header && dto.header.isDefined then
-      Left(DecodingFailure(s"a header name is meaningless with source '${dto.source}'", cursor.history))
+      Left(
+        DecodingFailure(
+          s"a header name is meaningless with source '${dto.source}'",
+          cursor.downField("header").history
+        )
+      )
     else Right(dto)
 
   given Schema[TrackMatchDto] = Schema
@@ -130,7 +145,8 @@ object TrackQueryDto {
         to <- cursor.get[Instant]("to")
         limit <- cursor.get[Option[Int]]("limit")
         checked <-
-          if to.isBefore(from) then Left(DecodingFailure("'to' is before 'from'", cursor.history))
+          if to.isBefore(from) then
+            Left(DecodingFailure("'to' is before 'from'", cursor.downField("to").history))
           else Right(TrackQueryDto(topics, matcher, from, to, limit))
       } yield checked,
     (dto: TrackQueryDto) =>

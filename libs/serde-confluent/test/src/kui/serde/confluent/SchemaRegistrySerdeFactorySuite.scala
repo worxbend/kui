@@ -355,7 +355,7 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       record = framedAvro("oauth-1")
       decoded <- UpstreamCredentials.withBackend[IO](oauthConfig, tokenBackend).use { credentials =>
         val oauthFactory = SchemaRegistrySerdeFactory.withCredentials[IO](
-          config = config.copy(auth = SchemaRegistryAuth.Anonymous),
+          config = config.copy(auth = SchemaRegistryAuth.External),
           credentials = credentials,
           underlying = registryBackend,
           telemetry = Telemetry.noop[IO],
@@ -441,6 +441,49 @@ final class SchemaRegistrySerdeFactorySuite extends KuiIOSuite {
       )
       assertEquals(recorded, List("registry:acquire", "registry:release"))
       assertEquals(recordedExitCases, List(Resource.ExitCase.Errored(primary)))
+    }
+  }
+
+  test(
+    "SchemaRegistrySerdeFactory.apply fails closed on SchemaRegistryAuth.External with zero HTTP calls and canonical description"
+  ) {
+    for {
+      calls <- Ref.of[IO, Int](0)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => calls.update(_ + 1).as(ResponseStub.adjust("", StatusCode.NotFound)))
+      logger <- FakeStructuredLogger[IO]
+      externalFactory = SchemaRegistrySerdeFactory[IO](
+        config.copy(auth = SchemaRegistryAuth.External),
+        backend,
+        Telemetry.noop[IO],
+        ServiceId.unsafe("message"),
+        logger,
+        CacheMetrics.noop[IO]
+      )
+      healthyFactory = SchemaRegistrySerdeFactory[IO](
+        config,
+        answering(StatusCode.NotFound, ""),
+        Telemetry.noop[IO],
+        ServiceId.unsafe("message"),
+        logger,
+        CacheMetrics.noop[IO]
+      )
+      externalResult <- externalFactory.create(profile).use(IO.pure)
+      healthySerdeDesc <- healthyFactory.create(profile).use {
+        case Right(serde) => IO.pure(serde.describe)
+        case Left(reason) => IO.raiseError(new AssertionError(s"expected working serde, got Left($reason)"))
+      }
+      made <- calls.get
+    } yield {
+      assertEquals(
+        made,
+        0,
+        "External auth passed to SchemaRegistrySerdeFactory.apply must make zero HTTP calls"
+      )
+      assertEquals(externalResult, Left(SchemaRegistry.ExternalAuthError.message))
+      assertEquals(externalFactory.describe, SchemaRegistrySerde.Description)
+      assertEquals(healthyFactory.describe, SchemaRegistrySerde.Description)
+      assertEquals(healthySerdeDesc, SchemaRegistrySerde.Description)
     }
   }
 }

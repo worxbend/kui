@@ -18,7 +18,12 @@ import kui.config.{
 import kui.http.upstream.{HttpTls, UpstreamConfig, UpstreamCredentials}
 import kui.kernel.{ClusterId, PositiveInt, ServiceId}
 import kui.observability.Telemetry
-import kui.serde.confluent.{SchemaRegistryAuth, SchemaRegistryConfig, SchemaRegistrySerdeFactory}
+import kui.serde.confluent.{
+  SchemaRegistryAuth,
+  SchemaRegistryConfig,
+  SchemaRegistrySerde,
+  SchemaRegistrySerdeFactory
+}
 import kui.serde.{Serde, SerdeDescription, SerdeFactory, SerdeName, SerdeProfile, SerdeResolution}
 
 /** Configuration to serdes: the one place that turns what an operator wrote into what decodes a record.
@@ -145,18 +150,13 @@ object ClusterSerdeFactories {
     "OAuth authentication for Schema Registry requires resource-managed credentials " +
       "(ClusterSerdeFactories.resourceForCluster); refusing anonymous fallback"
 
-  private val DisabledRegistryDescription: String =
-    "Reads and writes payloads carrying a Confluent Schema Registry header, fetching each record's schema " +
-      "from the registry by the id in the record."
-
   private def disabledOAuthFactory[F[_]: Async](
       cluster: ClusterId,
       logger: StructuredLogger[F]
   ): SerdeFactory[F] =
     new SerdeFactory[F] {
       val name: SerdeName = SerdeName.SchemaRegistry
-      val describe: SerdeDescription =
-        SerdeDescription(name, DisabledRegistryDescription, coveredByIntegrationTest = false)
+      val describe: SerdeDescription = SchemaRegistrySerde.Description
       def create(profile: SerdeProfile): Resource[F, Either[String, Serde[F]]] =
         Resource.eval(
           logger
@@ -228,20 +228,21 @@ object ClusterSerdeFactories {
       subjectCacheTtl = cluster.serde.subjectCacheTtl
     )
 
-  /** Static registry credentials for `Anonymous` and `Basic` configurations.
+  /** Static registry credentials for `Anonymous` and `Basic` configurations, and fail-closed
+    * [[SchemaRegistryAuth.External]] for `OAuth`.
     *
     * `RegistryAuthConfig.OAuth` requires a lifecycle-managed token client and refresh loop, which
     * [[resourceForCluster]] allocates via `UpstreamCredentials.resilientResource` and supplies directly to
-    * [[SchemaRegistrySerdeFactory.withCredentials]]. Callers must not use this static config field to issue
-    * anonymous requests for OAuth registries; the deprecated [[forCluster]] returns a disabled factory
-    * instead of downgrading.
+    * [[SchemaRegistrySerdeFactory.withCredentials]]. Mapping `OAuth` to [[SchemaRegistryAuth.External]]
+    * guarantees that passing the resulting [[SchemaRegistryConfig]] to static [[SchemaRegistry.http]] or
+    * [[SchemaRegistrySerdeFactory.apply]] fails closed rather than downgrading to anonymous requests.
     */
   def auth(configured: RegistryAuthConfig): SchemaRegistryAuth =
     configured match {
       case RegistryAuthConfig.Anonymous => SchemaRegistryAuth.Anonymous
       case RegistryAuthConfig.Basic(username, password) =>
         SchemaRegistryAuth.basic(username, password)
-      case RegistryAuthConfig.OAuth(_, _, _, _) => SchemaRegistryAuth.Anonymous
+      case RegistryAuthConfig.OAuth(_, _, _, _) => SchemaRegistryAuth.External
     }
 
   /** Whether a cluster's registry credentials are of a kind this decoder can send.

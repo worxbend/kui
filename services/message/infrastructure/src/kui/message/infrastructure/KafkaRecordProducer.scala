@@ -83,32 +83,8 @@ final class KafkaRecordProducer[F[_]: Async] private (
       )
       .map(_.map {
         case Left(failure) => KafkaErrorMapper.map("produce", failure, apiTimeoutMs).asLeft[ProducedAt]
-        case Right(acknowledged) => producedAt(acknowledged)
+        case Right(acknowledged) => KafkaRecordProducer.producedAt(acknowledged)
       }.asRight[KuiError])
-
-  /** The broker's acknowledgement, as the domain's own type.
-    *
-    * fs2-kafka answers with the records it sent paired with their metadata; a chunk of one produces one pair.
-    * An empty chunk cannot happen — every dispatch above carries exactly one record — and is reported rather
-    * than assumed away, because "assumed away" is how an empty acknowledgement becomes an exception in a
-    * `head` call three releases later.
-    */
-  private def producedAt(
-      acknowledged: Chunk[(ProducerRecord[Array[Byte], Array[Byte]], RecordMetadata)]
-  ): Either[KuiError, ProducedAt] =
-    acknowledged.head match {
-      case None =>
-        ApplicationError
-          .Unsupported("the broker acknowledged a produce without saying where the record landed")
-          .asLeft[ProducedAt]
-
-      case Some((_, metadata)) =>
-        ProducedAt(
-          partition = PartitionId.unsafe(metadata.partition),
-          offset = Offset.unsafe(metadata.offset),
-          timestamp = Instant.ofEpochMilli(metadata.timestamp)
-        ).asRight[KuiError]
-    }
 
   /** A header's value, serialised as Kafka wants it: `None` becomes a `null` array, not an empty one, so a
     * header explicitly carrying no value stays distinguishable from one whose value merely happens to be
@@ -154,6 +130,43 @@ object KafkaRecordProducer {
 
   /** Default per-cluster cap on concurrently open produce/resend Kafka producers. */
   val DefaultMaxConcurrentPerCluster: Int = 8
+
+  /** The broker's acknowledgement, as the domain's own type.
+    *
+    * fs2-kafka answers with the records it sent paired with their metadata; a chunk of one produces one pair.
+    * An empty chunk cannot happen — every dispatch above carries exactly one record — and is reported rather
+    * than assumed away, because "assumed away" is how an empty acknowledgement becomes an exception in a
+    * `head` call three releases later. Negative broker sentinels (such as `-1` when `!metadata.hasOffset()`)
+    * are refused rather than wrapped with `.unsafe` so undecodable JSON never reaches `ProduceResultDto`.
+    */
+  private[infrastructure] def producedAt(
+      acknowledged: Chunk[(ProducerRecord[Array[Byte], Array[Byte]], RecordMetadata)]
+  ): Either[KuiError, ProducedAt] =
+    acknowledged.head match {
+      case None =>
+        ApplicationError
+          .Unsupported("the broker acknowledged a produce without saying where the record landed")
+          .asLeft[ProducedAt]
+
+      case Some((_, metadata)) =>
+        val validated =
+          for {
+            meta <- Option(metadata)
+            _ <- Option.when(meta.hasOffset())(())
+            partition <- PartitionId.from(meta.partition).toOption
+            offset <- Offset.from(meta.offset).toOption
+          } yield ProducedAt(
+            partition = partition,
+            offset = offset,
+            timestamp = Instant.ofEpochMilli(meta.timestamp)
+          )
+
+        validated.toRight(
+          ApplicationError.Unsupported(
+            "the broker acknowledged a produce with an invalid partition or offset"
+          )
+        )
+    }
 
   /** Applies the per-request producer's bounded close timeout and default `buffer.memory` cap on top of
     * [[ProducerFactory.settings]], preserving any operator-supplied `buffer.memory` override.

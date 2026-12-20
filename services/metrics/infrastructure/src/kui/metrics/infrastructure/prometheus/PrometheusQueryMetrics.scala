@@ -178,16 +178,21 @@ object PrometheusQueryMetrics {
       Async[F].uncancelable { poll =>
         for {
           startedAt <- Async[F].monotonic
-          _ <- inFlight.add(1L, baseAttributes(context)*)
-          result <- poll(fa).guaranteeCase(outcome => complete(context, startedAt, outcome, classify))
+          incremented <- Async[F]
+            .defer(inFlight.add(1L, baseAttributes(context)*))
+            .as(true)
+            .handleError(_ => false)
+          result <- poll(fa).guaranteeCase(outcome =>
+            complete(context, startedAt, outcome, classify, incremented)
+          )
         } yield result
       }
 
     def response(context: PrometheusQueryContext, bytes: Long, series: Long, samples: Long): F[Unit] = {
       val attributes = baseAttributes(context)
-      responseBytes.record(bytes.max(0L), attributes*) *>
-        responseSeries.record(series.max(0L), attributes*) *>
-        responseSamples.record(samples.max(0L), attributes*)
+      safe(responseBytes.record(bytes.max(0L), attributes*)) *>
+        safe(responseSeries.record(series.max(0L), attributes*)) *>
+        safe(responseSamples.record(samples.max(0L), attributes*))
     }
 
     def cache(
@@ -197,13 +202,13 @@ object PrometheusQueryMetrics {
     ): F[Unit] = {
       val attributes =
         baseAttributes(context) :+ Attribute(MetricNames.Attr.State, cacheState(access, freshness))
-      cacheAccess.inc(attributes*) *>
-        (if access == QueryCacheAccess.Coalesced then coalesced.inc(baseAttributes(context)*)
+      safe(cacheAccess.inc(attributes*)) *>
+        (if access == QueryCacheAccess.Coalesced then safe(coalesced.inc(baseAttributes(context)*))
          else Async[F].unit)
     }
 
     def limitRejected(context: PrometheusQueryContext, limit: QueryLimit): F[Unit] =
-      rejected.inc((baseAttributes(context) :+ Attribute(MetricNames.Attr.Limit, limit.wire))*)
+      safe(rejected.inc((baseAttributes(context) :+ Attribute(MetricNames.Attr.Limit, limit.wire))*))
 
     def diagnostics(context: PrometheusQueryContext, diagnostics: QueryDiagnostics): F[Unit] =
       recordDiagnostic(context, "warning", diagnostics.warningCount) *>
@@ -213,29 +218,37 @@ object PrometheusQueryMetrics {
         context: PrometheusQueryContext,
         startedAt: scala.concurrent.duration.FiniteDuration,
         result: Outcome[F, Throwable, A],
-        classify: A => QueryOutcome
+        classify: A => QueryOutcome,
+        decrementInFlight: Boolean
     ): F[Unit] =
       for {
         endedAt <- Async[F].monotonic
         outcome <- result match {
           case Outcome.Succeeded(value) =>
-            value.flatMap(result => Async[F].delay(classify(result)).handleError(_ => QueryOutcome.Failure))
+            value
+              .flatMap(result => Async[F].delay(classify(result)))
+              .handleError(_ => QueryOutcome.Failure)
           case Outcome.Errored(_) => QueryOutcome.Failure.pure[F]
           case Outcome.Canceled() => QueryOutcome.Cancelled.pure[F]
         }
         attributes = baseAttributes(context) :+ Attribute(MetricNames.Attr.Outcome, outcome.wire)
-        _ <- inFlight.add(-1L, baseAttributes(context)*)
-        _ <- duration.record((endedAt - startedAt).toNanos / 1e9, attributes*)
-        _ <- requests.inc(attributes*)
+        _ <- if decrementInFlight then safe(inFlight.add(-1L, baseAttributes(context)*)) else Async[F].unit
+        _ <- safe(duration.record((endedAt - startedAt).toNanos / 1e9, attributes*))
+        _ <- safe(requests.inc(attributes*))
       } yield ()
 
     private def recordDiagnostic(context: PrometheusQueryContext, kind: String, count: Int): F[Unit] =
       if count <= 0 then Async[F].unit
       else
-        diagnosticEntries.add(
-          count.toLong,
-          (baseAttributes(context) :+ Attribute(MetricNames.Attr.Kind, kind))*
+        safe(
+          diagnosticEntries.add(
+            count.toLong,
+            (baseAttributes(context) :+ Attribute(MetricNames.Attr.Kind, kind))*
+          )
         )
+
+    private def safe(effect: => F[Unit]): F[Unit] =
+      Async[F].defer(effect).handleError(_ => ())
   }
 
   private def baseAttributes(context: PrometheusQueryContext): List[Attribute[String]] = List(

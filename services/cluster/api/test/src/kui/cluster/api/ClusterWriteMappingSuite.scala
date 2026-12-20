@@ -764,4 +764,227 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
       Set("security.truststore.base64", "security.keystore.base64")
     )
   }
+
+  test(
+    "propertiesOf blocks Kafka 4.x class loading, config providers, .file/.path/.url/.uri/.dir, and TLS/timeout overrides"
+  ) {
+    val newlyBlocked = List(
+      "partition.assignment.strategy" -> "evil.Assignor",
+      "consumer.override.partition.assignment.strategy" -> "evil.Assignor",
+      "config.providers" -> "file,env",
+      "config.providers.file.class" -> "org.apache.kafka.common.config.provider.FileConfigProvider",
+      "config.providers.file.param.allowed.paths" -> "/etc",
+      "producer.override.config.providers.env.param.foo" -> "bar",
+      "key.serializer" -> "evil.Serializer",
+      "value.serializer" -> "evil.Serializer",
+      "key.deserializer" -> "evil.Deserializer",
+      "value.deserializer" -> "evil.Deserializer",
+      "default.list.key.serde.inner" -> "evil.Serde",
+      "default.list.value.serde.type" -> "evil.ListType",
+      "ssl.secure.random.implementation" -> "evil.SecureRandom",
+      "sasl.oauthbearer.assertion.file" -> "/etc/passwd",
+      "sasl.oauthbearer.assertion.private.key.file" -> "/etc/shadow",
+      "sasl.oauthbearer.assertion.template.file" -> "/tmp/tmpl",
+      "custom.key.path" -> "/etc/passwd",
+      "custom.endpoint.url" -> "http://169.254.169.254/",
+      "custom.service.uri" -> "file:///etc/passwd",
+      "custom.cache.dir" -> "/tmp",
+      "custom.cache.directory" -> "/tmp",
+      "bootstrap.controllers" -> "169.254.169.254:9093",
+      "admin.override.bootstrap.controllers" -> "169.254.169.254:9093",
+      "ssl.protocol" -> "SSLv3",
+      "ssl.enabled.protocols" -> "TLSv1",
+      "ssl.cipher.suites" -> "TLS_RSA_WITH_NULL_SHA",
+      "ssl.keystore.type" -> "PKCS11",
+      "ssl.truststore.type" -> "PKCS11",
+      "delivery.timeout.ms" -> "99999999",
+      "max.block.ms" -> "99999999",
+      "socket.connection.setup.timeout.ms" -> "99999999",
+      "socket.connection.setup.timeout.max.ms" -> "99999999"
+    )
+
+    newlyBlocked.foreach { case (key, value) =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(properties = Map(key -> value))
+        )
+      )
+      assertEquals(fields.flatMap(_.field), List("properties"), s"expected '$key' to be rejected")
+      assert(fields.forall(_.restrictions.forall(!_.contains(value))), s"value must not be echoed: $fields")
+    }
+
+    // Legitimate tuning overrides continue to be accepted.
+    val legitimate = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        properties = Map(
+          "metadata.max.age.ms" -> "60000",
+          "reconnect.backoff.ms" -> "100",
+          "reconnect.backoff.max.ms" -> "1000",
+          "retries" -> "5"
+        )
+      )
+    )
+    assert(legitimate.isRight, legitimate.toString)
+  }
+
+  test(
+    "propertiesOf bounds entry count, key length, value length, and rejects control characters without echoing raw text"
+  ) {
+    val maxOk = (1 to ClusterWriteMapping.MaxPropertyEntries).map(i => s"custom.key.$i" -> s"v$i").toMap
+    assert(
+      ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(properties = maxOk)).isRight
+    )
+
+    val tooMany =
+      (1 to (ClusterWriteMapping.MaxPropertyEntries + 1)).map(i => s"custom.key.$i" -> s"v$i").toMap
+    val countFields = invalidFields(
+      ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, validRequest(properties = tooMany))
+    )
+    assertEquals(countFields.flatMap(_.field), List("properties"))
+
+    val okKeyLen = "k" * ClusterWriteMapping.MaxPropertyKeyLength
+    val overKeyLen = "k" * (ClusterWriteMapping.MaxPropertyKeyLength + 1)
+    assert(
+      ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, validRequest(properties = Map(okKeyLen -> "1")))
+        .isRight
+    )
+    val overKeyFields = invalidFields(
+      ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, validRequest(properties = Map(overKeyLen -> "1")))
+    )
+    assertEquals(overKeyFields.flatMap(_.field), List("properties"))
+    assert(overKeyFields.forall(_.restrictions.forall(!_.contains(overKeyLen))), overKeyFields.toString)
+
+    val okValLen = "v" * ClusterWriteMapping.MaxPropertyValueLength
+    val overValLen = "v" * (ClusterWriteMapping.MaxPropertyValueLength + 1)
+    assert(
+      ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, validRequest(properties = Map("custom.key" -> okValLen)))
+        .isRight
+    )
+    val overValFields = invalidFields(
+      ClusterWriteMapping
+        .profileOf(ProdId, ProfileVersion.Static, validRequest(properties = Map("custom.key" -> overValLen)))
+    )
+    assertEquals(overValFields.flatMap(_.field), List("properties"))
+    assert(overValFields.forall(_.restrictions.forall(!_.contains(overValLen))), overValFields.toString)
+
+    List("bad\nkey", "bad\rkey", "bad\u0000key", "bad\u007fkey", "sasl.jaas.config\n").foreach { badKey =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(properties = Map(badKey -> "canary-value"))
+        )
+      )
+      assertEquals(
+        fields.flatMap(_.field).distinct,
+        List("properties"),
+        s"expected control key '$badKey' rejected"
+      )
+      assert(
+        fields.forall(_.restrictions.forall(r => !r.contains(badKey) && !r.contains("canary-value"))),
+        s"control key or value must never be echoed: $fields"
+      )
+    }
+
+    List("val\nsecret", "val\rsecret", "val\tsecret", "val\u0000secret", "val\u007fsecret").foreach {
+      badVal =>
+        val fields = invalidFields(
+          ClusterWriteMapping.profileOf(
+            ProdId,
+            ProfileVersion.Static,
+            validRequest(properties = Map("metadata.max.age.ms" -> badVal))
+          )
+        )
+        assertEquals(fields.flatMap(_.field), List("properties"))
+        assert(
+          fields.forall(_.restrictions.forall(!_.contains("secret"))),
+          s"control value must never be echoed: $fields"
+        )
+    }
+  }
+
+  test(
+    "tlsOf rejects empty, whitespace-only, and malformed base64 inline stores without echoing secret bytes"
+  ) {
+    val badPayloads = List("", "   \n\t  ", "not-valid-base64!", "kui-secret-canary", "====")
+
+    badPayloads.foreach { bad =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(
+            security = plainSecurity.copy(
+              protocol = "SSL",
+              truststore = Some(StoreMaterialWrite(Secret(bad), None)),
+              keystore = Some(StoreMaterialWrite(Secret(bad), None))
+            )
+          )
+        )
+      )
+      assertEquals(
+        fields.flatMap(_.field).toSet,
+        Set("security.truststore.base64", "security.keystore.base64"),
+        s"expected invalid base64 rejection for '$bad'"
+      )
+      if bad.trim.nonEmpty then
+        assert(
+          fields.forall(_.restrictions.forall(!_.contains(bad))),
+          s"inline store base64 must never be echoed: $fields"
+        )
+    }
+
+    // Valid whitespace-wrapped (MIME/PEM) base64 remains accepted.
+    val wrapped = "dHJ1\nc3Q=\n"
+    val ok = ClusterWriteMapping.profileOf(
+      ProdId,
+      ProfileVersion.Static,
+      validRequest(
+        security = plainSecurity.copy(
+          protocol = "SSL",
+          truststore = Some(StoreMaterialWrite(Secret(wrapped), Some(Secret("valid-pw")))),
+          keystore = Some(StoreMaterialWrite(Secret(wrapped), None))
+        )
+      )
+    )
+    assert(ok.isRight, ok.toString)
+  }
+
+  test(
+    "tlsOf rejects empty and control-character truststore and keystore passwords without echoing secrets"
+  ) {
+    val badPasswords = List("", "canary\npw", "canary\rpw", "canary\tpw", "canary\u0000pw", "canary\u007fpw")
+
+    badPasswords.foreach { badPw =>
+      val fields = invalidFields(
+        ClusterWriteMapping.profileOf(
+          ProdId,
+          ProfileVersion.Static,
+          validRequest(
+            security = plainSecurity.copy(
+              protocol = "SSL",
+              truststore = Some(StoreMaterialWrite(Secret("dHJ1c3Q="), Some(Secret(badPw)))),
+              keystore = Some(StoreMaterialWrite(Secret("a2V5"), Some(Secret(badPw))))
+            )
+          )
+        )
+      )
+      assertEquals(
+        fields.flatMap(_.field).toSet,
+        Set("security.truststore.password", "security.keystore.password"),
+        s"expected bad store password rejected for '$badPw'"
+      )
+      assert(
+        fields.forall(_.restrictions.forall(r => !r.contains("canary") && !r.contains("pw"))),
+        s"store password must never be echoed: $fields"
+      )
+    }
+  }
 }

@@ -727,4 +727,107 @@ final class ReadinessPollerSuite extends CatsEffectSuite {
       assert(totalCalls >= 3, s"expected at least 3 readiness calls, got $totalCalls")
     }
   }
+
+  test("sub-millisecond poll intervals start cleanly without throwing on jitter bounds") {
+    val subMillisInterval = 500.micros
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      service <- stub(cluster, ServiceHealth.Healthy)
+      outcome <- (for {
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          kui.observability.Telemetry.noop[IO],
+          logger
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+        _ <- ReadinessPoller.resource[IO](
+          ServiceClients.of(List(service: kui.gateway.application.client.ServiceClient[IO])),
+          signals,
+          subMillisInterval,
+          logger
+        )
+      } yield registry).use { registry =>
+        IO.sleep(3.millis) *> (service.polls, registry.state(keyOf(cluster))).tupled
+      }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (polls, state) =>
+      assert(polls >= 2, s"expected multiple polls under sub-millisecond interval, got $polls")
+      assertEquals(state, CapabilityState.Available)
+    }
+  }
+
+  test("a failing warning logger never kills the background poller loop") {
+    val program = for {
+      warnAttempts <- Ref.of[IO, Int](0)
+      delegate <- FakeStructuredLogger[IO]
+      failingWarnLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = delegate.trace(message)
+        def debug(message: => String): IO[Unit] = delegate.debug(message)
+        def info(message: => String): IO[Unit] = delegate.info(message)
+        def warn(message: => String): IO[Unit] = delegate.warn(message)
+        def error(message: => String): IO[Unit] = delegate.error(message)
+        def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+        def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+        def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+        def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message)
+        def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.info(ctx)(message)
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] =
+          warnAttempts.update(_ + 1) *> IO.raiseError(new RuntimeException("log appender down"))
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.trace(ctx, t)(message)
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.debug(ctx, t)(message)
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.info(ctx, t)(message)
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.warn(ctx, t)(message)
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.error(ctx, t)(message)
+      }
+      service <- stub(cluster, ServiceHealth.Down)
+      outcome <- (for {
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          kui.observability.Telemetry.noop[IO],
+          delegate
+        )
+        signals <- Resource.eval(CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(cluster)))
+        _ <- ReadinessPoller.resource[IO](
+          ServiceClients.of(List(service: kui.gateway.application.client.ServiceClient[IO])),
+          signals,
+          interval,
+          failingWarnLogger
+        )
+      } yield registry).use { registry =>
+        for {
+          // Let several failed polls trigger failing logger.warn calls.
+          _ <- IO.sleep(interval * 3)
+          duringOutage <- registry.state(keyOf(cluster))
+          // Now recover the service; the poller fiber must still be alive and observe recovery.
+          _ <- service.health.set(ServiceHealth.Healthy)
+          _ <- IO.sleep(interval * 2)
+          afterRecovery <- registry.state(keyOf(cluster))
+          attempts <- warnAttempts.get
+        } yield (duringOutage, afterRecovery, attempts)
+      }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (duringOutage, afterRecovery, attempts) =>
+      assert(attempts >= 1, s"expected failing warn logger to be invoked, got $attempts")
+      assert(
+        duringOutage.isInstanceOf[CapabilityState.Unavailable],
+        s"expected Unavailable during outage, got $duringOutage"
+      )
+      assertEquals(
+        afterRecovery,
+        CapabilityState.Available,
+        "failing logger.warn killed the background poller fiber and prevented observing recovery"
+      )
+    }
+  }
 }

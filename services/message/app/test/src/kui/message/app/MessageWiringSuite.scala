@@ -73,12 +73,13 @@ import kui.serde.confluent.{
   AvroPayload,
   SchemaRegistry,
   SchemaRegistryAuth,
+  SchemaRegistrySerde,
   SchemaRegistrySerdeFactory,
   WireFormat
 }
-import kui.serde.{DeserializeResult, SerdeProfile}
+import kui.serde.{DeserializeResult, SerdeProfile, SerdeRegistryMetrics}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The cursor-signing key, and the two numbers this composition root pins.
   *
@@ -1024,6 +1025,13 @@ final class MessageWiringSuite extends KuiIOSuite {
       ClusterSerdeFactories.auth(RegistryAuthConfig.Basic("u", Secret("p"))),
       SchemaRegistryAuth.basic("u", Secret("p"))
     )
+    assertEquals(ClusterSerdeFactories.auth(oauth), SchemaRegistryAuth.External)
+    assertEquals(
+      ClusterSerdeFactories
+        .registryConfig(settings, registryCluster("prod", Some(settings)), UrlPolicy.Dev)
+        .auth,
+      SchemaRegistryAuth.External
+    )
   }
 
   test(
@@ -1060,6 +1068,7 @@ final class MessageWiringSuite extends KuiIOSuite {
       built <- factories match {
         case single :: Nil =>
           assertEquals(single.name, SerdeName.SchemaRegistry)
+          assertEquals(single.describe, SchemaRegistrySerde.Description)
           single.create(SerdeProfile.unconfigured(cluster.id, 1L)).use(IO.pure)
         case other => fail(s"expected single disabled SchemaRegistry factory, got $other")
       }
@@ -1142,6 +1151,65 @@ final class MessageWiringSuite extends KuiIOSuite {
           }
       }
     }
+  }
+
+  test(
+    "serdesFor wires SerdeRegistry.dynamic, emits kui.serde.registry.built, and isolates failing registry metrics"
+  ) {
+    val clusters = List(registryCluster("prod", None), registryCluster("staging", None))
+
+    OtelJavaTestkit
+      .inMemory[IO]()
+      .use { testkit =>
+        for {
+          logger <- FakeStructuredLogger[IO]
+          _ <- MessageWiring
+            .serdesFor[IO](
+              clusters,
+              UrlPolicy.Dev,
+              telemetryFrom(testkit),
+              logger,
+              CacheMetrics.noop[IO]
+            )
+            .use(_ => IO.unit)
+          collected <- testkit.collectMetrics
+          entries <- logger.entries
+          failingMetrics = new SerdeRegistryMetrics[IO] {
+            def registryBuilt(profile: SerdeProfile): IO[Unit] =
+              IO.raiseError(new IllegalStateException("registry metrics failed"))
+          }
+          failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger failed"))
+          builtUnderFailure <- MessageWiring
+            .serdesFor[IO](
+              clusters,
+              UrlPolicy.Dev,
+              Telemetry.noop[IO],
+              failingLogger,
+              CacheMetrics.noop[IO],
+              failingMetrics
+            )
+            .use(byCluster => IO.pure(byCluster.keySet))
+        } yield {
+          val points = metricPoints(collected.toList, MetricNames.SerdeRegistryBuilt)
+          assertEquals(
+            points.map(attrs => attrs(MetricNames.Attr.Cluster) -> attrs(MetricNames.Attr.Reason)).toSet,
+            Set(
+              "prod" -> SerdeRegistryMetrics.StartupReason,
+              "staging" -> SerdeRegistryMetrics.StartupReason
+            ),
+            s"expected kui.serde.registry.built points for both clusters, got $points"
+          )
+          assert(
+            entries
+              .exists(e => e.level == "info" && e.message.contains("serdes for cluster 'prod' version 1")),
+            s"expected SerdeRegistry resolution-order log, got $entries"
+          )
+          assertEquals(
+            builtUnderFailure,
+            Set(ClusterId.unsafe("prod"), ClusterId.unsafe("staging"))
+          )
+        }
+      }
   }
 
   private def registryCluster(id: String, registry: Option[SchemaRegistrySettings]): ClusterConfig =

@@ -475,4 +475,63 @@ final class TopicOverviewUseCaseSuite extends CatsEffectSuite {
         }
     }
   }
+
+  test("wrapped topic and consumer clients report each transport failure to CapabilitySignals exactly once") {
+    import kui.contracts.capability.{CapabilityChange, CapabilityEntry}
+    import kui.gateway.application.client.CapabilityReportingServiceClient
+
+    def countingRegistry(reports: Ref[IO, List[CapabilityKey]]): CapabilityRegistry[IO] =
+      new CapabilityRegistry[IO] {
+        def snapshot: IO[Map[CapabilityKey, CapabilityState]] = IO.pure(Map.empty)
+        def entries: IO[List[CapabilityEntry]] = IO.pure(Nil)
+        def state(key: CapabilityKey): IO[CapabilityState] = IO.pure(CapabilityState.Available)
+        def changes: Stream[IO, CapabilityChange] = Stream.empty
+        def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = Resource.pure(Stream.empty)
+        def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+          reports.update(_ :+ key)
+        def probeNow(service: ServiceId): IO[Unit] = IO.unit
+        def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = IO.unit
+      }
+
+    val program = for {
+      reports <- Ref.of[IO, List[CapabilityKey]](Nil)
+      registry = countingRegistry(reports)
+      signals <- CapabilitySignals.make[IO](
+        RegistryConfig.Default,
+        registry,
+        List(topicService, consumerService)
+      )
+      _ <- reports.set(Nil)
+
+      failingTopics = CapabilityReportingServiceClient.wrap[IO](
+        stubClient[TopicDetailResponse](
+          topicService,
+          IO.pure(Left(InfrastructureError.Timeout("topic", 1000L)))
+        ),
+        signals
+      )
+      failingConsumers = CapabilityReportingServiceClient.wrap[IO](
+        stubClient[TopicConsumersDto](
+          consumerService,
+          IO.pure(Left(InfrastructureError.Unreachable("consumer", "down")))
+        ),
+        signals
+      )
+      consumerSources = ConsumerGroupsSource.sources[IO](Some(failingConsumers))
+      isReporting = consumerSources
+        .get(TopicOverviewDto.ConsumerGroupsSection)
+        .exists(_.isReportingTo(signals))
+
+      _ <- TopicOverviewUseCase
+        .resource[IO](failingTopics, signals, Telemetry.noop[IO], consumerSources)
+        .use(_.overview(cluster, topicName, principal, correlationId))
+      seen <- reports.get
+    } yield (isReporting, seen)
+
+    TestControl.executeEmbed(program).map { case (isReporting, seen) =>
+      assert(isReporting, "ConsumerGroupsSource must report isReportingTo == true for wrapped client")
+      assertEquals(seen.count(_ == CapabilityKey(topicService, None)), 1)
+      assertEquals(seen.count(_ == CapabilityKey(consumerService, None)), 1)
+    }
+  }
 }

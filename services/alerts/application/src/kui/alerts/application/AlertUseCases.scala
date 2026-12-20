@@ -119,20 +119,22 @@ object AlertUseCases {
           cluster: ClusterId,
           event: AlertEventId
       ): F[Either[KuiError, AcknowledgedAlert]] =
-        guard.guard(principal, cluster, event.value) {
-          for {
-            now <- Clock[F].realTimeInstant
-            closed <- store.acknowledge(cluster, event, now, AuditPrincipal.render(principal))
-            answer <- closed.flatTraverse(acknowledged =>
+        guard
+          .guard(principal, cluster, event.value) {
+            Clock[F].realTimeInstant
+              .flatMap(now => store.acknowledge(cluster, event, now, AuditPrincipal.render(principal)))
+          }
+          .flatMap(
+            _.flatTraverse(acknowledged =>
               // Read back rather than decremented. The count this returns is the store's own answer after
               // the write, so two acknowledgements racing on one event cannot both report the count they
-              // each expected to produce.
+              // each expected to produce. Run after `guard.guard` so read-back failure or cancellation
+              // cannot overwrite the already-audited Succeeded outcome of the committed write.
               store
                 .openCountResult(cluster)
                 .map(_.map(openCount => AcknowledgedAlert(acknowledged, openCount)))
             )
-          } yield answer
-        }
+          )
 
       override def validateCluster(
           cluster: ClusterId

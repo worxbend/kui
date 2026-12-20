@@ -94,7 +94,7 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       username = Some(ClusterFixtures.Canary),
       password = Some(Secret(ClusterFixtures.Canary)),
       truststore =
-        Some(StoreMaterialWrite(Secret(ClusterFixtures.Canary), Some(Secret(ClusterFixtures.Canary)))),
+        Some(StoreMaterialWrite(Secret(ClusterFixtures.Base64Canary), Some(Secret(ClusterFixtures.Canary)))),
       keystore = None,
       verifyHostname = true
     ),
@@ -236,10 +236,12 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
       security = request.security.copy(
         username = Some("kui-service"),
         password = Some(Secret(ClusterFixtures.Canary)),
-        truststore =
-          Some(StoreMaterialWrite(Secret(ClusterFixtures.Canary), Some(Secret(ClusterFixtures.Canary)))),
-        keystore =
-          Some(StoreMaterialWrite(Secret(ClusterFixtures.Canary), Some(Secret(ClusterFixtures.Canary))))
+        truststore = Some(
+          StoreMaterialWrite(Secret(ClusterFixtures.Base64Canary), Some(Secret(ClusterFixtures.Canary)))
+        ),
+        keystore = Some(
+          StoreMaterialWrite(Secret(ClusterFixtures.Base64Canary), Some(Secret(ClusterFixtures.Canary)))
+        )
       ),
       properties = Map(
         "ssl.endpoint.identification.algorithm" -> "https",
@@ -250,6 +252,7 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
     server(new ClusterWriteUseCaseStub()).use(put(_, body = withCredentials.asJson)).map { response =>
       assertEquals(response.code.code, 200, response.body)
       assert(!response.body.contains(ClusterFixtures.Canary), response.body)
+      assert(!response.body.contains(ClusterFixtures.Base64Canary), response.body)
 
       val cursor = parse(response.body).fold(failure => fail(failure.message), _.hcursor)
       assertEquals(

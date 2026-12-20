@@ -222,6 +222,18 @@ object KafkaErrorMapper {
       case _ => None
     }
 
+  /** `true` when the broker or managed service rejected an RPC or request option it does not implement.
+    *
+    * Older Kafka brokers answer `UnsupportedVersionException`, while managed services such as AWS MSK
+    * Serverless answer `InvalidRequestException` to RPCs or options they do not offer. Centralised here so
+    * capability probes, cluster downgrades, and group downgrades cannot drift apart.
+    */
+  private[kafka] def isUnsupportedRpc(t: Throwable): Boolean =
+    KafkaFutures.unwrap(t) match {
+      case _: UnsupportedVersionException | _: InvalidRequestException => true
+      case _ => false
+    }
+
   /** How a caller should handle the failure. */
   def classify(t: Throwable): FailureClass = {
     val cause = KafkaFutures.unwrap(t)

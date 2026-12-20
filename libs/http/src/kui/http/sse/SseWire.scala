@@ -80,12 +80,7 @@ object SseWire {
       frameChars: Int
   )
 
-  private enum StepResult {
-    case Done(state: FrameState, emitted: List[List[String]])
-    case Exceeded(emitted: List[List[String]], limitChars: Int)
-  }
-
-  private enum ChunkOutcome {
+  private enum ScanOutcome {
     case Continue(state: FrameState, emitted: List[List[String]])
     case Exceeded(emitted: List[List[String]], limitChars: Int)
   }
@@ -117,203 +112,214 @@ object SseWire {
       sb.toString
     }
 
-  @tailrec
-  private def processString(
+  private def finishString(
       s: String,
-      idx: Int,
       segStart: Int,
       isFirstChar: Boolean,
       skipNextLf: Boolean,
       pendingLineParts: List[String],
       pendingLineChars: Int,
       acc: List[String],
-      frameChars: Int,
-      emitted: List[List[String]],
+      frameChars: Int
+  ): FrameState = {
+    val tailLen = s.length - segStart
+    if tailLen == 0 then
+      FrameState(isFirstChar, skipNextLf, pendingLineParts, pendingLineChars, acc, frameChars)
+    else {
+      val fragment = if segStart == 0 then s else s.substring(segStart)
+      FrameState(
+        isFirstChar = isFirstChar,
+        skipNextLf = skipNextLf,
+        pendingLineParts = fragment :: pendingLineParts,
+        pendingLineChars = pendingLineChars + tailLen,
+        acc = acc,
+        frameChars = frameChars
+      )
+    }
+  }
+
+  private def completeLine(
+      s: String,
+      segStart: Int,
+      idx: Int,
+      pendingLineParts: List[String],
+      lineChars: Int
+  ): String = {
+    val tailPart = if idx == segStart then "" else s.substring(segStart, idx)
+    assembleLine(pendingLineParts, tailPart, lineChars)
+  }
+
+  private def exceedsLimit(frameChars: Int, pendingLineChars: Int, segLen: Int, limitChars: Long): Boolean =
+    limitChars != UnboundedFrameChars &&
+      frameChars.toLong + pendingLineChars.toLong + segLen.toLong + 1L > limitChars
+
+  private def scanString(
+      s: String,
+      state: FrameState,
+      initialEmitted: List[List[String]],
       limitChars: Long
-  ): StepResult =
-    if idx >= s.length then {
-      val tailLen = s.length - segStart
-      val nextState =
-        if tailLen == 0 then
-          FrameState(isFirstChar, skipNextLf, pendingLineParts, pendingLineChars, acc, frameChars)
-        else {
-          val fragment = if segStart == 0 then s else s.substring(segStart)
-          FrameState(
+  ): ScanOutcome = {
+    val len = s.length
+
+    @tailrec
+    def loop(
+        idx: Int,
+        segStart: Int,
+        isFirstChar: Boolean,
+        skipNextLf: Boolean,
+        pendingLineParts: List[String],
+        pendingLineChars: Int,
+        acc: List[String],
+        frameChars: Int,
+        emitted: List[List[String]]
+    ): ScanOutcome =
+      if idx >= len then
+        ScanOutcome.Continue(
+          finishString(
+            s,
+            segStart,
             isFirstChar,
             skipNextLf,
-            fragment :: pendingLineParts,
-            pendingLineChars + tailLen,
+            pendingLineParts,
+            pendingLineChars,
             acc,
             frameChars
-          )
-        }
-      StepResult.Done(nextState, emitted)
-    } else {
-      val c = s.charAt(idx)
-      if isFirstChar && c == Utf8Bom then
-        processString(
-          s,
-          idx + 1,
-          idx + 1,
-          isFirstChar = false,
-          skipNextLf = false,
-          pendingLineParts,
-          pendingLineChars,
-          acc,
-          frameChars,
-          emitted,
-          limitChars
+          ),
+          emitted
         )
-      else if skipNextLf && c == '\n' then
-        processString(
-          s,
-          idx + 1,
-          idx + 1,
-          isFirstChar = false,
-          skipNextLf = false,
-          pendingLineParts,
-          pendingLineChars,
-          acc,
-          frameChars,
-          emitted,
-          limitChars
-        )
-      else if c == '\n' || c == '\r' then {
-        val nextSkipLf = c == '\r'
-        val segLen = idx - segStart
-        val lineChars = pendingLineChars + segLen
-        if lineChars == 0 then {
-          val nextEmitted = if acc.nonEmpty then acc.reverse :: emitted else emitted
-          processString(
-            s,
-            idx + 1,
-            idx + 1,
+      else {
+        val c = s.charAt(idx)
+        if (isFirstChar && c == Utf8Bom) || (skipNextLf && c == '\n') then
+          loop(
+            idx = idx + 1,
+            segStart = idx + 1,
             isFirstChar = false,
-            nextSkipLf,
-            Nil,
-            0,
-            Nil,
-            0,
-            nextEmitted,
-            limitChars
+            skipNextLf = false,
+            pendingLineParts = pendingLineParts,
+            pendingLineChars = pendingLineChars,
+            acc = acc,
+            frameChars = frameChars,
+            emitted = emitted
           )
-        } else {
-          val tailPart = if segLen == 0 then "" else s.substring(segStart, idx)
-          val line = assembleLine(pendingLineParts, tailPart, lineChars)
-          processString(
-            s,
-            idx + 1,
-            idx + 1,
+        else if c == '\n' || c == '\r' then {
+          val nextSkipLf = c == '\r'
+          val lineChars = pendingLineChars + (idx - segStart)
+          if lineChars == 0 then
+            loop(
+              idx = idx + 1,
+              segStart = idx + 1,
+              isFirstChar = false,
+              skipNextLf = nextSkipLf,
+              pendingLineParts = Nil,
+              pendingLineChars = 0,
+              acc = Nil,
+              frameChars = 0,
+              emitted = if acc.nonEmpty then acc.reverse :: emitted else emitted
+            )
+          else {
+            val line = completeLine(s, segStart, idx, pendingLineParts, lineChars)
+            loop(
+              idx = idx + 1,
+              segStart = idx + 1,
+              isFirstChar = false,
+              skipNextLf = nextSkipLf,
+              pendingLineParts = Nil,
+              pendingLineChars = 0,
+              acc = line :: acc,
+              frameChars = frameChars + lineChars,
+              emitted = emitted
+            )
+          }
+        } else if exceedsLimit(frameChars, pendingLineChars, idx - segStart, limitChars) then
+          ScanOutcome.Exceeded(emitted, limitChars.toInt)
+        else
+          loop(
+            idx = idx + 1,
+            segStart = segStart,
             isFirstChar = false,
-            nextSkipLf,
-            Nil,
-            0,
-            line :: acc,
-            frameChars + lineChars,
-            emitted,
-            limitChars
+            skipNextLf = false,
+            pendingLineParts = pendingLineParts,
+            pendingLineChars = pendingLineChars,
+            acc = acc,
+            frameChars = frameChars,
+            emitted = emitted
           )
-        }
-      } else if limitChars != UnboundedFrameChars &&
-        frameChars.toLong + pendingLineChars.toLong + (idx - segStart).toLong + 1L > limitChars
-      then StepResult.Exceeded(emitted, limitChars.toInt)
-      else
-        processString(
-          s,
-          idx + 1,
-          segStart,
-          isFirstChar = false,
-          skipNextLf = false,
-          pendingLineParts,
-          pendingLineChars,
-          acc,
-          frameChars,
-          emitted,
-          limitChars
-        )
-    }
+      }
+
+    loop(
+      idx = 0,
+      segStart = 0,
+      isFirstChar = state.isFirstChar,
+      skipNextLf = state.skipNextLf,
+      pendingLineParts = state.pendingLineParts,
+      pendingLineChars = state.pendingLineChars,
+      acc = state.acc,
+      frameChars = state.frameChars,
+      emitted = initialEmitted
+    )
+  }
 
   private def stepChunk(
       chunk: Chunk[String],
       initialState: FrameState,
       limitChars: Long
-  ): ChunkOutcome = {
+  ): ScanOutcome = {
     @tailrec
     def processChunk(
         chunkIdx: Int,
         state: FrameState,
         emitted: List[List[String]]
-    ): ChunkOutcome =
-      if chunkIdx >= chunk.size then ChunkOutcome.Continue(state, emitted.reverse)
+    ): ScanOutcome =
+      if chunkIdx >= chunk.size then ScanOutcome.Continue(state, emitted.reverse)
       else {
         val s = chunk(chunkIdx)
         if s.isEmpty then processChunk(chunkIdx + 1, state, emitted)
         else
-          processString(
-            s,
-            idx = 0,
-            segStart = 0,
-            state.isFirstChar,
-            state.skipNextLf,
-            state.pendingLineParts,
-            state.pendingLineChars,
-            state.acc,
-            state.frameChars,
-            emitted,
-            limitChars
-          ) match {
-            case StepResult.Done(nextState, nextEmitted) =>
+          scanString(s, state, emitted, limitChars) match {
+            case ScanOutcome.Continue(nextState, nextEmitted) =>
               processChunk(chunkIdx + 1, nextState, nextEmitted)
-            case StepResult.Exceeded(emittedSoFar, limit) =>
-              ChunkOutcome.Exceeded(emittedSoFar.reverse, limit)
+            case ScanOutcome.Exceeded(emittedSoFar, limit) =>
+              ScanOutcome.Exceeded(emittedSoFar.reverse, limit)
           }
       }
 
     processChunk(0, initialState, Nil)
   }
 
+  private def framesWith[F[_]](limitChars: Long)(
+      onExceeded: Int => Pull[F, List[String], Unit]
+  ): Pipe[F, String, List[String]] = {
+    def emitThen(
+        completed: List[List[String]],
+        next: Pull[F, List[String], Unit]
+    ): Pull[F, List[String], Unit] =
+      if completed.isEmpty then next
+      else Pull.output(Chunk.from(completed)) >> next
+
+    def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
+      remaining.pull.uncons.flatMap {
+        case None => Pull.done
+        case Some((chunk, rest)) =>
+          stepChunk(chunk, state, limitChars) match {
+            case ScanOutcome.Continue(nextState, completed) =>
+              emitThen(completed, go(rest, nextState))
+            case ScanOutcome.Exceeded(completed, exceededLimit) =>
+              emitThen(completed, onExceeded(exceededLimit))
+          }
+      }
+
+    text => go(text, InitialFrameState).stream
+  }
+
   /** Splits decoded text into frames terminated by an empty line (`\n`, `\r\n`, or `\r`), discarding any
     * incomplete trailing line or frame at EOF and stripping a single optional leading UTF-8 BOM (WHATWG SSE
     * §9.2.6).
     */
-  private def frames[F[_]]: Pipe[F, String, List[String]] = {
-    def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
-      remaining.pull.uncons.flatMap {
-        case None => Pull.done
-        case Some((chunk, rest)) =>
-          stepChunk(chunk, state, limitChars = UnboundedFrameChars) match {
-            case ChunkOutcome.Continue(nextState, completed) =>
-              if completed.isEmpty then go(rest, nextState)
-              else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
-            case ChunkOutcome.Exceeded(completed, _) =>
-              if completed.isEmpty then Pull.done
-              else Pull.output(Chunk.from(completed))
-          }
-      }
+  private def frames[F[_]]: Pipe[F, String, List[String]] =
+    framesWith[F](UnboundedFrameChars)(_ => Pull.done)
 
-    text => go(text, InitialFrameState).stream
-  }
-
-  private def framesBounded[F[_]: RaiseThrowable](maxFrameChars: Int): Pipe[F, String, List[String]] = {
-    val limit = maxFrameChars.toLong
-
-    def go(remaining: Stream[F, String], state: FrameState): Pull[F, List[String], Unit] =
-      remaining.pull.uncons.flatMap {
-        case None => Pull.done
-        case Some((chunk, rest)) =>
-          stepChunk(chunk, state, limitChars = limit) match {
-            case ChunkOutcome.Continue(nextState, completed) =>
-              if completed.isEmpty then go(rest, nextState)
-              else Pull.output(Chunk.from(completed)) >> go(rest, nextState)
-            case ChunkOutcome.Exceeded(completed, exceededLimit) =>
-              val fail = Pull.raiseError[F](FrameLimitExceeded(exceededLimit))
-              if completed.isEmpty then fail
-              else Pull.output(Chunk.from(completed)) >> fail
-          }
-      }
-
-    text => go(text, InitialFrameState).stream
-  }
+  private def framesBounded[F[_]: RaiseThrowable](maxFrameChars: Int): Pipe[F, String, List[String]] =
+    framesWith[F](maxFrameChars.toLong)(limit => Pull.raiseError[F](FrameLimitExceeded(limit)))
 
   /** One frame's field lines into an event, or `None` when the frame carries no `data:` at all. */
   def parseFrame(lines: List[String]): Option[SseEvent] = {
@@ -342,15 +348,7 @@ object SseWire {
             else if nameLen == 5 && line.regionMatches(0, "event", 0, 5) then
               loop(tail, extractFieldValue(line, colon), eventId, dataLines)
             else if nameLen == 2 && line.regionMatches(0, "id", 0, 2) then
-              if colon < 0 then loop(tail, eventName, Some(""), dataLines)
-              else {
-                val start = fieldValueStart(line, colon)
-                if line.indexOf('\u0000', start) >= 0 then loop(tail, eventName, eventId, dataLines)
-                else {
-                  val value = if start >= line.length then "" else line.substring(start)
-                  loop(tail, eventName, Some(value), dataLines)
-                }
-              }
+              loop(tail, eventName, parseIdField(line, colon).orElse(eventId), dataLines)
             else loop(tail, eventName, eventId, dataLines)
           }
       }
@@ -363,6 +361,15 @@ object SseWire {
     if after < line.length && line.charAt(after) == ' ' then after + 1
     else after
   }
+
+  /** Value after `id:`, ignoring values containing U+0000 per WHATWG SSE §9.2.6. */
+  private def parseIdField(line: String, colon: Int): Option[String] =
+    if colon < 0 then Some("")
+    else {
+      val start = fieldValueStart(line, colon)
+      if line.indexOf('\u0000', start) >= 0 then None
+      else Some(if start >= line.length then "" else line.substring(start))
+    }
 
   /** Value after `name:`, removing the single optional leading space per the SSE grammar. */
   private def extractFieldValue(line: String, colon: Int): String =

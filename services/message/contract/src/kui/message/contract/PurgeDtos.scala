@@ -42,7 +42,7 @@ object PurgePartitionPlanDto {
             Left(
               DecodingFailure(
                 s"highWatermark (${highWatermark.value}) is before lowWatermark (${lowWatermark.value})",
-                cursor.history
+                cursor.downField("highWatermark").history
               )
             )
           else Right(PurgePartitionPlanDto(partition, lowWatermark, highWatermark))

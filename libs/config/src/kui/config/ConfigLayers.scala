@@ -506,6 +506,37 @@ private[config] object ConfigLayers {
   def readUrl(policy: UrlPolicy)(raw: String): Either[String, SafeUrl] =
     SafeUrl.from(raw, policy).leftMap(_.message)
 
+  /** Reads an upstream base URL, rejecting query strings and fragments that would leak into derived paths or
+    * be dropped inconsistently on failover.
+    */
+  def readBaseUrl(policy: UrlPolicy)(raw: String): Either[String, SafeUrl] =
+    SafeUrl.from(raw, policy).leftMap(_.message).flatMap { safe =>
+      val uri = URI.create(safe.value)
+      if Option(uri.getRawQuery).isDefined || Option(uri.getRawFragment).isDefined then
+        Left(
+          s"'${SafeUrl.redactUserInfo(safe.value)}' must be a base URL without a query string or fragment"
+        )
+      else Right(safe)
+    }
+
+  /** Reads an OAuth2 token endpoint URL, rejecting `#fragment` components under all policies (RFC 6749 §3.2)
+    * and requiring `https` whenever private and loopback upstreams are disallowed ([[UrlPolicy.Strict]]).
+    */
+  def readTokenEndpointUrl(policy: UrlPolicy)(raw: String): Either[String, SafeUrl] =
+    SafeUrl.from(raw, policy).leftMap(_.message).flatMap { safe =>
+      val uri = URI.create(safe.value)
+      val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT))
+      val requiresHttps = !policy.allowPrivate && !policy.allowLoopback
+      if Option(uri.getRawFragment).isDefined then
+        Left("must not contain a fragment component (RFC 6749 §3.2)")
+      else if requiresHttps && !scheme.contains("https") then
+        Left(
+          "must use the https scheme in production " +
+            "(set KUI_ALLOW_PRIVATE_UPSTREAMS=true only for local development)"
+        )
+      else Right(safe)
+    }
+
   /** Metrics source addresses are never rendered in startup diagnostics. */
   def readMetricsSourceUrl(policy: UrlPolicy)(raw: String): Either[String, SafeUrl] =
     SafeUrl.from(raw, policy).leftMap(_ => "is not an allowed http or https upstream URL")
@@ -519,7 +550,7 @@ private[config] object ConfigLayers {
       case Nil => Left("must name at least one address")
       case addresses =>
         addresses
-          .traverse(readUrl(policy))
+          .traverse(readBaseUrl(policy))
           .flatMap(urls => NonEmptyList.fromList(urls).toRight("must name at least one address"))
     }
 
@@ -654,7 +685,7 @@ private[config] object ConfigLayers {
       field(
         s"$prefix.tokenEndpoint",
         "the OAuth token endpoint, such as https://login.example.com/oauth2/token",
-        readUrl(policy)
+        readTokenEndpointUrl(policy)
       ),
       layers
     )

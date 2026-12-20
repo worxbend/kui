@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.{Deferred, IO, Ref, Resource}
+import io.netty.handler.codec.http.HttpVersion
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -384,5 +385,92 @@ final class KuiServerHardeningSuite extends CatsEffectSuite {
         assert(raw.contains("KUI-ROUTE-NOT-FOUND"), s"expected complete JSON body in 404 response, got: $raw")
         assert(!raw.contains("HTTP/1.1 413"), s"must not append bogus 413 after early 404: $raw")
       }
+  }
+
+  test("ChannelState transitions reject oversized request immediately when channel is drained") {
+    val t1 = KuiServer.ChannelState.Initial.onRequest(
+      version = HttpVersion.HTTP_1_1,
+      declaredLength = 65L,
+      inlineBytes = 0L,
+      maxRequestBodyBytes = 64L
+    )
+    assertEquals(t1._2, KuiServer.ReadAction.Reject413(HttpVersion.HTTP_1_1))
+    assertEquals(t1._1.rejection, KuiServer.RejectionState.Done)
+
+    // Subsequent inbound reads and outbound writes are dropped once Done.
+    val t2 = t1._1.onContent(10L, maxRequestBodyBytes = 64L)
+    assertEquals(t2._2, KuiServer.ReadAction.Drop)
+    assertEquals(t2._1, t1._1)
+
+    val t3 = t1._1.onOtherRead
+    assertEquals(t3._2, KuiServer.ReadAction.Drop)
+    assertEquals(t3._1, t1._1)
+
+    val t4 = t1._1.onWrite(KuiServer.OutboundMessage.ResponseHead(200, isLastContent = true))
+    assertEquals(t4._2, KuiServer.WriteAction.DropAndSucceed)
+    assertEquals(t4._1, t1._1)
+  }
+
+  test("ChannelState defers 413 across pipelined request and ignores 1xx interim responses") {
+    val t1 = KuiServer.ChannelState.Initial.onRequest(HttpVersion.HTTP_1_1, 0L, 0L, 64L)
+    assertEquals(t1._2, KuiServer.ReadAction.Forward)
+    assertEquals(t1._1.requestsForwarded, 1L)
+
+    // Second pipelined request exceeds limit while first response is still in flight.
+    val t2 = t1._1.onRequest(HttpVersion.HTTP_1_0, 100L, 0L, 64L)
+    assertEquals(t2._2, KuiServer.ReadAction.Drop)
+    assertEquals(t2._1.rejection, KuiServer.RejectionState.Pending413(1L, HttpVersion.HTTP_1_0))
+
+    // 1xx interim response does not satisfy drain.
+    val t3 = t2._1.onWrite(KuiServer.OutboundMessage.ResponseHead(100, isLastContent = false))
+    assertEquals(t3._2, KuiServer.WriteAction.Forward)
+    assertEquals(t3._1.rejection, KuiServer.RejectionState.Pending413(1L, HttpVersion.HTTP_1_0))
+
+    // Streamed final response headers start the final response but do not complete it yet.
+    val t4 = t3._1.onWrite(KuiServer.OutboundMessage.ResponseHead(200, isLastContent = false))
+    assertEquals(t4._2, KuiServer.WriteAction.Forward)
+    assertEquals(t4._1.finalResponseStarted, true)
+    assertEquals(t4._1.responsesCompleted, 0L)
+
+    // LastHttpContent completes the first response and triggers the deferred 413.
+    val t5 = t4._1.onWrite(KuiServer.OutboundMessage.LastContent)
+    assertEquals(t5._2, KuiServer.WriteAction.ForwardThenReject413(HttpVersion.HTTP_1_0))
+    assertEquals(t5._1.rejection, KuiServer.RejectionState.Done)
+    assertEquals(t5._1.responsesCompleted, 1L)
+    assertEquals(t5._1.finalResponseStarted, false)
+  }
+
+  test("ChannelState handles oversized content during early final response and completed response") {
+    // Case A: early response headers already started when oversized chunk arrives -> PendingClose then close.
+    val r1 = KuiServer.ChannelState.Initial.onRequest(HttpVersion.HTTP_1_1, -1L, 0L, 64L)._1
+    val r2 = r1.onWrite(KuiServer.OutboundMessage.ResponseHead(404, isLastContent = false))
+    assertEquals(r2._2, KuiServer.WriteAction.Forward)
+    assertEquals(r2._1.finalResponseStarted, true)
+
+    val r3 = r2._1.onContent(65L, 64L)
+    assertEquals(r3._2, KuiServer.ReadAction.Drop)
+    assertEquals(r3._1.rejection, KuiServer.RejectionState.PendingClose(1L))
+
+    val r4 = r3._1.onWrite(KuiServer.OutboundMessage.LastContent)
+    assertEquals(r4._2, KuiServer.WriteAction.ForwardThenClose)
+    assertEquals(r4._1.rejection, KuiServer.RejectionState.Done)
+
+    // Case B: early full response already completed before oversized chunk arrives -> immediate Close.
+    val c1 = KuiServer.ChannelState.Initial.onRequest(HttpVersion.HTTP_1_1, -1L, 0L, 64L)._1
+    val c2 = c1.onWrite(KuiServer.OutboundMessage.ResponseHead(404, isLastContent = true))._1
+    val c3 = c2.onContent(65L, 64L)
+    assertEquals(c3._2, KuiServer.ReadAction.Close)
+    assertEquals(c3._1.rejection, KuiServer.RejectionState.Done)
+
+    // Case C: pipelined second chunked request overflows while first response is still pending -> Pending413.
+    val p1 = KuiServer.ChannelState.Initial.onRequest(HttpVersion.HTTP_1_1, 0L, 0L, 64L)._1
+    val p2 = p1.onRequest(HttpVersion.HTTP_1_1, -1L, 0L, 64L)._1
+    val p3 = p2.onContent(65L, 64L)
+    assertEquals(p3._2, KuiServer.ReadAction.Drop)
+    assertEquals(p3._1.rejection, KuiServer.RejectionState.Pending413(1L, HttpVersion.HTTP_1_1))
+
+    val p4 = p3._1.onWrite(KuiServer.OutboundMessage.ResponseHead(200, isLastContent = true))
+    assertEquals(p4._2, KuiServer.WriteAction.ForwardThenReject413(HttpVersion.HTTP_1_1))
+    assertEquals(p4._1.rejection, KuiServer.RejectionState.Done)
   }
 }

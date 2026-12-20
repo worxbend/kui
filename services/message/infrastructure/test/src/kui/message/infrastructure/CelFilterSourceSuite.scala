@@ -211,4 +211,31 @@ final class CelFilterSourceSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("toEpochMilliClamped and compiled filters handle Instant.MIN and Instant.MAX without throwing") {
+    val minBoundary = Instant.ofEpochMilli(Long.MinValue)
+    val maxBoundary = Instant.ofEpochMilli(Long.MaxValue)
+
+    assertEquals(CelFilterSource.toEpochMilliClamped(Instant.MIN), Long.MinValue)
+    assertEquals(CelFilterSource.toEpochMilliClamped(minBoundary.minusNanos(1)), Long.MinValue)
+    assertEquals(CelFilterSource.toEpochMilliClamped(minBoundary), Long.MinValue)
+    assertEquals(CelFilterSource.toEpochMilliClamped(Instant.EPOCH), 0L)
+    assertEquals(CelFilterSource.toEpochMilliClamped(maxBoundary), Long.MaxValue)
+    assertEquals(CelFilterSource.toEpochMilliClamped(maxBoundary.plusNanos(1)), Long.MaxValue)
+    assertEquals(CelFilterSource.toEpochMilliClamped(Instant.MAX), Long.MaxValue)
+
+    val minRecord = paid.copy(timestamp = Instant.MIN)
+    val maxRecord = paid.copy(timestamp = Instant.MAX)
+
+    for {
+      minVerdict <- verdict("record.timestampMs < 0 && record.value.status == 'PAID'", minRecord)
+      maxVerdict <- verdict(
+        s"record.timestampMs == ${Long.MaxValue} && record.value.status == 'PAID'",
+        maxRecord
+      )
+    } yield {
+      assertEquals(minVerdict, FilterVerdict.Matched)
+      assertEquals(maxVerdict, FilterVerdict.Matched)
+    }
+  }
 }

@@ -147,7 +147,7 @@ object ErrorInterceptor {
       def apply(ctx: sttp.tapir.server.interceptor.DecodeFailureContext)(using
           monad: sttp.monad.MonadError[F]
       ): F[Option[ValuedEndpointOutput[?]]] =
-        if !shouldRespond(ctx) then monad.unit(None)
+        if !answersDecodeFailure(ctx) then monad.unit(None)
         else {
           val detail = detailOf(ctx)
           respond[F](
@@ -162,30 +162,14 @@ object ErrorInterceptor {
         }
     }
 
-  /** Whether a decode failure should answer, or let the router try the next endpoint.
-    *
-    * This is Tapir's own rule and it matters for routing rather than for error reporting. Two endpoints can
-    * share a path shape — `/topics/{name}` and `/topics/summary` — and the router distinguishes them by
-    * *trying* the first and moving on when its path does not decode. If a path mismatch answered 400, the
-    * second endpoint would become unreachable.
-    *
-    * A path segment that is present and *malformed* is different: nothing else could have matched it, so
-    * answering `KUI-VALIDATION` is both correct and far more useful than a bare 404.
-    *
-    * The **method** is the same routing question as the path, and it used to be treated as the second kind.
-    * An endpoint declared for `GET` that was asked for `HEAD` answered `400 KUI-VALIDATION` immediately, so
-    * no later endpoint — including one declared for `HEAD` on the very same path — was ever tried.
-    * `HEAD /ui/main.js` came back `400` while `GET /ui/main.js` came back `200`: nothing a browser does,
-    * because a browser fetches a script with `GET`, but a wrong answer to every health checker, uptime
-    * monitor and link checker, which ask with `HEAD` precisely because it is cheap. Letting the router move
-    * on means a path served for one method and not another now falls through to the reject handler and
-    * answers `404`, and a path served for both reaches the endpoint that serves it.
-    */
-  private def shouldRespond(ctx: sttp.tapir.server.interceptor.DecodeFailureContext): Boolean =
-    answersDecodeFailure(ctx)
-
   /** Whether this decode failure means "this endpoint matched and the request is malformed" — which KUI
     * answers — rather than "this endpoint is not the one", which lets the router try the next.
+    *
+    * Two endpoints can share a path shape — `/topics/{name}` and `/topics/summary` — and the router
+    * distinguishes them by trying the first and moving on when its fixed path or method does not match. A
+    * path segment that is present and malformed is answered with `KUI-VALIDATION`, whereas fixed-path and
+    * fixed-method misses (such as `HEAD` against a `GET`-only route) fall through so a matching endpoint can
+    * serve them or the reject handler can answer `404`.
     *
     * Published so that an interceptor sitting *outside* this one can tell the two apart without a second copy
     * of the rule: the gateway's authentication and CSRF boundary has to answer a malformed request to a
@@ -378,14 +362,7 @@ object ErrorInterceptor {
           }
       }
 
-    input match {
-      case EndpointInput.Auth(wrapped, _, _, _) => fieldOf(wrapped)
-      case EndpointInput.MappedPair(wrapped, _) => loop(List(wrapped), None)
-      case EndpointIO.MappedPair(wrapped, _) => loop(List(wrapped), None)
-      case EndpointInput.Pair(left, right, _, _) => loop(List(left, right), None)
-      case EndpointIO.Pair(left, right, _, _) => loop(List(left, right), None)
-      case leaf => leafFieldOf(leaf)
-    }
+    loop(List(input), None)
   }
 
   private def leafFieldOf(input: EndpointInput[?]): Option[String] =
@@ -509,29 +486,8 @@ object ErrorInterceptor {
 
   private val MaxRenderedPathLength: Int = 512
 
-  private def isForbiddenLogChar(c: Char): Boolean =
-    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
-
-  private def sanitizeLogValue(raw: String): String = {
-    val truncated = raw.length > MaxRenderedPathLength
-    val needsSanitize = truncated || raw.exists(isForbiddenLogChar)
-    if !needsSanitize then raw
-    else {
-      val rawLimit = if truncated then MaxRenderedPathLength - 3 else raw.length
-      val limit =
-        if truncated && rawLimit > 0 && Character.isHighSurrogate(raw.charAt(rawLimit - 1)) then rawLimit - 1
-        else rawLimit
-      val sb = new java.lang.StringBuilder(if truncated then MaxRenderedPathLength else raw.length)
-      0.until(limit).foreach { i =>
-        val c = raw.charAt(i)
-        val _ = sb.append(if isForbiddenLogChar(c) then '?' else c)
-      }
-      if truncated then {
-        val _ = sb.append("...")
-      }
-      sb.toString
-    }
-  }
+  private def sanitizeLogValue(raw: String): String =
+    ControlTextSanitizer.sanitize(raw, MaxRenderedPathLength, replacement = '?')
 
   private def isSensitiveInput(input: EndpointInput[?]): Boolean = {
     @tailrec

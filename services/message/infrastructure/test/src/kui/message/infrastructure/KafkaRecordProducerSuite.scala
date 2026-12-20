@@ -1,17 +1,22 @@
 package kui.message.infrastructure
 
+import java.time.Instant
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.syntax.all.*
-import fs2.kafka.{ProducerSettings, Serializer}
-import org.apache.kafka.clients.producer.ProducerConfig
+import fs2.Chunk
+import fs2.kafka.{ProducerRecord, ProducerSettings, Serializer}
+import org.apache.kafka.clients.producer.{ProducerConfig, RecordMetadata}
+import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.{ClusterId, Offset, PartitionId}
+import kui.message.domain.ProducedAt
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -278,6 +283,63 @@ final class KafkaRecordProducerSuite extends KuiIOSuite {
     } yield {
       assert(failed.isLeft)
       assertEquals(recovered, Right("ok"))
+    }
+  }
+
+  test(
+    "producedAt validates broker metadata and rejects empty chunks, missing offsets, and negative partitions"
+  ) {
+    IO {
+      val record =
+        ProducerRecord[Array[Byte], Array[Byte]]("orders", Array.emptyByteArray, Array.emptyByteArray)
+      val ts = 1_700_000_000_000L
+
+      val validMeta = new RecordMetadata(new TopicPartition("orders", 3), 40L, 2, ts, 0, 0)
+      assertEquals(
+        KafkaRecordProducer.producedAt(Chunk.singleton((record, validMeta))),
+        Right(ProducedAt(PartitionId.unsafe(3), Offset.unsafe(42L), Instant.ofEpochMilli(ts)))
+      )
+
+      val emptyOutcome = KafkaRecordProducer.producedAt(Chunk.empty)
+      assertEquals(
+        emptyOutcome,
+        Left(
+          ApplicationError.Unsupported(
+            "the broker acknowledged a produce without saying where the record landed"
+          )
+        )
+      )
+
+      val noOffsetMeta = new RecordMetadata(new TopicPartition("orders", 0), -1L, 0, ts, 0, 0)
+      assertEquals(noOffsetMeta.hasOffset(), false)
+      assertEquals(
+        KafkaRecordProducer.producedAt(Chunk.singleton((record, noOffsetMeta))),
+        Left(
+          ApplicationError.Unsupported(
+            "the broker acknowledged a produce with an invalid partition or offset"
+          )
+        )
+      )
+
+      val negativePartitionMeta = new RecordMetadata(new TopicPartition("orders", -1), 5L, 0, ts, 0, 0)
+      assertEquals(
+        KafkaRecordProducer.producedAt(Chunk.singleton((record, negativePartitionMeta))),
+        Left(
+          ApplicationError.Unsupported(
+            "the broker acknowledged a produce with an invalid partition or offset"
+          )
+        )
+      )
+
+      val negativeOffsetMeta = new RecordMetadata(new TopicPartition("orders", 0), -5L, 0, ts, 0, 0)
+      assertEquals(
+        KafkaRecordProducer.producedAt(Chunk.singleton((record, negativeOffsetMeta))),
+        Left(
+          ApplicationError.Unsupported(
+            "the broker acknowledged a produce with an invalid partition or offset"
+          )
+        )
+      )
     }
   }
 }

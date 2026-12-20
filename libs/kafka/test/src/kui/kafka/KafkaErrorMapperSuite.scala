@@ -511,6 +511,30 @@ final class KafkaErrorMapperSuite extends KuiSuite {
       RedactionAssertions.assertNoLeak(mapped.message, "kUiS3cr3t")
     }
   }
+
+  test("isUnsupportedRpc matches UnsupportedVersionException and InvalidRequestException bare or wrapped") {
+    val unsupported: List[Throwable] = List(
+      new UnsupportedVersionException("old broker"),
+      new InvalidRequestException("MSK Serverless"),
+      new CompletionException(new UnsupportedVersionException("wrapped")),
+      new ExecutionException(new CompletionException(new InvalidRequestException("nested")))
+    )
+    val others: List[Throwable] = List(
+      new SecurityDisabledException("acls off"),
+      new TopicDeletionDisabledException("delete off"),
+      new ClusterAuthorizationException("denied"),
+      new TimeoutException("timed out"),
+      new BrokerNotAvailableException("down"),
+      new RuntimeException("other")
+    )
+
+    unsupported.foreach { failure =>
+      assert(KafkaErrorMapper.isUnsupportedRpc(failure), s"expected unsupported RPC for $failure")
+    }
+    others.foreach { failure =>
+      assert(!KafkaErrorMapper.isUnsupportedRpc(failure), s"did not expect unsupported RPC for $failure")
+    }
+  }
 }
 
 /** An `ApiException` subclass Kafka does not ship, standing in for one a future release might. */

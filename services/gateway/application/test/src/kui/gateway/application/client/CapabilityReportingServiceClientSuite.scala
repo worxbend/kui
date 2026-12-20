@@ -514,4 +514,57 @@ final class CapabilityReportingServiceClientSuite extends CatsEffectSuite {
       assertSameThrowable(bytesOutcome, originalError)
     }
   }
+
+  test(
+    "local transport pool, shutdown, and policy refusals never dim a healthy service or its clusters"
+  ) {
+    final case class LocalTestRejection(error: KuiError)
+        extends Exception(error.message)
+        with TypedStreamRejection {
+      override def isLocalRefusal: Boolean = true
+    }
+
+    val capacityErr = kui.http.upstream.HttpTls.CapacityExceeded()
+    val closedErr = kui.http.upstream.HttpTls.TransportClosed()
+    val addressErr = kui.http.upstream.HttpTls.AddressRejected()
+    val wrappedCapacity = new RuntimeException("outer", capacityErr)
+    val localRejection = LocalTestRejection(
+      InfrastructureError.Timeout("cluster (transport queue full)", 0L)
+    )
+
+    val causes: List[(String, Throwable)] = List(
+      "HttpTls.CapacityExceeded" -> capacityErr,
+      "wrapped CapacityExceeded" -> wrappedCapacity,
+      "HttpTls.TransportClosed" -> closedErr,
+      "HttpTls.AddressRejected" -> addressErr,
+      "TypedStreamRejection(isLocalRefusal=true)" -> localRejection
+    )
+
+    val program = causes.foldLeft(
+      IO.pure(List.empty[(String, Throwable, Either[Throwable, Unit], CapabilityState, CapabilityState)])
+    ) { (accIO, entry) =>
+      val label = entry._1
+      val cause = entry._2
+      for {
+        acc <- accIO
+        res <- fixture(streamBytesSource = Some(Stream.raiseError[IO](cause))).use {
+          case (client, registry, _) =>
+            for {
+              outcome <- client.streamBytes(dummyStreamEndpoint, ())(ctx).compile.drain.attempt
+              _ <- IO.sleep(10.millis)
+              svc <- registry.state(serviceKey)
+              cls <- registry.state(clusterKey)
+            } yield (label, cause, outcome, svc, cls)
+        }
+      } yield acc :+ res
+    }
+
+    TestControl.executeEmbed(program).map { results =>
+      results.foreach { case (label, cause, outcome, svc, cls) =>
+        assertSameThrowable(outcome, cause)
+        assertEquals(svc, CapabilityState.Available, s"$label must not dim healthy service")
+        assertEquals(cls, CapabilityState.Available, s"$label must not dim healthy cluster")
+      }
+    }
+  }
 }

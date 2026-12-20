@@ -1138,4 +1138,68 @@ final class ConnectHttpSuite extends KuiIOSuite {
       )
     }
   }
+
+  test(
+    "perConnector aborts immediately and returns Left(UpstreamAuth) on malformed OAuth and misconfigured OAuth credentials"
+  ) {
+    val names = (1 to 16).toList.map(n => f"connector-$n%02d")
+    val listBody = io.circe.Json.arr(names.map(io.circe.Json.fromString)*).noSpaces
+    val oauthConfig = new kui.config.UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://auth.internal/oauth/token"),
+      clientId = "kui-connect",
+      clientSecret = kui.kernel.Secret("client-secret"),
+      scope = None
+    )
+
+    val malformedTokenBackend: Backend[IO] =
+      BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.pure(
+            ResponseStub
+              .adjust("""{"not_access_token":true}""", StatusCode.Ok): sttp.client4.Response[StubBody]
+          )
+        )
+
+    def runWith(label: String, statusCreds: ConnectCredentials[IO]): IO[Unit] =
+      for {
+        authCalls <- Ref.of[IO, Int](0)
+        statusCalls <- Ref.of[IO, Int](0)
+        credentials: ConnectCredentials[IO] = request => {
+          val path = "/" + request.uri.path.mkString("/")
+          if path == "/connectors" then IO.pure(Right(request))
+          else authCalls.update(_ + 1) *> statusCreds.authenticate(request)
+        }
+        backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF { request =>
+            val path = "/" + request.uri.path.mkString("/")
+            if path == "/connectors" then
+              IO.pure(ResponseStub.adjust(listBody, StatusCode.Ok): sttp.client4.Response[StubBody])
+            else
+              statusCalls
+                .update(_ + 1)
+                .as(ResponseStub.adjust("{}", StatusCode.Ok): sttp.client4.Response[StubBody])
+          }
+        result <- new ConnectHttp[IO](backend, base, payments, credentials).connectors
+        authed <- authCalls.get
+        called <- statusCalls.get
+      } yield {
+        assertEquals(result.left.map(_.code), Left(ErrorCode.UpstreamAuth), clue = s"$label -> $result")
+        assert(
+          result.left.exists(_.isInstanceOf[InfrastructureError.Remote]),
+          clue = s"$label should exercise Remote(UpstreamAuth), got $result"
+        )
+        assert(authed < names.size, clue = s"$label fanned out $authed/${names.size} auth attempts")
+        assertEquals(called, 0, clue = s"$label should not send unauthenticated status calls")
+      }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- ConnectCredentials
+        .oauth[IO](oauthConfig, malformedTokenBackend, logger)
+        .use(creds => runWith("malformed OAuth token response", creds))
+      _ <- ConnectCredentials
+        .fromConfig[IO](oauthConfig, tokenBackend = None, logger)
+        .use(creds => runWith("misconfigured OAuth credentials", creds))
+    } yield ()
+  }
 }

@@ -150,7 +150,12 @@ object ConsumerMutationRoutes {
         PartitionId
           .from(raw)
           .left
-          .map(_ => ApplicationError.Invalid(s"$raw is not a valid partition number", Nil): KuiError)
+          .map(_ =>
+            ApplicationError.Invalid(
+              s"$raw is not a valid partition number",
+              List(FieldError.of("partitions", s"$raw is not a valid partition number"))
+            ): KuiError
+          )
           .map(TopicPartition(request.topic, _))
       }
       .map(_.toSet)
@@ -169,7 +174,7 @@ object ConsumerMutationRoutes {
       Left(
         ApplicationError.Invalid(
           s"target '${request.target.wire}' requires '$field'; without it there is nothing to reset to",
-          Nil
+          List(FieldError.of(field, s"required when target is '${request.target.wire}'"))
         )
       )
 
@@ -194,7 +199,7 @@ object ConsumerMutationRoutes {
             Left(
               ApplicationError.Invalid(
                 s"durationMs must be between 1 and $MaxDurationMs milliseconds",
-                Nil
+                List(FieldError.of("durationMs", s"must be between 1 and $MaxDurationMs milliseconds"))
               )
             )
           else Right(ResetSpec.ByDuration(FiniteDuration(ms, java.util.concurrent.TimeUnit.MILLISECONDS)))
@@ -210,7 +215,9 @@ object ConsumerMutationRoutes {
   /** `{"0": 412}` as `{TopicPartition -> Offset}`.
     *
     * A key that is not a partition number is a validation error and not a silently dropped entry: an operator
-    * who typed `"partition-0"` must be told, rather than have that partition quietly left where it was.
+    * who typed `"partition-0"` must be told, rather than have that partition quietly left where it was. Raw
+    * invalid keys are never echoed into the error envelope so arbitrary attacker-controlled keys cannot be
+    * reflected back in 400 responses.
     */
   private def offsetsOf(topic: TopicName, raw: Map[String, Long]): Either[KuiError, ResetSpec] =
     raw.toList
@@ -220,15 +227,20 @@ object ConsumerMutationRoutes {
           .filter(p => key == p.value.toString) match {
           case None =>
             Left(
-              ApplicationError
-                .Invalid(s"'$key' is not a partition number", Nil): KuiError
+              ApplicationError.Invalid(
+                "'offsets' keys must be canonical non-negative partition numbers",
+                List(FieldError.of("offsets", "keys must be canonical non-negative partition numbers"))
+              ): KuiError
             )
           case Some(partition) =>
             Offset.from(value) match {
               case Right(offset) => Right(TopicPartition(topic, partition) -> offset)
               case Left(_) =>
                 Left(
-                  ApplicationError.Invalid(s"$value is not a valid offset for partition $key", Nil): KuiError
+                  ApplicationError.Invalid(
+                    s"$value is not a valid offset for partition ${partition.value}",
+                    List(FieldError.of(s"offsets.${partition.value}", "must be a non-negative offset"))
+                  ): KuiError
                 )
             }
         }

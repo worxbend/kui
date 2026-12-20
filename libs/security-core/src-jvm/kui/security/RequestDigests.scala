@@ -23,5 +23,6 @@ object RequestDigests {
 
   /** Lowercase hexadecimal SHA-256, the form every claim and log line in KUI uses. */
   def sha256Hex(bytes: Array[Byte]): String =
-    Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+    if bytes.isEmpty then RequestDigest.EmptyBodySha256
+    else Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 }

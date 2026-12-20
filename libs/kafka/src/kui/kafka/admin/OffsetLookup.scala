@@ -3,6 +3,7 @@ package kui.kafka.admin
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
+import cats.Monad
 import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -86,9 +87,83 @@ trait OffsetLookup[F[_]] {
       conn: ClusterConnection,
       partitions: Set[TopicPartition]
   ): F[Either[KuiError, Set[TopicPartition]]]
+
+  /** Log end and beginning offsets for `partitions`, sharing one topic-metadata pass.
+    *
+    * Returns `(endOffsets, beginningOffsets)` as independent `Either`s so read paths can still degrade
+    * gracefully when one bound succeeds and the other fails. The default implementation delegates to
+    * [[endOffsets]] and [[beginningOffsets]] so test doubles only need to implement the four core methods.
+    */
+  def offsetBounds(
+      conn: ClusterConnection,
+      partitions: Set[TopicPartition]
+  )(using
+      Monad[F]
+  ): F[
+    (
+        Either[KuiError, BatchResult[TopicPartition, Offset]],
+        Either[KuiError, BatchResult[TopicPartition, Offset]]
+    )
+  ] =
+    for {
+      ends <- endOffsets(conn, partitions)
+      begins <- beginningOffsets(conn, partitions)
+    } yield (ends, begins)
+
+  /** Leaderless set, log beginning offsets, log end offsets, and optional timestamp offsets for `partitions`,
+    * sharing one topic-metadata pass.
+    *
+    * Only partitions that have a live leader are queried for `beginning`, `end`, and `atTimestamp`, and every
+    * offline/unavailable partition is reported in [[OffsetLookup.OffsetWindowResult.leaderless]]. The default
+    * implementation delegates to the four core methods so test doubles remain source-compatible.
+    */
+  def offsetWindow(
+      conn: ClusterConnection,
+      partitions: Set[TopicPartition],
+      timestampMs: Option[Long]
+  )(using Monad[F]): F[Either[KuiError, OffsetLookup.OffsetWindowResult]] =
+    leaderless(conn, partitions).flatMap {
+      case Left(error) => (Left(error): Either[KuiError, OffsetLookup.OffsetWindowResult]).pure[F]
+      case Right(offline) =>
+        val askable = partitions.diff(offline)
+        beginningOffsets(conn, askable).flatMap {
+          case Left(error) => (Left(error): Either[KuiError, OffsetLookup.OffsetWindowResult]).pure[F]
+          case Right(begin) =>
+            endOffsets(conn, askable).flatMap {
+              case Left(error) => (Left(error): Either[KuiError, OffsetLookup.OffsetWindowResult]).pure[F]
+              case Right(end) =>
+                timestampMs match {
+                  case None =>
+                    (Right(
+                      OffsetLookup.OffsetWindowResult(
+                        leaderless = offline,
+                        beginning = begin,
+                        end = end,
+                        atTimestamp = BatchResult.empty
+                      )
+                    ): Either[KuiError, OffsetLookup.OffsetWindowResult]).pure[F]
+                  case Some(epochMilli) =>
+                    offsetsForTimes(conn, askable.iterator.map(_ -> epochMilli).toMap).map(
+                      _.map(times => OffsetLookup.OffsetWindowResult(offline, begin, end, times))
+                    )
+                }
+            }
+        }
+    }
 }
 
 object OffsetLookup {
+
+  final case class OffsetWindowResult(
+      leaderless: Set[TopicPartition],
+      beginning: BatchResult[TopicPartition, Offset],
+      end: BatchResult[TopicPartition, Offset],
+      atTimestamp: BatchResult[TopicPartition, Option[Offset]]
+  )
+
+  object OffsetWindowResult {
+    given CanEqual[OffsetWindowResult, OffsetWindowResult] = CanEqual.derived
+  }
 
   val Operation: String = "offsets.list"
   val LeaderOperation: String = "offsets.leaders"
@@ -130,6 +205,88 @@ object OffsetLookup {
           .attempt
           .map(_.leftMap(KafkaErrorMapper.map(LeaderOperation, _, conn.admin.apiTimeout.toMillis)))
 
+    override def offsetBounds(
+        conn: ClusterConnection,
+        partitions: Set[TopicPartition]
+    )(using
+        Monad[F]
+    ): F[
+      (
+          Either[KuiError, BatchResult[TopicPartition, Offset]],
+          Either[KuiError, BatchResult[TopicPartition, Offset]]
+      )
+    ] =
+      if partitions.isEmpty then {
+        val empty: Either[KuiError, BatchResult[TopicPartition, Offset]] =
+          Right(BatchResult.empty[TopicPartition, Offset])
+        Async[F].pure((empty, empty))
+      } else
+        pool
+          .run(conn, LeaderOperation)(admin => describePartitionStates(admin, conn, partitions))
+          .attempt
+          .flatMap {
+            case Left(failure) =>
+              val error = Left(KafkaErrorMapper.map(LeaderOperation, failure, conn.admin.apiTimeout.toMillis))
+              Async[F].pure((error, error))
+            case Right(unaskable) =>
+              val askable = partitions.diff(unaskable.keySet)
+              val skipped = BatchResult[TopicPartition, Offset](Map.empty, unaskable)
+              if askable.isEmpty then
+                logAllUnavailable(conn, unaskable.size).as((Right(skipped), Right(skipped)))
+              else
+                Async[F].both(
+                  listAskable(conn, askable, OffsetSpec.latest(), unaskable).map(_.map(required)),
+                  listAskable(conn, askable, OffsetSpec.earliest(), unaskable).map(_.map(required))
+                )
+          }
+
+    override def offsetWindow(
+        conn: ClusterConnection,
+        partitions: Set[TopicPartition],
+        timestampMs: Option[Long]
+    )(using Monad[F]): F[Either[KuiError, OffsetWindowResult]] =
+      if partitions.isEmpty then
+        Async[F].pure(
+          Right(
+            OffsetWindowResult(
+              leaderless = Set.empty,
+              beginning = BatchResult.empty,
+              end = BatchResult.empty,
+              atTimestamp = BatchResult.empty
+            )
+          )
+        )
+      else
+        pool
+          .run(conn, Operation) { admin =>
+            describePartitionStates(admin, conn, partitions).flatMap { unaskable =>
+              val offline = unaskable.keySet
+              val askable = partitions.diff(offline)
+              if askable.isEmpty then
+                logAllUnavailable(conn, unaskable.size).as(
+                  OffsetWindowResult(
+                    leaderless = offline,
+                    beginning = BatchResult.empty,
+                    end = BatchResult.empty,
+                    atTimestamp = BatchResult.empty
+                  )
+                )
+              else {
+                val beginF = listChunked(admin, conn, askable, OffsetSpec.earliest()).map(required)
+                val endF = listChunked(admin, conn, askable, OffsetSpec.latest()).map(required)
+                val timeF = timestampMs match {
+                  case None => Async[F].pure(BatchResult.empty[TopicPartition, Option[Offset]])
+                  case Some(at) => listChunked(admin, conn, askable, OffsetSpec.forTimestamp(at))
+                }
+                Async[F]
+                  .both(beginF, Async[F].both(endF, timeF))
+                  .map { case (begin, (end, times)) => OffsetWindowResult(offline, begin, end, times) }
+              }
+            }
+          }
+          .attempt
+          .map(_.leftMap(KafkaErrorMapper.map(Operation, _, conn.admin.apiTimeout.toMillis)))
+
     /** The end and beginning specs always resolve to a real offset, so a partition that came back without one
       * is a partition KUI has no answer for — a skip with a stated reason, never a substituted zero. A zero
       * here would read on screen as "this partition is empty", which is a different and quite specific lie.
@@ -162,15 +319,7 @@ object OffsetLookup {
 
               // Every partition is offline or unavailable: there is nothing to ask, and asking would cost a
               // sixty-second timeout to learn what the metadata already said.
-              if askable.isEmpty then
-                AdminLogging
-                  .bestEffort(log)(
-                    _.debug(
-                      s"cluster ${conn.id.value}: all ${unaskable.size} partition(s) are leaderless or " +
-                        "unavailable; no listOffsets call was made"
-                    )
-                  )
-                  .as(skipped)
+              if askable.isEmpty then logAllUnavailable(conn, unaskable.size).as(skipped)
               else
                 AdminBatch
                   .chunkedBatch(
@@ -183,6 +332,39 @@ object OffsetLookup {
           }
           .attempt
           .map(_.leftMap(KafkaErrorMapper.map(Operation, _, conn.admin.apiTimeout.toMillis)))
+
+    private def listAskable(
+        conn: ClusterConnection,
+        askable: Set[TopicPartition],
+        spec: OffsetSpec,
+        unaskable: Map[TopicPartition, SkipReason]
+    ): F[Either[KuiError, BatchResult[TopicPartition, Option[Offset]]]] = {
+      val skipped = BatchResult[TopicPartition, Option[Offset]](Map.empty, unaskable)
+      pool
+        .run(conn, Operation)(admin => listChunked(admin, conn, askable, spec).map(_.combine(skipped)))
+        .attempt
+        .map(_.leftMap(KafkaErrorMapper.map(Operation, _, conn.admin.apiTimeout.toMillis)))
+    }
+
+    private def listChunked(
+        admin: Admin,
+        conn: ClusterConnection,
+        askable: Set[TopicPartition],
+        spec: OffsetSpec
+    ): F[BatchResult[TopicPartition, Option[Offset]]] =
+      AdminBatch.chunkedBatch(
+        askable.iterator.map(_ -> spec).toList,
+        conn.admin.partitionChunkSize,
+        conn.admin.parallelism
+      )(chunk => listChunk(admin, conn, chunk))
+
+    private def logAllUnavailable(conn: ClusterConnection, count: Int): F[Unit] =
+      AdminLogging.bestEffort(log)(
+        _.debug(
+          s"cluster ${conn.id.value}: all $count partition(s) are leaderless or " +
+            "unavailable; no listOffsets call was made"
+        )
+      )
 
     private def listChunk(
         admin: Admin,

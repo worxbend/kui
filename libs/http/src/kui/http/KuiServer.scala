@@ -193,132 +193,84 @@ object KuiServer {
   final private class RequestBodyLimitHandler(maxRequestBodyBytes: Long) extends ChannelDuplexHandler {
     private val state = new AtomicReference[ChannelState](ChannelState.Initial)
 
-    override def channelRead(ctx: ChannelHandlerContext, msg: AnyRef): Unit =
-      state.get().rejection match {
-        case RejectionState.None =>
-          msg match {
-            case request: HttpRequest =>
-              val declaredLength = HttpUtil.getContentLength(request, -1L)
-              val inlineBytes = request match {
-                case full: FullHttpRequest => full.content().readableBytes().toLong
-                case _ => 0L
-              }
-              if declaredLength > maxRequestBodyBytes || inlineBytes > maxRequestBodyBytes then
-                rejectOnRequest(ctx, request.protocolVersion(), msg)
-              else {
-                val current = state.get()
-                state.set(
-                  current.copy(
-                    bytesRead = inlineBytes,
-                    protocolVersion = request.protocolVersion(),
-                    requestsForwarded = current.requestsForwarded + 1L
-                  )
-                )
-                val _ = ctx.fireChannelRead(msg)
-              }
-
-            case content: HttpContent =>
-              val current = state.get()
-              val chunkBytes = content.content().readableBytes().toLong
-              if chunkBytes > maxRequestBodyBytes - current.bytesRead then rejectOnContent(ctx, msg)
-              else {
-                state.set(current.copy(bytesRead = current.bytesRead + chunkBytes))
-                val _ = ctx.fireChannelRead(msg)
-              }
-
-            case _ =>
-              val _ = ctx.fireChannelRead(msg)
+    override def channelRead(ctx: ChannelHandlerContext, msg: AnyRef): Unit = {
+      val current = state.get()
+      val transition = msg match {
+        case request: HttpRequest =>
+          val declaredLength = HttpUtil.getContentLength(request, -1L)
+          val inlineBytes = request match {
+            case full: FullHttpRequest => full.content().readableBytes().toLong
+            case _ => 0L
           }
+          current.onRequest(request.protocolVersion(), declaredLength, inlineBytes, maxRequestBodyBytes)
+
+        case content: HttpContent =>
+          current.onContent(content.content().readableBytes().toLong, maxRequestBodyBytes)
 
         case _ =>
-          val _ = ReferenceCountUtil.release(msg)
+          current.onOtherRead
       }
+      applyRead(ctx, msg, current, transition)
+    }
 
     override def write(ctx: ChannelHandlerContext, msg: AnyRef, promise: ChannelPromise): Unit = {
       val current = state.get()
-      current.rejection match {
-        case RejectionState.Done =>
-          val _ = ReferenceCountUtil.release(msg)
-          val _ = promise.trySuccess()
+      val outbound = msg match {
+        case response: HttpResponse =>
+          OutboundMessage.ResponseHead(response.status().code(), response.isInstanceOf[LastHttpContent])
+        case _: LastHttpContent => OutboundMessage.LastContent
+        case _ => OutboundMessage.Other
+      }
+      applyWrite(ctx, msg, promise, current, current.onWrite(outbound))
+    }
 
-        case _ =>
-          val updated = msg match {
-            case response: HttpResponse =>
-              if response.status().code() >= 200 then
-                response match {
-                  case _: LastHttpContent =>
-                    current.copy(
-                      finalResponseStarted = false,
-                      responsesCompleted = current.responsesCompleted + 1L
-                    )
-                  case _ =>
-                    current.copy(finalResponseStarted = true)
-                }
-              else current
-
-            case _: LastHttpContent =>
-              if current.finalResponseStarted then
-                current.copy(
-                  finalResponseStarted = false,
-                  responsesCompleted = current.responsesCompleted + 1L
-                )
-              else current
-
-            case _ => current
+    private def applyRead(
+        ctx: ChannelHandlerContext,
+        msg: AnyRef,
+        current: ChannelState,
+        transition: (ChannelState, ReadAction)
+    ): Unit =
+      transition match {
+        case (nextState, action) =>
+          if nextState ne current then state.set(nextState)
+          action match {
+            case ReadAction.Forward =>
+              val _ = ctx.fireChannelRead(msg)
+            case ReadAction.Drop =>
+              val _ = ReferenceCountUtil.release(msg)
+            case ReadAction.Reject413(version) =>
+              val _ = ReferenceCountUtil.release(msg)
+              write413AndClose(ctx, version)
+            case ReadAction.Close =>
+              val _ = ReferenceCountUtil.release(msg)
+              closeAfterFlush(ctx)
           }
+      }
 
-          updated.rejection match {
-            case RejectionState.Pending413(afterCompletedCount, version)
-                if updated.responsesCompleted >= afterCompletedCount && !updated.finalResponseStarted =>
-              state.set(updated.copy(rejection = RejectionState.Done))
+    private def applyWrite(
+        ctx: ChannelHandlerContext,
+        msg: AnyRef,
+        promise: ChannelPromise,
+        current: ChannelState,
+        transition: (ChannelState, WriteAction)
+    ): Unit =
+      transition match {
+        case (nextState, action) =>
+          if nextState ne current then state.set(nextState)
+          action match {
+            case WriteAction.Forward =>
+              val _ = ctx.write(msg, promise)
+            case WriteAction.DropAndSucceed =>
+              val _ = ReferenceCountUtil.release(msg)
+              val _ = promise.trySuccess()
+            case WriteAction.ForwardThenReject413(version) =>
               val _ = ctx.write(msg, promise)
               write413AndClose(ctx, version)
-
-            case RejectionState.PendingClose(afterCompletedCount)
-                if updated.responsesCompleted >= afterCompletedCount && !updated.finalResponseStarted =>
-              state.set(updated.copy(rejection = RejectionState.Done))
+            case WriteAction.ForwardThenClose =>
               val _ = ctx.write(msg, promise)
-              val _ = ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE)
-
-            case _ =>
-              state.set(updated)
-              val _ = ctx.write(msg, promise)
+              closeAfterFlush(ctx)
           }
       }
-    }
-
-    private def rejectOnRequest(ctx: ChannelHandlerContext, version: HttpVersion, msg: AnyRef): Unit = {
-      val _ = ReferenceCountUtil.release(msg)
-      val current = state.get()
-      if current.responsesCompleted >= current.requestsForwarded && !current.finalResponseStarted then {
-        state.set(current.copy(rejection = RejectionState.Done))
-        write413AndClose(ctx, version)
-      } else {
-        state.set(
-          current.copy(rejection = RejectionState.Pending413(current.requestsForwarded, version))
-        )
-      }
-    }
-
-    private def rejectOnContent(ctx: ChannelHandlerContext, msg: AnyRef): Unit = {
-      val _ = ReferenceCountUtil.release(msg)
-      val current = state.get()
-      val currentSeq = current.requestsForwarded
-      val priorCount = math.max(0L, currentSeq - 1L)
-      if current.responsesCompleted >= currentSeq then {
-        state.set(current.copy(rejection = RejectionState.Done))
-        val _ = ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE)
-      } else if current.responsesCompleted == priorCount && current.finalResponseStarted then {
-        state.set(current.copy(rejection = RejectionState.PendingClose(currentSeq)))
-      } else if current.responsesCompleted == priorCount then {
-        state.set(current.copy(rejection = RejectionState.Done))
-        write413AndClose(ctx, current.protocolVersion)
-      } else {
-        state.set(
-          current.copy(rejection = RejectionState.Pending413(priorCount, current.protocolVersion))
-        )
-      }
-    }
 
     private def write413AndClose(ctx: ChannelHandlerContext, version: HttpVersion): Unit = {
       val response = new DefaultFullHttpResponse(
@@ -330,25 +282,117 @@ object KuiServer {
       val _ = response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE)
       val _ = ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE)
     }
+
+    private def closeAfterFlush(ctx: ChannelHandlerContext): Unit = {
+      val _ = ctx.writeAndFlush(Unpooled.EMPTY_BUFFER).addListener(ChannelFutureListener.CLOSE)
+    }
   }
 
-  private enum RejectionState {
+  private[http] enum RejectionState {
     case None
     case Pending413(afterCompletedCount: Long, version: HttpVersion)
     case PendingClose(afterCompletedCount: Long)
     case Done
   }
 
-  final private case class ChannelState(
+  private[http] enum ReadAction {
+    case Forward
+    case Drop
+    case Reject413(version: HttpVersion)
+    case Close
+  }
+
+  private[http] enum WriteAction {
+    case Forward
+    case DropAndSucceed
+    case ForwardThenReject413(version: HttpVersion)
+    case ForwardThenClose
+  }
+
+  private[http] enum OutboundMessage {
+    case ResponseHead(statusCode: Int, isLastContent: Boolean)
+    case LastContent
+    case Other
+  }
+
+  final private[http] case class ChannelState(
       bytesRead: Long,
       protocolVersion: HttpVersion,
       requestsForwarded: Long,
       responsesCompleted: Long,
       finalResponseStarted: Boolean,
       rejection: RejectionState
-  )
+  ) {
 
-  private object ChannelState {
+    def isDrained(afterCompletedCount: Long): Boolean =
+      responsesCompleted >= afterCompletedCount && !finalResponseStarted
+
+    def onRequest(
+        version: HttpVersion,
+        declaredLength: Long,
+        inlineBytes: Long,
+        maxRequestBodyBytes: Long
+    ): (ChannelState, ReadAction) =
+      if rejection != RejectionState.None then (this, ReadAction.Drop)
+      else if declaredLength > maxRequestBodyBytes || inlineBytes > maxRequestBodyBytes then
+        if isDrained(requestsForwarded) then
+          (copy(rejection = RejectionState.Done), ReadAction.Reject413(version))
+        else (copy(rejection = RejectionState.Pending413(requestsForwarded, version)), ReadAction.Drop)
+      else
+        (
+          copy(
+            bytesRead = inlineBytes,
+            protocolVersion = version,
+            requestsForwarded = requestsForwarded + 1L
+          ),
+          ReadAction.Forward
+        )
+
+    def onContent(chunkBytes: Long, maxRequestBodyBytes: Long): (ChannelState, ReadAction) =
+      if rejection != RejectionState.None then (this, ReadAction.Drop)
+      else if chunkBytes > maxRequestBodyBytes - bytesRead then {
+        val currentSeq = requestsForwarded
+        val priorCount = math.max(0L, currentSeq - 1L)
+        if responsesCompleted >= currentSeq then (copy(rejection = RejectionState.Done), ReadAction.Close)
+        else if responsesCompleted == priorCount && finalResponseStarted then
+          (copy(rejection = RejectionState.PendingClose(currentSeq)), ReadAction.Drop)
+        else if responsesCompleted == priorCount then
+          (copy(rejection = RejectionState.Done), ReadAction.Reject413(protocolVersion))
+        else (copy(rejection = RejectionState.Pending413(priorCount, protocolVersion)), ReadAction.Drop)
+      } else (copy(bytesRead = bytesRead + chunkBytes), ReadAction.Forward)
+
+    def onOtherRead: (ChannelState, ReadAction) =
+      if rejection == RejectionState.None then (this, ReadAction.Forward)
+      else (this, ReadAction.Drop)
+
+    def onWrite(outbound: OutboundMessage): (ChannelState, WriteAction) =
+      if rejection == RejectionState.Done then (this, WriteAction.DropAndSucceed)
+      else {
+        val updated = outbound match {
+          case OutboundMessage.ResponseHead(statusCode, isLastContent) if statusCode >= 200 =>
+            if isLastContent then completeResponse
+            else copy(finalResponseStarted = true)
+          case OutboundMessage.LastContent if finalResponseStarted =>
+            completeResponse
+          case _ => this
+        }
+
+        updated.rejection match {
+          case RejectionState.Pending413(afterCompletedCount, version)
+              if updated.isDrained(afterCompletedCount) =>
+            (updated.copy(rejection = RejectionState.Done), WriteAction.ForwardThenReject413(version))
+          case RejectionState.PendingClose(afterCompletedCount) if updated.isDrained(afterCompletedCount) =>
+            (updated.copy(rejection = RejectionState.Done), WriteAction.ForwardThenClose)
+          case _ =>
+            (updated, WriteAction.Forward)
+        }
+      }
+
+    private def completeResponse: ChannelState =
+      copy(finalResponseStarted = false, responsesCompleted = responsesCompleted + 1L)
+  }
+
+  private[http] object ChannelState {
     val Initial: ChannelState = ChannelState(
       bytesRead = 0L,
       protocolVersion = HttpVersion.HTTP_1_1,

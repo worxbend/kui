@@ -7,7 +7,7 @@ import cats.syntax.all.*
 import fs2.Stream
 
 import kui.cache.{Snapshot, SnapshotCell}
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, PartitionId, Secret, TopicName}
 import kui.security.Principal
 import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
@@ -143,22 +143,15 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       refreshes <- Ref.of[IO, List[ClusterId]](Nil)
       writer = new FakeWriter(calls, writeAnswer, autoCreate)
       profileSource = profiles(readOnly)
-      guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger, toKui)
+      guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger)
       tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
     } yield Fixture(
-      TopicAdminUseCase.make[IO](reads, writer, profileSource, guard, tokens, logger, toKui),
+      TopicAdminUseCase.make[IO](reads, writer, profileSource, guard, tokens, logger),
       writer,
       records,
       refreshes,
       logger
     )
-
-  /** The api module's mapping is not visible from here (rule A3), and none of these assertions depends on the
-    * exact codes, only on the refusal reaching the caller. This is the smallest total function that satisfies
-    * the parameter.
-    */
-  private def toKui(error: TopicError): KuiError =
-    kui.kernel.error.ApplicationError.InvalidState(error.message)
 
   // ------------------------------------------------------------------- ADR-047: the read-only refusal
 
@@ -221,7 +214,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       records <- f.records.get
       refreshes <- f.refreshes.get
     } yield {
-      assert(answer.isRight, answer.toString)
+      assertEquals(answer, Right(CreatedTopic(cluster, TopicName.unsafe("new.topic"), Some(3), None)))
       assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
       assertEquals(refreshes, List(cluster))
     }
@@ -268,7 +261,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       elsewhere <- f.admin.applyPartitions(Caller, cluster, TopicName.unsafe("payments.v1"), token)
       calls <- f.writer.calls.get
     } yield {
-      assert(elsewhere.isLeft, elsewhere.toString)
+      assertEquals(elsewhere.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(calls, Nil)
     }
   }
@@ -282,7 +275,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       crossed <- f.admin.applyPartitions(Caller, cluster, orders, token)
       calls <- f.writer.calls.get
     } yield {
-      assert(crossed.isLeft, crossed.toString)
+      assertEquals(crossed.left.map(_.code), Left(ErrorCode.Validation))
       assertEquals(calls, Nil)
     }
   }
@@ -318,9 +311,9 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
   }
 
   List(
-    "changed partition count" -> List(topicOf(4, 7L)),
-    "missing topic" -> Nil
-  ).foreach { (reason, changed) =>
+    ("changed partition count", List(topicOf(4, 7L)), ErrorCode.InvalidState),
+    ("missing topic", Nil, ErrorCode.TopicNotFound)
+  ).foreach { case (reason, changed, expectedCode) =>
     test(s"deletion rechecks signed state: $reason") {
       for {
         original <- fixture(topics = List(topicOf(3, 7L)))
@@ -329,7 +322,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
         answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
         calls <- current.writer.calls.get
       } yield {
-        assert(answer.isLeft, answer.toString)
+        assertEquals(answer.left.map(_.code), Left(expectedCode))
         assertEquals(calls, Nil)
       }
     }
@@ -383,7 +376,10 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       calls <- current.writer.calls.get
       records <- current.records.get
     } yield {
-      assert(answer.isRight, answer.toString)
+      assertEquals(
+        answer.map(plan => (plan.topic, plan.partitions, plan.records, plan.autoCreateEnabled)),
+        Right((orders, 3, Some(15L), Some(false)))
+      )
       assertEquals(calls, List("delete:orders.v1"))
       // Same count either side of the move, so there is nothing to reconcile in the audit record.
       assertEquals(records.flatMap(_.detail.get("plannedRecords")), Nil)
@@ -398,7 +394,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       answer <- current.admin.applyDelete(Caller, cluster, orders, planned.getOrElse(fail("plan")).token)
       calls <- current.writer.calls.get
     } yield {
-      assert(answer.isLeft, answer.toString)
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
       assertEquals(calls, Nil)
     }
   }
@@ -579,7 +575,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       entries <- f.logger.entries
     } yield {
       assertEquals(calls, List(s"alterConfig:${orders.value}"))
-      assertEquals(answer, Right(Left(toKui(readBackError))))
+      assertEquals(answer, Right(Left(InfrastructureError.Timeout("kafka: Timeout", 0L))))
       val warns = entries.filter(_.level == "warn")
       assertEquals(warns.size, 1)
       assert(warns.exists(_.message.contains("post-alter config read-back failed")), warns.toString)
@@ -594,7 +590,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       ro <- fixture(readOnly = true)
       refused <- ro.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
     } yield {
-      assert(succeeded.exists(_.isRight), succeeded.toString)
+      assertEquals(succeeded, Right(Right(TopicConfigView.Entries(Nil))))
       assertEquals(refused.left.map(_.code), Left(ErrorCode.ReadOnly))
     }
   }
@@ -641,9 +637,9 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
           kafkaCalls.update(_ :+ "writer.autoCreateEnabled").as(Some(false))
       }
 
-      guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger, toKui)
+      guard = MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), logger)
       tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
-      useCase = TopicAdminUseCase.make[IO](spyAdmin, spyWriter, profileSource, guard, tokens, logger, toKui)
+      useCase = TopicAdminUseCase.make[IO](spyAdmin, spyWriter, profileSource, guard, tokens, logger)
 
       partRefused <- useCase.applyPartitions(Caller, cluster, orders, partToken)
       delRefused <- useCase.applyDelete(Caller, cluster, orders, delToken)
@@ -715,9 +711,9 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       reads <- FakeTopicAdmin.of(List(topicOf(3, 5L)))
       calls <- Ref.of[IO, List[String]](Nil)
       writer = new FakeWriter(calls, Right(()), Some(false))
-      guard = MutationGuard.make[IO](scriptedProfiles, snapshots(refreshes), sink(records), logger, toKui)
+      guard = MutationGuard.make[IO](scriptedProfiles, snapshots(refreshes), sink(records), logger)
       tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
-      useCase = TopicAdminUseCase.make[IO](reads, writer, scriptedProfiles, guard, tokens, logger, toKui)
+      useCase = TopicAdminUseCase.make[IO](reads, writer, scriptedProfiles, guard, tokens, logger)
 
       roAnswer <- useCase.applyPartitions(Caller, cluster, orders, partToken)
       missingAnswer <- useCase.applyDelete(Caller, cluster, orders, delToken)
@@ -860,10 +856,10 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
         writer = new FakeWriter(calls, Right(()), Some(false))
         profileSource = profiles(readOnly = false)
         guard =
-          MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), failingLogger, toKui)
+          MutationGuard.make[IO](profileSource, snapshots(refreshes), sink(records), failingLogger)
         tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
       } yield (
-        TopicAdminUseCase.make[IO](admin, writer, profileSource, guard, tokens, failingLogger, toKui),
+        TopicAdminUseCase.make[IO](admin, writer, profileSource, guard, tokens, failingLogger),
         records
       )
 
@@ -882,7 +878,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       raisingAudit <- raisingRecords.get
     } yield {
       assertEquals(typedCreated, Right(CreatedTopic(cluster, orders, Some(4), None)))
-      assertEquals(typedAltered, Right(Left(toKui(readBackError))))
+      assertEquals(typedAltered, Right(Left(InfrastructureError.Timeout("kafka: Timeout", 0L))))
       assertEquals(typedAudit.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Succeeded))
 
       assertEquals(raisingCreated, Right(CreatedTopic(cluster, orders, Some(4), None)))
@@ -892,5 +888,62 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       )
       assertEquals(raisingAudit.map(_.outcome), List(MutationOutcome.Succeeded, MutationOutcome.Succeeded))
     }
+  }
+
+  test("deletion with unknown autoCreate round-trips AutoCreateBinding.Unknown and audits unknown") {
+    for {
+      f <- fixture(topics = List(topicOf(3, 5L)), autoCreate = None)
+      planned <- f.admin.planDelete(cluster, orders)
+      plannedValue = planned.getOrElse(fail(s"plan failed: $planned"))
+      applied <- f.admin.applyDelete(Caller, cluster, orders, plannedValue.token)
+      calls <- f.writer.calls.get
+      records <- f.records.get
+    } yield {
+      assertEquals(plannedValue.plan.autoCreateEnabled, None)
+      assert(!plannedValue.plan.warnings.map(_.code).contains(PlanWarning.AutoCreate))
+      assertEquals(
+        applied.map(plan => (plan.topic, plan.partitions, plan.records, plan.autoCreateEnabled)),
+        Right((orders, 3, Some(15L), None))
+      )
+      assertEquals(calls, List("delete:orders.v1"))
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+      assertEquals(
+        records.map(_.detail),
+        List(
+          Map(
+            "partitions" -> "3",
+            "records" -> "15",
+            "autoCreateEnabled" -> TopicAdminUseCase.UnknownRecords
+          )
+        )
+      )
+    }
+  }
+
+  test("deletion refuses autoCreate drift from unknown to enabled or disabled") {
+    List(
+      "unknown -> enabled" -> Some(true),
+      "unknown -> disabled" -> Some(false)
+    ).traverse_ { case (label, drifted) =>
+      for {
+        original <- fixture(topics = List(topicOf(3, 5L)), autoCreate = None)
+        planned <- original.admin.planDelete(cluster, orders)
+        token = planned.getOrElse(fail(s"plan failed: $planned")).token
+        current <- fixture(topics = List(topicOf(3, 5L)), autoCreate = drifted)
+        answer <- current.admin.applyDelete(Caller, cluster, orders, token)
+        calls <- current.writer.calls.get
+      } yield {
+        assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(calls, Nil, label)
+      }
+    }
+  }
+
+  test("create reports broker-observed partitions and replication factor when read-back succeeds") {
+    for {
+      f <- fixture(topics = List(topicOf(3, 5L)))
+      spec = NewTopicSpec.of(orders, None, None, Map.empty).getOrElse(fail("spec"))
+      answer <- f.admin.create(Caller, cluster, spec)
+    } yield assertEquals(answer, Right(CreatedTopic(cluster, orders, Some(3), Some(1))))
   }
 }

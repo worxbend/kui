@@ -631,4 +631,60 @@ final class ClusterSecuritySuite extends KuiSuite {
     }
     assert(loadWithPolicy(yaml, UrlPolicy.Dev, env).isRight)
   }
+
+  test("oauthBearerAndAzureEntraTokenEndpointEnforceHttpsUnderStrictAndRejectFragments") {
+    def oauthYaml(endpoint: String): String =
+      cluster(s"""        protocol: SASL_SSL
+                 |        mechanism: OAUTHBEARER
+                 |        tokenEndpoint: $endpoint
+                 |        clientId: kui
+                 |        clientSecret: env:OAUTH""".stripMargin)
+
+    def azureYaml(endpoint: String): String =
+      cluster(s"""        protocol: SASL_SSL
+                 |        mechanism: AZURE_ENTRA
+                 |        namespace: kui-namespace
+                 |        tokenEndpoint: $endpoint""".stripMargin)
+
+    val env = Map("OAUTH" -> "oauth-secret")
+
+    // Public plaintext HTTP is rejected under Strict, permitted under Dev.
+    List(
+      oauthYaml("http://login.example.com/oauth2/token"),
+      azureYaml("http://login.example.com/oauth2/token")
+    )
+      .foreach { yaml =>
+        loadWithPolicy(yaml, UrlPolicy.Strict, env) match {
+          case Left(errors) =>
+            assertEquals(errors.problems.toList.map(_.key), List("kui.clusters.0.security.tokenEndpoint"))
+          case Right(_) => fail("Strict should have refused plaintext http:// tokenEndpoint")
+        }
+        assert(loadWithPolicy(yaml, UrlPolicy.Dev, env).isRight)
+      }
+
+    // Fragment components are rejected under both Strict and Dev (RFC 6749 §3.2).
+    List(
+      "https://login.example.com/oauth2/token#frag",
+      "https://login.example.com/oauth2/token#"
+    ).foreach { endpoint =>
+      List(oauthYaml(endpoint), azureYaml(endpoint)).foreach { yaml =>
+        List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+          loadWithPolicy(yaml, policy, env) match {
+            case Left(errors) =>
+              assertEquals(errors.problems.toList.map(_.key), List("kui.clusters.0.security.tokenEndpoint"))
+            case Right(_) => fail(s"$policy should have refused fragment tokenEndpoint $endpoint")
+          }
+        }
+      }
+    }
+
+    // HTTPS with query string remains valid under both policies (RFC 6749 §3.2).
+    List(
+      oauthYaml("https://login.example.com/oauth2/token?api-version=2024"),
+      azureYaml("https://login.microsoftonline.com/tenant/oauth2/v2.0/token?api-version=2024")
+    ).foreach { yaml =>
+      assert(loadWithPolicy(yaml, UrlPolicy.Strict, env).isRight)
+      assert(loadWithPolicy(yaml, UrlPolicy.Dev, env).isRight)
+    }
+  }
 }

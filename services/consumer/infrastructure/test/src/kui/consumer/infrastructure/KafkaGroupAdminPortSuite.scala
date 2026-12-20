@@ -889,4 +889,149 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("describe and offsetWindow delegate to shared-metadata OffsetLookup batch methods") {
+    for {
+      boundsCalls <- Ref.of[IO, Int](0)
+      windowCalls <- Ref.of[IO, List[Option[Long]]](Nil)
+      singleCalls <- Ref.of[IO, List[String]](Nil)
+      listing <- Ref.of[IO, Either[KuiError, GroupListingResult]](
+        Right(
+          GroupListingResult.complete(
+            List(GroupListing(orders, isSimple = false, GroupState.Stable, GroupProtocol.Classic))
+          )
+        )
+      )
+      describedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, GroupDescription]]](
+        Right(BatchResult.complete(Map(orders -> description(List(member(Set(0)))))))
+      )
+      committedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]](
+        Right(
+          BatchResult.complete(
+            Map(orders -> List(CommittedOffset(partition(0), Offset.unsafe(90L), None, None)))
+          )
+        )
+      )
+      altered <- Ref.of[IO, List[(GroupId, Map[TopicPartition, Offset])]](Nil)
+      deleteSkips <- Ref.of[IO, Map[GroupId, SkipReason]](Map.empty)
+      stability <- Ref.of[IO, List[Boolean]](Nil)
+      admin = new FakeAdmin(listing, describedRef, committedRef, altered, deleteSkips, stability)
+      spyOffsets = new OffsetLookup[IO] {
+        def endOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+          singleCalls.update(_ :+ "endOffsets").as(Right(BatchResult.empty))
+        def beginningOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+          singleCalls.update(_ :+ "beginningOffsets").as(Right(BatchResult.empty))
+        def offsetsForTimes(conn: ClusterConnection, timestamps: Map[TopicPartition, Long]) =
+          singleCalls.update(_ :+ "offsetsForTimes").as(Right(BatchResult.empty))
+        def leaderless(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+          singleCalls.update(_ :+ "leaderless").as(Right(Set.empty))
+        override def offsetBounds(
+            conn: ClusterConnection,
+            partitions: Set[TopicPartition]
+        )(using cats.Monad[IO]) =
+          boundsCalls.update(_ + 1).as {
+            (
+              Right(BatchResult.complete(Map(partition(0) -> Offset.unsafe(100L)))),
+              Right(BatchResult.complete(Map(partition(0) -> Offset.unsafe(10L))))
+            )
+          }
+        override def offsetWindow(
+            conn: ClusterConnection,
+            partitions: Set[TopicPartition],
+            timestampMs: Option[Long]
+        )(using cats.Monad[IO]) =
+          windowCalls.update(_ :+ timestampMs).as {
+            Right(
+              OffsetLookup.OffsetWindowResult(
+                leaderless = Set.empty,
+                beginning = BatchResult.complete(Map(partition(0) -> Offset.unsafe(10L))),
+                end = BatchResult.complete(Map(partition(0) -> Offset.unsafe(100L))),
+                atTimestamp = timestampMs.fold(BatchResult.empty[TopicPartition, Option[Offset]])(_ =>
+                  BatchResult.complete(Map(partition(0) -> Some(Offset.unsafe(55L))))
+                )
+              )
+            )
+          }
+      }
+      logger <- FakeStructuredLogger[IO]
+      port = KafkaGroupAdminPort.make[IO](admin, spyOffsets, connection, logger)
+      described <- port.describe(List(orders))
+      windowNoTs <- port.offsetWindow(orders, ResetScope(topic, Set(partition(0))), None)
+      windowWithTs <- port.offsetWindow(
+        orders,
+        ResetScope(topic, Set(partition(0))),
+        Some(Instant.ofEpochMilli(1700000000000L))
+      )
+      seenBounds <- boundsCalls.get
+      seenWindows <- windowCalls.get
+      seenSingles <- singleCalls.get
+    } yield {
+      assertEquals(seenBounds, 1)
+      assertEquals(seenWindows, List(None, Some(1700000000000L)))
+      assertEquals(
+        seenSingles,
+        Nil,
+        "describe and offsetWindow must use shared-metadata batch methods instead of individual lookups"
+      )
+      assertEquals(described.map(_(orders).lagTotal.value), Right(Some(10L)))
+      assertEquals(windowNoTs.map(_.begin), Right(Map(partition(0) -> Offset.unsafe(10L))))
+      assertEquals(windowNoTs.map(_.end), Right(Map(partition(0) -> Offset.unsafe(100L))))
+      assertEquals(
+        windowWithTs.map(_.atTimestamp),
+        Right(Map(partition(0) -> Some(Offset.unsafe(55L))))
+      )
+    }
+  }
+
+  test(
+    "non-leaderless end-offset skips and globally failed endOffsets classify committed partitions as Unknown, not NoLeader"
+  ) {
+    val nonLeaderlessSkips: List[(String, SkipReason)] = List(
+      "NotAuthorized" -> SkipReason.NotAuthorized("DESCRIBE on orders"),
+      "NotFound" -> SkipReason.NotFound("orders-0"),
+      "Unsupported" -> SkipReason.Unsupported("listOffsets"),
+      "Failed" -> SkipReason.Failed(ErrorCode.UpstreamUnavailable, "broker timeout")
+    )
+
+    val checkSkips = nonLeaderlessSkips.foldLeft(IO.unit) { case (acc, (label, reason)) =>
+      acc *> (for {
+        rigged <- rig(
+          ends = Right(BatchResult.empty),
+          endsSkipped = Map(partition(0) -> reason, partition(1) -> reason)
+        )
+        (port, _) = rigged
+        described <- port.describe(List(orders))
+      } yield {
+        val group = described.getOrElse(fail(s"$label: describe failed"))(orders)
+        val committedPart =
+          group.partitions.find(_.partition.value == 0).getOrElse(fail(s"$label: partition 0 missing"))
+        val uncommittedPart =
+          group.partitions.find(_.partition.value == 1).getOrElse(fail(s"$label: partition 1 missing"))
+
+        assertEquals(committedPart.lag, kui.consumer.domain.PartitionLag.Unknown, clue = label)
+        assert(!committedPart.lag.has(LagAnomaly.NoLeader), clue = label)
+        assertEquals(uncommittedPart.lag, kui.consumer.domain.PartitionLag.noCommit, clue = label)
+        assert(group.completeness.excludedPartitions.contains(partition(0)), clue = label)
+      })
+    }
+
+    val checkGlobalFailure = for {
+      rigged <- rig(ends = Left(InfrastructureError.Unreachable("kafka", "broker unreachable")))
+      (port, _) = rigged
+      described <- port.describe(List(orders))
+    } yield {
+      val group = described.getOrElse(fail("global failure: describe failed"))(orders)
+      val committedPart =
+        group.partitions.find(_.partition.value == 0).getOrElse(fail("partition 0 missing"))
+      val uncommittedPart =
+        group.partitions.find(_.partition.value == 1).getOrElse(fail("partition 1 missing"))
+
+      assert(!group.completeness.endOffsetsKnown)
+      assertEquals(committedPart.lag, kui.consumer.domain.PartitionLag.Unknown)
+      assert(!committedPart.lag.has(LagAnomaly.NoLeader))
+      assertEquals(uncommittedPart.lag, kui.consumer.domain.PartitionLag.noCommit)
+    }
+
+    checkSkips *> checkGlobalFailure
+  }
 }

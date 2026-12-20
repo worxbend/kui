@@ -77,27 +77,34 @@ object SerdeMetrics {
         .create
     } yield new Otel[F](failures, detected, serializeFailures)
 
-  final private class Otel[F[_]](
+  final private class Otel[F[_]: Async](
       failures: Counter[F, Long],
       detected: Counter[F, Long],
       serializeFailures: Counter[F, Long]
   ) extends SerdeMetrics[F] {
 
     def deserializeFailed(serde: SerdeName, target: Target, topic: TopicName): F[Unit] =
-      failures.inc(
-        Attribute(MetricNames.Attr.Serde, serde.value),
-        Attribute(MetricNames.Attr.Target, target.label),
-        Attribute(MetricNames.Attr.Topic, topic.value)
+      bestEffort(
+        failures.inc(
+          Attribute(MetricNames.Attr.Serde, serde.value),
+          Attribute(MetricNames.Attr.Target, target.label),
+          Attribute(MetricNames.Attr.Topic, topic.value)
+        )
       )
 
     def autodetected(serde: SerdeName): F[Unit] =
-      detected.inc(Attribute(MetricNames.Attr.Serde, serde.value))
+      bestEffort(detected.inc(Attribute(MetricNames.Attr.Serde, serde.value)))
 
     def serializeFailed(serde: SerdeName, topic: TopicName, reason: SerializeFailureReason): F[Unit] =
-      serializeFailures.inc(
-        Attribute(MetricNames.Attr.Serde, serde.value),
-        Attribute(MetricNames.Attr.Topic, topic.value),
-        Attribute(MetricNames.Attr.Reason, reason.label)
+      bestEffort(
+        serializeFailures.inc(
+          Attribute(MetricNames.Attr.Serde, serde.value),
+          Attribute(MetricNames.Attr.Topic, topic.value),
+          Attribute(MetricNames.Attr.Reason, reason.label)
+        )
       )
+
+    private def bestEffort(record: => F[Unit]): F[Unit] =
+      Async[F].defer(record).handleError(_ => ())
   }
 }

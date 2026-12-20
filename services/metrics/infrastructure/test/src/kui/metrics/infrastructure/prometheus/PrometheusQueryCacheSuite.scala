@@ -535,6 +535,83 @@ final class PrometheusQueryCacheSuite extends CatsEffectSuite {
     }
   }
 
+  test("closing the cache in the acquire-to-dispatch window never invokes load and leaves inFlight at zero") {
+    val program = for {
+      enteredDispatch <- Deferred[IO, Unit]
+      resumeDispatch <- Deferred[IO, Unit]
+      loads <- Ref.of[IO, Int](0)
+      outcome <- PrometheusQueryCache
+        .resourceWithHooks[IO, String, String](
+          freshTtl = 10.seconds,
+          staleTtl = 30.seconds,
+          maxBytes = 1024L,
+          weigh = _.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong,
+          beforeDispatch = Some(enteredDispatch.complete(()).void *> resumeDispatch.get)
+        )
+        .use { case (stored, closeCache) =>
+          for {
+            caller <- stored
+              .getOrLoad("key")(loads.update(_ + 1).as(Right("loaded")))(transientOnly)
+              .start
+            _ <- enteredDispatch.get
+            // Close the cache while Supervisor is still open, matching LIFO resource teardown order.
+            _ <- closeCache
+            _ <- resumeDispatch.complete(())
+            result <- caller.joinWithNever
+            stats <- stored.stats
+            count <- loads.get
+          } yield (result, stats, count)
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (result, stats, count) =>
+      assert(result.isLeft, clue = result)
+      assertEquals(count, 0, "load must never be invoked after cache.close")
+      assertEquals(stats.inFlight, 0)
+      assertEquals(stats.coalescedWaiters, 0)
+      assert(stats.closed)
+    }
+  }
+
+  test("closing the cache before runLoad executes never invokes load and leaves inFlight at zero") {
+    val program = for {
+      enteredLoad <- Deferred[IO, Unit]
+      resumeLoad <- Deferred[IO, Unit]
+      loads <- Ref.of[IO, Int](0)
+      outcome <- PrometheusQueryCache
+        .resourceWithHooks[IO, String, String](
+          freshTtl = 10.seconds,
+          staleTtl = 30.seconds,
+          maxBytes = 1024L,
+          weigh = _.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong,
+          beforeLoad = Some(enteredLoad.complete(()).void *> resumeLoad.get)
+        )
+        .use { case (stored, closeCache) =>
+          for {
+            caller <- stored
+              .getOrLoad("key")(loads.update(_ + 1).as(Right("loaded")))(transientOnly)
+              .start
+            _ <- enteredLoad.get
+            // Close the cache while Supervisor is still open and the supervised fiber has not entered load.
+            _ <- closeCache
+            _ <- resumeLoad.complete(())
+            result <- caller.joinWithNever
+            _ <- IO.cede
+            stats <- stored.stats
+            count <- loads.get
+          } yield (result, stats, count)
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map { case (result, stats, count) =>
+      assert(result.isLeft, clue = result)
+      assertEquals(count, 0, "load must never be invoked after cache.close")
+      assertEquals(stats.inFlight, 0)
+      assertEquals(stats.coalescedWaiters, 0)
+      assert(stats.closed)
+    }
+  }
+
   private def waitUntil(condition: IO[Boolean]): IO[Unit] =
     condition.flatMap(if _ then IO.unit else IO.cede *> waitUntil(condition))
 

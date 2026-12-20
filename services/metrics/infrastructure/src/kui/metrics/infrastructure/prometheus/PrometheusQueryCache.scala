@@ -66,6 +66,25 @@ object PrometheusQueryCache {
       weigh: V => Long,
       maxEntries: Int = MaxEntries
   ): Resource[F, PrometheusQueryCache[F, K, V]] =
+    resourceWithHooks[F, K, V](
+      freshTtl = freshTtl,
+      staleTtl = staleTtl,
+      maxBytes = maxBytes,
+      weigh = weigh,
+      maxEntries = maxEntries,
+      beforeDispatch = None,
+      beforeLoad = None
+    ).map(_._1)
+
+  private[prometheus] def resourceWithHooks[F[_]: Temporal, K, V](
+      freshTtl: FiniteDuration,
+      staleTtl: FiniteDuration,
+      maxBytes: Long,
+      weigh: V => Long,
+      maxEntries: Int = MaxEntries,
+      beforeDispatch: Option[F[Unit]] = None,
+      beforeLoad: Option[F[Unit]] = None
+  ): Resource[F, (PrometheusQueryCache[F, K, V], F[Unit])] =
     for {
       state <- Resource.eval(Ref.of[F, State[F, K, V]](State.empty))
       supervisor <- Supervisor[F](await = false)
@@ -76,10 +95,12 @@ object PrometheusQueryCache {
         maxEntries.max(1),
         weigh,
         state,
-        supervisor
+        supervisor,
+        beforeDispatch,
+        beforeLoad
       )
       _ <- Resource.make(Temporal[F].unit)(_ => cache.close)
-    } yield cache
+    } yield (cache, cache.close)
 
   final private case class Entry[V](
       value: V,
@@ -125,7 +146,9 @@ object PrometheusQueryCache {
       maxEntries: Int,
       weigh: V => Long,
       state: Ref[F, State[F, K, V]],
-      supervisor: Supervisor[F]
+      supervisor: Supervisor[F],
+      beforeDispatch: Option[F[Unit]],
+      beforeLoad: Option[F[Unit]]
   ) extends PrometheusQueryCache[F, K, V] {
 
     def getOrLoad(key: K)(load: F[Either[KuiError, V]])(
@@ -150,10 +173,8 @@ object PrometheusQueryCache {
                 .onCancel(decrementWaiter(key, running))
                 .map(result => lookupOf(result, QueryCacheAccess.Coalesced))
             case Decision.Load(candidate) =>
-              supervisor
-                .supervise(runLoad(key, candidate, load, isTransient))
-                .void
-                .handleErrorWith(_ => clearAndComplete(key, candidate, cacheClosed)) *>
+              val dispatch = startLoad(key, candidate, load, isTransient)
+              beforeDispatch.fold(dispatch)(_ *> dispatch) *>
                 poll(candidate.get).map(result => lookupOf(result, QueryCacheAccess.Loaded))
             case Decision.Closed() =>
               lookupOf(cacheClosed.asLeft[CachedQuery[V]], QueryCacheAccess.Loaded).pure[F]
@@ -291,6 +312,28 @@ object PrometheusQueryCache {
       }
     }
 
+    private def isActiveGate(
+        current: State[F, K, V],
+        key: K,
+        gate: Deferred[F, Either[KuiError, CachedQuery[V]]]
+    ): Boolean =
+      !current.closed && current.inFlight.get(key).exists(_.gate eq gate)
+
+    private def startLoad(
+        key: K,
+        candidate: Deferred[F, Either[KuiError, CachedQuery[V]]],
+        load: F[Either[KuiError, V]],
+        isTransient: KuiError => Boolean
+    ): F[Unit] =
+      state.get.flatMap { current =>
+        if !isActiveGate(current, key, candidate) then candidate.complete(Left(cacheClosed)).void
+        else
+          supervisor
+            .supervise(runLoad(key, candidate, load, isTransient))
+            .void
+            .handleErrorWith(_ => clearAndComplete(key, candidate, cacheClosed))
+      }
+
     private def runLoad(
         key: K,
         gate: Deferred[F, Either[KuiError, CachedQuery[V]]],
@@ -299,11 +342,16 @@ object PrometheusQueryCache {
     ): F[Unit] =
       Temporal[F]
         .uncancelable { poll =>
-          poll(load.attempt)
-            .flatMap { attempt =>
-              val outcome = attempt.fold(_ => Left(loadFailed), identity)
-              finish(key, gate, outcome, isTransient).flatMap(result => gate.complete(result).void)
-            }
+          val checkAndRun = state.get.flatMap { current =>
+            if !isActiveGate(current, key, gate) then gate.complete(Left(cacheClosed)).void
+            else
+              poll(load.attempt).flatMap { attempt =>
+                val outcome = attempt.fold(_ => Left(loadFailed), identity)
+                finish(key, gate, outcome, isTransient).flatMap(result => gate.complete(result).void)
+              }
+          }
+          beforeLoad
+            .fold(checkAndRun)(_ *> checkAndRun)
             .handleErrorWith(_ => clearAndComplete(key, gate, loadFailed))
         }
         .onCancel(clearAndComplete(key, gate, loadCancelled))

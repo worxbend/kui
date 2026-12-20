@@ -78,6 +78,88 @@ final class TopicConfigSuite extends KuiSuite {
     assert(plainRendered.contains("604800000"), plainRendered)
   }
 
+  test("isOverriddenWithoutSynonymsIsTrueOnlyForDynamicTopic") {
+    ConfigSource.values.foreach { source =>
+      val current = entry("retention.ms", Some("86400000"), source = source, synonyms = Nil)
+      assertEquals(current.defaultValue, None, source.toString)
+      assertEquals(current.isOverridden, source == ConfigSource.DynamicTopic, source.toString)
+
+      val sensitive =
+        entry("ssl.keystore.password", Some("secret"), source = source, sensitive = true, synonyms = Nil)
+      assert(!sensitive.isOverridden, s"sensitive entry must never report overridden for $source")
+    }
+  }
+
+  test("aMissingValueWithADefaultSynonymIsConsideredOverriddenUnlessSensitive") {
+    val plain = entry("retention.ms", value = None, source = ConfigSource.Default, synonyms = List(default))
+    assert(plain.isOverridden)
+
+    val sensitive = entry(
+      "retention.ms",
+      value = None,
+      source = ConfigSource.DynamicTopic,
+      sensitive = true,
+      synonyms = List(default)
+    )
+    assert(!sensitive.isOverridden)
+  }
+
+  test("configSourceTokensCoverEveryCaseUniquely") {
+    val expected = Map(
+      ConfigSource.DynamicTopic -> "dynamic-topic",
+      ConfigSource.DynamicDefaultBroker -> "dynamic-default-broker",
+      ConfigSource.StaticBroker -> "static-broker",
+      ConfigSource.Default -> "default",
+      ConfigSource.Unknown -> "unknown"
+    )
+
+    assertEquals(expected.keySet, ConfigSource.values.toSet)
+    ConfigSource.values.foreach(source => assertEquals(source.token, expected(source)))
+    assertEquals(ConfigSource.values.map(_.token).distinct.length, ConfigSource.values.length)
+  }
+
+  test("topicConfigSupportsLookupOverriddenFilteringAndEmptyCheck") {
+    val topic = TopicName.unsafe("orders")
+    val empty = TopicConfig.of(topic, Nil)
+    assert(empty.isEmpty)
+    assertEquals(empty.get("retention.ms"), None)
+    assertEquals(empty.overridden, Nil)
+
+    val dynamic = entry("retention.ms", Some("86400000"), source = ConfigSource.DynamicTopic)
+    val brokerDefault = entry("cleanup.policy", Some("delete"), source = ConfigSource.Default)
+    val sameAsDefault =
+      entry(
+        "segment.bytes",
+        Some("1073741824"),
+        source = ConfigSource.DynamicTopic,
+        synonyms = List(ConfigSynonym("segment.bytes", Some("1073741824"), ConfigSource.Default))
+      )
+
+    val config = TopicConfig.of(topic, List(sameAsDefault, dynamic, brokerDefault))
+    assert(!config.isEmpty)
+    assertEquals(config.entries.map(_.name), List("cleanup.policy", "retention.ms", "segment.bytes"))
+    assertEquals(config.get("retention.ms"), Some(dynamic))
+    assertEquals(config.get("missing.key"), None)
+    assertEquals(config.overridden, List(dynamic))
+  }
+
+  test("topicConfigViewSortsEntriesAndDistinguishesPermittedFromNotPermitted") {
+    val z = entry("z.key", Some("1"))
+    val a = entry("a.key", Some("2"))
+
+    val populated = TopicConfigView.of(List(z, a))
+    assert(populated.isPermitted)
+    assertEquals(populated.entries, List(a, z))
+
+    val emptyPermitted = TopicConfigView.of(Nil)
+    assert(emptyPermitted.isPermitted)
+    assertEquals(emptyPermitted.entries, Nil)
+
+    val denied = TopicConfigView.NotPermitted("DESCRIBE_CONFIGS denied")
+    assert(!denied.isPermitted)
+    assertEquals(denied.entries, Nil)
+  }
+
   property("entriesAreSortedByName") {
     forAll(Gen.listOf(Gen.identifier)) { names =>
       val config = TopicConfig.of(TopicName.unsafe("orders"), names.distinct.map(n => entry(n, Some("x"))))

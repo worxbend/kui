@@ -1,7 +1,5 @@
 package kui.kernel
 
-import scala.util.matching.Regex
-
 /** Where a topic's data physically is: one partition of one topic.
   *
   * Kafka's own API pairs these two constantly (offsets, assignments, lag, reassignment), and passing them as
@@ -114,11 +112,14 @@ opaque type Host = String
 
 object Host {
   private val Field: String = "host"
-  private val Pattern: Regex = "^[A-Za-z0-9._:\\[\\]-]{1,253}$".r
+  private val MaxLength: Int = 253
   private val Expected: String =
     "1 to 253 characters from letters, digits, '.', '-', '_' and, for IPv6, ':' and brackets"
+  private val IsHostChar: Char => Boolean = c =>
+    Checks.isAsciiAlnum(c) || c == '.' || c == '_' || c == ':' || c == '[' || c == ']' || c == '-'
 
-  def from(raw: String): Either[ValidationError, Host] = Checks.matching(Field, Pattern, Expected)(raw)
+  def from(raw: String): Either[ValidationError, Host] =
+    Checks.matchingChars(Field, 1, MaxLength, Expected)(IsHostChar)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): Host = raw

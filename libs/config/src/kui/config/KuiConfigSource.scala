@@ -262,7 +262,7 @@ object KuiConfigSource {
   ): Problems[(ServiceId, UpstreamServiceConfig)] = {
     val prefix = s"kui.gateway.services.$name"
     val url = readPure(
-      field(s"$prefix.url", "an http or https URL this deployment is allowed to call", readUrl(policy)),
+      field(s"$prefix.url", "an http or https URL this deployment is allowed to call", readBaseUrl(policy)),
       layers
     )
     val timeout = readPure(
@@ -294,25 +294,28 @@ object KuiConfigSource {
 
   private def decodePrincipalKeys[F[_]: Async](layers: Layers): F[Problems[List[PrincipalKeyConfig]]] = {
     val prefix = "kui.gateway.principalKeys"
-    layers.childrenOf(prefix).toList.partitionMap(name => name.toIntOption.toRight(name)) match {
+    layers
+      .childrenOf(prefix)
+      .toList
+      .partitionMap(name => name.toIntOption.filter(i => i >= 0 && i.toString == name).toRight(name)) match {
       case (notIndices, indices) =>
-        val misshapen = notIndices.sorted.map(name =>
+        val sortedIndices = indices.sorted
+        val dense = ConfigReader.denseIndices(prefix, "principal keys", sortedIndices)
+        val misshapen: Problems[Unit] = notIndices.sorted.map(name =>
           ConfigProblem(
             s"$prefix.$name",
             s"is not a list entry; '$prefix' is a list of keys, so each entry is written as a '- ' item " +
               "rather than as a named child",
             firstSourceOf(layers, List("kid", "key", "notBefore").map(leaf => s"$prefix.$name.$leaf"))
           )
-        )
-        indices.sorted
+        ) match {
+          case Nil => ().validNel
+          case first :: rest => NonEmptyList(first, rest).invalid
+        }
+        sortedIndices
           .traverse(index => decodePrincipalKey[F](layers, index))
           .map(_.sequence)
-          .map(decoded =>
-            misshapen match {
-              case Nil => decoded
-              case first :: rest => decoded *> NonEmptyList(first, rest).invalid
-            }
-          )
+          .map(decoded => (decoded, dense, misshapen).mapN((keys, _, _) => keys))
     }
   }
 
@@ -356,7 +359,17 @@ object KuiConfigSource {
       ),
       layers
     )
-    (enabled, origins).mapN(CorsConfig.apply)
+    val originsRequiredWhenEnabled = check2(enabled, origins) { (isEnabled, list) =>
+      if isEnabled && list.isEmpty then
+        ConfigProblem(
+          "kui.gateway.cors.origins",
+          "must list at least one explicit origin when kui.gateway.cors.enabled is true; " +
+            "configure allowed origins or set kui.gateway.cors.enabled to false",
+          firstSourceOf(layers, List("kui.gateway.cors.origins", "kui.gateway.cors.enabled"))
+        ).invalidNel
+      else ().validNel
+    }
+    (enabled, origins, originsRequiredWhenEnabled).mapN((isEnabled, list, _) => CorsConfig(isEnabled, list))
   }
 
   private def decodeTelemetry(
@@ -364,7 +377,7 @@ object KuiConfigSource {
       policy: UrlPolicy
   ): Problems[TelemetryConfig] = {
     val otlp = readOptionalPure(
-      field("kui.telemetry.otlpEndpoint", "an http or https URL", readUrl(policy)),
+      field("kui.telemetry.otlpEndpoint", "an http or https URL", readBaseUrl(policy)),
       layers
     )
     val prometheus = readOptionalPure(

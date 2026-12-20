@@ -5,6 +5,7 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.IO
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.sdk.metrics.data.MetricData
+import org.typelevel.otel4s.metrics.KuiTestFailingCounterMeter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
 import kui.kernel.TopicName
@@ -114,6 +115,22 @@ final class SerdeMetricsSuite extends KuiIOSuite {
       _ <- noop.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
       _ <- noop.autodetected(SerdeName.String)
       _ <- noop.serializeFailed(SerdeName.Json, topicOrders, SerializeFailureReason.Validation)
+    } yield ()
+  }
+
+  test("otel4s isolates failing and synchronously throwing counters on every hook") {
+    val raisedMeter = KuiTestFailingCounterMeter(IO.raiseError(new IllegalStateException("counter raised")))
+    val throwingMeter = KuiTestFailingCounterMeter(throw new IllegalStateException("counter threw"))
+
+    for {
+      raised <- SerdeMetrics.otel4s[IO](raisedMeter)
+      thrown <- SerdeMetrics.otel4s[IO](throwingMeter)
+      _ <- raised.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
+      _ <- raised.autodetected(SerdeName.String)
+      _ <- raised.serializeFailed(SerdeName.Json, topicOrders, SerializeFailureReason.Encode)
+      _ <- thrown.deserializeFailed(SerdeName.Json, Target.Value, topicOrders)
+      _ <- thrown.autodetected(SerdeName.String)
+      _ <- thrown.serializeFailed(SerdeName.Json, topicOrders, SerializeFailureReason.Registry)
     } yield ()
   }
 }

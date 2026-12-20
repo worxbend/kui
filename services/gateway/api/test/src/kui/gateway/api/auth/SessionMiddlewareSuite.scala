@@ -757,4 +757,90 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "distributed session flood stops populating per-IP slots once global cap is exhausted and never starves global rollover"
+  ) {
+    import cats.effect.testkit.TestControl
+    import cats.syntax.all.*
+
+    TestControl.executeEmbed {
+      for {
+        // Small table capacity to prove global "all" is isolated from per-IP cardinality.
+        perIp <- EdgeRateLimiter.make[IO](maxEntries = 5)
+        global <- EdgeRateLimiter.make[IO](maxEntries = 1)
+        // 1. One abusive IP exceeding per-IP limit (2) must not spend global tokens (cap = 3).
+        abusive <- (1 to 5).toList.traverse(_ =>
+          SessionMiddleware.acquireSessionBudget[IO](
+            "ip:attacker",
+            perIp,
+            global,
+            perIpLimit = 2,
+            globalLimit = 3
+          )
+        )
+        // 2. One legitimate IP consumes the 3rd and final global token.
+        legit <- SessionMiddleware.acquireSessionBudget[IO](
+          "ip:legit",
+          perIp,
+          global,
+          perIpLimit = 2,
+          globalLimit = 3
+        )
+        sizeWhenGlobalHit <- perIp.size
+        // 3. Distributed flood of 20 unseen IPs after global cap is hit must be rejected read-only
+        // without inserting entries into perIp.
+        flood <- (1 to 20).toList.traverse(i =>
+          SessionMiddleware.acquireSessionBudget[IO](
+            s"ip:bot-$i",
+            perIp,
+            global,
+            perIpLimit = 2,
+            globalLimit = 3
+          )
+        )
+        sizeAfterFlood <- perIp.size
+        // 4. Fill remaining per-IP capacity after global window rolls over: even at full per-IP
+        // capacity, an existing IP with budget left can still acquire the isolated global token.
+        _ <- IO.sleep(1.minute)
+        afterRollover <- (1 to 5).toList.traverse(i =>
+          SessionMiddleware.acquireSessionBudget[IO](
+            s"ip:next-$i",
+            perIp,
+            global,
+            perIpLimit = 2,
+            globalLimit = 10
+          )
+        )
+        fullPerIpSize <- perIp.size
+        // Table is full (5/5), yet an existing IP ("ip:next-1") still acquires its 2nd attempt and
+        // succeeds against the isolated global limiter!
+        existingAtFullTable <- SessionMiddleware.acquireSessionBudget[IO](
+          "ip:next-1",
+          perIp,
+          global,
+          perIpLimit = 2,
+          globalLimit = 10
+        )
+      } yield {
+        assertEquals(abusive.count(_.isEmpty), 2)
+        assertEquals(abusive.drop(2).count(_.isDefined), 3)
+        assertEquals(legit, None)
+        assertEquals(sizeWhenGlobalHit, 2)
+        assert(flood.forall(_.isDefined), s"all flood requests after global exhaustion must fail: $flood")
+        assertEquals(
+          sizeAfterFlood,
+          2,
+          "distributed flood after global cap exhaustion must not populate per-IP table slots"
+        )
+        assert(afterRollover.forall(_.isEmpty), s"expected all 5 rollover requests allowed: $afterRollover")
+        assertEquals(fullPerIpSize, 5)
+        assertEquals(
+          existingAtFullTable,
+          None,
+          "full per-IP table must never starve the isolated global session limiter"
+        )
+      }
+    }
+  }
 }

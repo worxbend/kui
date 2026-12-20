@@ -2,9 +2,9 @@ package kui.message.contract
 
 import java.time.Instant
 
-import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
+import io.circe.{CursorOp, DecodingFailure, Json}
 import munit.FunSuite
 import sttp.tapir.{Schema, SchemaType, Validator}
 
@@ -447,6 +447,105 @@ final class MessageDtosSuite extends FunSuite {
       schema
         .applyValidation(TrackMatchDto(TrackMatchDto.Source.Value, None, "startsWith", "x"))
         .nonEmpty
+    )
+  }
+
+  test("customCirceValidationsAttachFailingLeafFieldPathsToDecodingFailureHistory") {
+    def failurePath[A: io.circe.Decoder](json: Json): String =
+      json.as[A] match {
+        case Left(failure: DecodingFailure) => CursorOp.opsToPath(failure.history)
+        case Right(value) => fail(s"expected DecodingFailure, got Right($value)")
+      }
+
+    def failurePathFromRaw[A: io.circe.Decoder](raw: String): String =
+      parse(raw).fold(err => fail(s"invalid test JSON: ${err.message}"), failurePath[A])
+
+    // Top-level TrackMatchDto validations
+    assertEquals(
+      failurePathFromRaw[TrackMatchDto](
+        """{"source":"partition","header":null,"operator":"equals","value":"x"}"""
+      ),
+      ".source"
+    )
+    assertEquals(
+      failurePathFromRaw[TrackMatchDto](
+        """{"source":"value","header":null,"operator":"startsWith","value":"x"}"""
+      ),
+      ".operator"
+    )
+    assertEquals(
+      failurePathFromRaw[TrackMatchDto](
+        """{"source":"header","header":null,"operator":"equals","value":"A-1"}"""
+      ),
+      ".header"
+    )
+    assertEquals(
+      failurePathFromRaw[TrackMatchDto](
+        """{"source":"header","operator":"equals","value":"A-1"}"""
+      ),
+      ".header"
+    )
+    assertEquals(
+      failurePathFromRaw[TrackMatchDto](
+        """{"source":"value","header":"correlationId","operator":"equals","value":"A-1"}"""
+      ),
+      ".header"
+    )
+
+    // Nested TrackMatchDto inside TrackQueryDto preserves parent + leaf path
+    assertEquals(
+      failurePath[TrackQueryDto](
+        track.copy(`match` = track.`match`.copy(source = "partition")).asJson
+      ),
+      ".match.source"
+    )
+    assertEquals(
+      failurePath[TrackQueryDto](
+        track.copy(`match` = track.`match`.copy(operator = "startsWith")).asJson
+      ),
+      ".match.operator"
+    )
+    assertEquals(
+      failurePath[TrackQueryDto](
+        track.copy(`match` = track.`match`.copy(header = None)).asJson
+      ),
+      ".match.header"
+    )
+
+    // TrackQueryDto inverted window points to .to
+    assertEquals(
+      failurePath[TrackQueryDto](track.copy(to = at.minusSeconds(1)).asJson),
+      ".to"
+    )
+
+    // OffsetRangeDto inverted range points to .until, and preserves array index when nested
+    assertEquals(
+      failurePathFromRaw[OffsetRangeDto]("""{"partition":0,"from":10,"until":3}"""),
+      ".until"
+    )
+    assertEquals(
+      failurePathFromRaw[ResendRequestDto](
+        """{"toTopic":"orders-replay","ranges":[{"partition":0,"from":10,"until":3}]}"""
+      ),
+      ".ranges[0].until"
+    )
+
+    // PurgePartitionPlanDto inverted watermark points to .highWatermark, and preserves array index when nested
+    assertEquals(
+      failurePathFromRaw[PurgePartitionPlanDto]("""{"partition":0,"lowWatermark":20,"highWatermark":10}"""),
+      ".highWatermark"
+    )
+    assertEquals(
+      failurePath[PurgePlanDto](
+        purgePlan
+          .copy(
+            partitions = List(
+              PurgePartitionPlanDto(PartitionId.unsafe(0), Offset.unsafe(20L), Offset.unsafe(10L))
+            )
+          )
+          .asJson
+      ),
+      ".partitions[0].highWatermark"
     )
   }
 }

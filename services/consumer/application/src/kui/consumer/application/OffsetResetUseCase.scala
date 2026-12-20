@@ -105,16 +105,12 @@ object OffsetResetUseCase {
             GroupPreconditions.existsAndEmpty(
               port,
               group,
-              requireCommittedOffsets = scope.partitions.isEmpty
+              requireCommittedOffsets = requiresCommittedScope(scope, spec)
             )
           )
-          resolvedScope = expandScope(scope, found)
+          resolvedScope = expandScope(scope, spec, found)
           _ <- EitherT.fromEither[F](
-            Either.cond(
-              resolvedScope.partitions.nonEmpty,
-              (),
-              refusalToError(ResetRefusal.NoPartitionsInScope)
-            )
+            ResetPlanner.validateScope(resolvedScope, spec).left.map(refusalToError)
           )
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           window <- EitherT(port.offsetWindow(group, resolvedScope, ResetPlanner.timestampOf(spec, now)))
@@ -166,18 +162,28 @@ object OffsetResetUseCase {
           )
         } yield applied).value
 
-      /** Expands an empty partition set using the live group description already fetched by
-        * `GroupPreconditions.existsAndEmpty`, rather than relying on a stale background snapshot.
+      private def requiresCommittedScope(scope: ResetScope, spec: ResetSpec): Boolean =
+        scope.partitions.isEmpty && (spec match {
+          case _: ResetSpec.ToOffsets => false
+          case _ => true
+        })
+
+      /** Expands an empty partition set from explicit `ToOffsets` keys when supplied, or otherwise from the
+        * live group description already fetched by `GroupPreconditions.existsAndEmpty`, rather than relying
+        * on a stale background snapshot.
         */
-      private def expandScope(scope: ResetScope, found: ConsumerGroup): ResetScope =
+      private def expandScope(scope: ResetScope, spec: ResetSpec, found: ConsumerGroup): ResetScope =
         if scope.partitions.nonEmpty then scope
-        else {
-          val partitions = found.subscriptions
-            .filter(_.topic == scope.topic)
-            .flatMap(_.partitions.map(state => TopicPartition(scope.topic, state.partition)))
-            .toSet
-          ResetScope(scope.topic, partitions)
-        }
+        else
+          spec match {
+            case ResetSpec.ToOffsets(offsets) => ResetScope(scope.topic, offsets.keySet)
+            case _ =>
+              val partitions = found.subscriptions
+                .filter(_.topic == scope.topic)
+                .flatMap(_.partitions.map(state => TopicPartition(scope.topic, state.partition)))
+                .toSet
+              ResetScope(scope.topic, partitions)
+          }
 
       /** Never clamp an approved target again: retention requires a new preview, not a different reset. */
       private def requireRetainedTargets(plan: ResetPlan, window: OffsetWindow): Either[KuiError, Unit] =

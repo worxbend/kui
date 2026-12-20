@@ -4,7 +4,7 @@ import java.time.Instant
 
 import cats.syntax.all.*
 import io.circe.syntax.*
-import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
+import io.circe.{ACursor, Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
 
 import kui.kernel.{RoleName, ServiceId, UserName, ValidationError}
 
@@ -46,21 +46,19 @@ object PrincipalClaims {
     (cursor: HCursor) =>
       for {
         subjectRaw <- cursor.get[String]("sub")
-        subject <- validated(UserName.from(subjectRaw), cursor.downField("sub").history)
+        subject <- validated(UserName.from(subjectRaw), cursor, "sub")
         rolesRaw <- cursor.get[List[String]]("roles")
-        roles <- validated(rolesRaw.traverse(RoleName.from), cursor.downField("roles").history)
+        roles <- validated(rolesRaw.traverse(RoleName.from), cursor, "roles")
         kindRaw <- cursor.get[String]("kind")
         kind <- kindFromWire(kindRaw, cursor)
         sessionRef <- cursor.get[Option[String]]("sid")
         issuedAtRaw <- cursor.get[Long]("iat")
-        issuedAt <- epochSecond(issuedAtRaw, "iat", cursor.downField("iat").history)
+        issuedAt <- epochSecond(issuedAtRaw, "iat", cursor)
         expiresAtRaw <- cursor.get[Long]("exp")
-        expiresAt <- epochSecond(expiresAtRaw, "exp", cursor.downField("exp").history)
+        expiresAt <- epochSecond(expiresAtRaw, "exp", cursor)
         audienceRaw <- cursor.get[String]("aud")
-        audience <- validated(ServiceId.from(audienceRaw), cursor.downField("aud").history)
-        method <- cursor.downField("req").get[String]("m")
-        path <- cursor.downField("req").get[String]("p")
-        bodyHash <- cursor.downField("req").get[String]("b")
+        audience <- validated(ServiceId.from(audienceRaw), cursor, "aud")
+        digest <- decodeRequestDigest(cursor.downField("req"))
       } yield PrincipalClaims(
         subject = subject,
         roles = roles.toSet,
@@ -69,7 +67,7 @@ object PrincipalClaims {
         issuedAt = issuedAt,
         expiresAt = expiresAt,
         audience = audience,
-        requestDigest = RequestDigest(method, path, bodyHash)
+        requestDigest = digest
       ),
     (claims: PrincipalClaims) =>
       Json.obj(
@@ -88,19 +86,35 @@ object PrincipalClaims {
       )
   )
 
+  private def decodeRequestDigest(req: ACursor): Decoder.Result[RequestDigest] =
+    for {
+      method <- req.get[String]("m")
+      path <- req.get[String]("p")
+      bodyHash <- req.get[String]("b")
+    } yield RequestDigest(method, path, bodyHash)
+
   private def validated[A](
       result: Either[ValidationError, A],
-      history: List[io.circe.CursorOp]
+      cursor: HCursor,
+      field: String
   ): Decoder.Result[A] =
-    result.leftMap(err => DecodingFailure(err.message, history))
+    result match {
+      case Right(value) => Right(value)
+      case Left(err) => Left(DecodingFailure(err.message, cursor.downField(field).history))
+    }
 
   private def epochSecond(
       raw: Long,
       field: String,
-      history: List[io.circe.CursorOp]
+      cursor: HCursor
   ): Decoder.Result[Instant] =
     if raw < Instant.MIN.getEpochSecond || raw > Instant.MAX.getEpochSecond then
-      Left(DecodingFailure(s"'$field' epoch second $raw is out of Instant range", history))
+      Left(
+        DecodingFailure(
+          s"'$field' epoch second $raw is out of Instant range",
+          cursor.downField(field).history
+        )
+      )
     else Right(Instant.ofEpochSecond(raw))
 
   private def kindFromWire(raw: String, cursor: HCursor): Decoder.Result[PrincipalKind] =

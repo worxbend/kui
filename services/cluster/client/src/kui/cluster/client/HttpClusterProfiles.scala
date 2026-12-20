@@ -497,7 +497,7 @@ object HttpClusterProfiles {
     ): F[Either[KuiError, ProfileResult]] = {
       val uri = baseUri.addPath(profilePath(id))
       val extraHeaders = etag.map(sttp.model.Header(ProfileEndpoints.IfNoneMatchHeader, _)).toList
-      sendSigned(sttp.model.Method.GET, uri, extraHeaders, profileAnswer)
+      sendSigned(sttp.model.Method.GET, uri, extraHeaders, profileAnswer(id, _))
     }
 
     private def sendSigned[A](
@@ -538,7 +538,10 @@ object HttpClusterProfiles {
       )
     }
 
-    private def profileAnswer(response: Response[String]): Either[KuiError, ProfileResult] =
+    private def profileAnswer(
+        expectedId: ClusterId,
+        response: Response[String]
+    ): Either[KuiError, ProfileResult] =
       if UpstreamClient.exceedsUtf8ByteLimit(response.body, MaxResponseBytes) then Left(responseLimitError)
       else {
         val tag = response.header(ProfileEndpoints.ETagHeader)
@@ -557,10 +560,19 @@ object HttpClusterProfiles {
                   Left(
                     InfrastructureError.Unreachable(ServiceName, "the profile could not be decoded")
                   ),
-                // The tag the service sent, and only as a fallback the one derived from the body's own
-                // version — the two always agree, and `theBodyVersionAndTheETagAgree` on the producing side
-                // is what keeps them agreeing.
-                dto => Right(ProfileResult.Current(tag.getOrElse(ClusterProfileDto.etagOf(dto.version)), dto))
+                dto =>
+                  if dto.id != expectedId then
+                    Left(
+                      InfrastructureError.Unreachable(
+                        ServiceName,
+                        "the profile response id did not match the requested cluster"
+                      )
+                    )
+                  else
+                    // The tag the service sent, and only as a fallback the one derived from the body's own
+                    // version — the two always agree, and `theBodyVersionAndTheETagAgree` on the producing
+                    // side is what keeps them agreeing.
+                    Right(ProfileResult.Current(tag.getOrElse(ClusterProfileDto.etagOf(dto.version)), dto))
               )
           case status => Left(decodeErrorEnvelope(status, response.body))
         }

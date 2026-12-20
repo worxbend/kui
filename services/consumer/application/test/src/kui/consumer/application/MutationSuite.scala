@@ -820,4 +820,93 @@ final class MutationSuite extends KuiIOSuite {
       assert(entries(1).message.contains("...(truncated)"), entries(1).message)
     }
   }
+
+  test(
+    "reset plan with empty partitions and ToOffsets derives scope from explicit offsets even without commits"
+  ) {
+    val p0 = GroupFixtures.partition(0)
+    val p2 = GroupFixtures.partition(2)
+    val uncommittedGroup = GroupFixtures
+      .group(
+        id = group.value,
+        state = GroupState.Empty,
+        partitions = Nil
+      )
+      .copy(completeness = emptyGroup.completeness.withoutCommittedOffsets)
+    val twoPartitionWindow = OffsetWindow(
+      begin = Map(p0 -> Offset.unsafe(0L), p2 -> Offset.unsafe(10L)),
+      end = Map(p0 -> Offset.unsafe(100L), p2 -> Offset.unsafe(300L)),
+      committed = Map.empty,
+      atTimestamp = Map.empty,
+      leaderless = Set.empty
+    )
+
+    for {
+      rigged <- rig(uncommittedGroup)
+      (port, _, guard, _) = rigged
+      _ <- port.state.update(_.copy(window = Right(twoPartitionWindow)))
+      reset <- resetUseCase(port, guard, readOnly = false)
+      planned <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(GroupFixtures.Orders, Set.empty),
+        ResetSpec.ToOffsets(Map(p0 -> Offset.unsafe(50L), p2 -> Offset.unsafe(250L)))
+      )
+    } yield {
+      val resolved = planned.getOrElse(fail(s"expected ToOffsets plan, got $planned"))
+      assertEquals(resolved.plan.scope.partitions, Set(p0, p2))
+      assertEquals(
+        resolved.plan.offsets,
+        Map(p0 -> Offset.unsafe(50L), p2 -> Offset.unsafe(250L))
+      )
+    }
+  }
+
+  test("reset plan refuses foreign-topic scope and out-of-scope ToOffsets before querying offsetWindow") {
+    val foreign =
+      TopicPartition(kui.kernel.TopicName.unsafe("payments"), kui.kernel.PartitionId.unsafe(0))
+    val p0 = GroupFixtures.partition(0)
+    val p1 = GroupFixtures.partition(1)
+
+    for {
+      rigged <- rig(emptyGroup)
+      (port, _, guard, _) = rigged
+      windowCalls <- Ref.of[IO, Int](0)
+      spyPort = new GroupAdminPort[IO] {
+        def list(states: Set[GroupState]) = port.list(states)
+        def describe(ids: List[GroupId]) = port.describe(ids)
+        def exists(id: GroupId) = port.exists(id)
+        def offsetWindow(g: GroupId, s: ResetScope, at: Option[Instant]) =
+          windowCalls.update(_ + 1) *> port.offsetWindow(g, s, at)
+        def applyOffsets(g: GroupId, offsets: Map[TopicPartition, Offset]) = port.applyOffsets(g, offsets)
+        def deleteOffsets(g: GroupId, partitions: Set[TopicPartition]) = port.deleteOffsets(g, partitions)
+        def deleteGroup(id: GroupId) = port.deleteGroup(id)
+      }
+      reset <- resetUseCase(spyPort, guard, readOnly = false)
+      foreignScope <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(GroupFixtures.Orders, Set(p0, foreign)),
+        ResetSpec.ToEarliest
+      )
+      foreignOffsets <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(GroupFixtures.Orders, Set.empty),
+        ResetSpec.ToOffsets(Map(p0 -> Offset.unsafe(10L), foreign -> Offset.unsafe(5L)))
+      )
+      outOfScopeOffsets <- reset.plan(
+        ConsumerRig.Cluster,
+        group,
+        ResetScope(GroupFixtures.Orders, Set(p0)),
+        ResetSpec.ToOffsets(Map(p0 -> Offset.unsafe(10L), p1 -> Offset.unsafe(20L)))
+      )
+      called <- windowCalls.get
+    } yield {
+      assertEquals(foreignScope.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(foreignOffsets.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(outOfScopeOffsets.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(called, 0, "offsetWindow must not be queried for invalid scopes or out-of-scope targets")
+    }
+  }
 }

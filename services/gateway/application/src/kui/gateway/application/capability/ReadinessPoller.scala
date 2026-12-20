@@ -1,8 +1,7 @@
 package kui.gateway.application.capability
 
-import java.time.Instant
-
-import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Poll, Ref, Resource}
 import cats.effect.std.{Random, Semaphore, Supervisor}
@@ -82,18 +81,27 @@ object ReadinessPoller {
       supervisor: Supervisor[F],
       random: Random[F],
       interval: FiniteDuration
-  ): F[Unit] =
+  ): F[Unit] = {
+    val effectiveInterval = if interval > Duration.Zero then interval else Duration.Zero
+    val jitterBoundMillis = effectiveInterval.toMillis
+    val initialDelay: F[Unit] =
+      if jitterBoundMillis <= 0L then Async[F].unit
+      else
+        random
+          .betweenLong(0L, jitterBoundMillis)
+          .flatMap(offset =>
+            Async[F].sleep(FiniteDuration(offset, java.util.concurrent.TimeUnit.MILLISECONDS))
+          )
+
     supervisor
       .supervise(
         // Jitter. Eleven services polled on the same tick means eleven simultaneous requests every ten
         // seconds forever, which is a self-inflicted load spike with a period; spreading the first poll
         // across the interval turns it into a steady trickle.
-        random.betweenLong(0L, interval.toMillis).flatMap { offset =>
-          Async[F].sleep(FiniteDuration(offset, java.util.concurrent.TimeUnit.MILLISECONDS)) *>
-            poller.loop(interval)
-        }
+        initialDelay *> poller.loop(effectiveInterval)
       )
       .void
+  }
 
   private def pollerFor[F[_]: Async](
       client: ServiceClient[F],
@@ -103,7 +111,7 @@ object ReadinessPoller {
   ): F[ServicePoller[F]] =
     for {
       window <- Ref.of[F, LatencyWindow](LatencyWindow.empty())
-      lastWarn <- Ref.of[F, Option[Instant]](None)
+      lastWarn <- Ref.of[F, Option[FiniteDuration]](None)
       inFlight <- Semaphore[F](1)
       queued <- Ref.of[F, Option[Deferred[F, ProbeResult]]](None)
     } yield new ServicePoller[F](client, signals, interval, logger, window, lastWarn, inFlight, queued)
@@ -137,7 +145,7 @@ object ReadinessPoller {
       interval: FiniteDuration,
       logger: StructuredLogger[F],
       window: Ref[F, LatencyWindow],
-      lastWarn: Ref[F, Option[Instant]],
+      lastWarn: Ref[F, Option[FiniteDuration]],
       inFlight: Semaphore[F],
       queued: Ref[F, Option[Deferred[F, ProbeResult]]]
   ) {
@@ -148,8 +156,10 @@ object ReadinessPoller {
       * slower than the interval is polled once at a time instead of accumulating a backlog of calls that will
       * all time out together.
       */
-    def loop(every: FiniteDuration): F[Unit] =
-      (pollIfFree *> Async[F].sleep(every)).foreverM
+    def loop(every: FiniteDuration): F[Unit] = {
+      val sleepFor = if every > Duration.Zero then every else Duration.Zero
+      (pollIfFree.recoverWith { case NonFatal(_) => Async[F].unit } *> Async[F].sleep(sleepFor)).foreverM
+    }
 
     /** Waits for any poll in flight, then polls. Used by `probeNow`, whose caller is a person who just
       * pressed a button and is entitled to a fresh answer rather than a skipped tick.
@@ -214,7 +224,7 @@ object ReadinessPoller {
         case false => Async[F].unit
       }
 
-    private val budget: FiniteDuration = interval.min(MaxPollTimeout)
+    private val budget: FiniteDuration = interval.max(Duration.Zero).min(MaxPollTimeout)
 
     private def poll: F[Unit] =
       for {
@@ -393,21 +403,25 @@ object ReadinessPoller {
       readiness.left.toOption.orElse(capabilities.left.toOption).traverse_(rateLimitedWarn)
 
     private def rateLimitedWarn(error: KuiError): F[Unit] =
-      Clock[F].realTimeInstant.flatMap { now =>
+      Clock[F].monotonic.flatMap { now =>
         lastWarn
           .modify {
-            case Some(at) if now.toEpochMilli - at.toEpochMilli < WarnEvery.toMillis => (Some(at), false)
+            case Some(at) if now - at < WarnEvery => (Some(at), false)
             case _ => (Some(now), true)
           }
           .flatMap {
             case false => Async[F].unit
             case true =>
-              logger.warn(
-                Map(
-                  kui.observability.MetricNames.Attr.Service -> service.value,
-                  kui.observability.MetricNames.Attr.Reason -> error.code.wire
+              Async[F]
+                .defer(
+                  logger.warn(
+                    Map(
+                      kui.observability.MetricNames.Attr.Service -> service.value,
+                      kui.observability.MetricNames.Attr.Reason -> error.code.wire
+                    )
+                  )(s"the readiness poll of ${service.value} failed: ${error.message}")
                 )
-              )(s"the readiness poll of ${service.value} failed: ${error.message}")
+                .recover { case NonFatal(_) => () }
           }
       }
   }

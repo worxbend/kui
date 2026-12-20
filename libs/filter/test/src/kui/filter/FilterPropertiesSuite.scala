@@ -1,5 +1,7 @@
 package kui.filter
 
+import java.nio.charset.StandardCharsets
+
 import io.circe.Json
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
@@ -172,6 +174,25 @@ final class FilterPropertiesSuite extends KuiSuite {
       !CelEnvironment.withinContainerBudget(rendered, nonPositive) &&
       !CelEnvironment.withinContainerBudget(rendered, CelEnvironment.DefaultMaxJsonNodes, nonPositive) &&
       CelEnvironment.asDynamic(rendered, nonPositive).isEmpty
+    }
+  }
+
+  property("utf8ByteLength matches String.getBytes(UTF_8).length across ASCII, multibyte, and surrogates") {
+    val utfChunkGen: Gen[String] = Gen.oneOf(
+      Gen.asciiChar.map(_.toString),
+      Gen.choose(0x0080, 0x07ff).map(_.toChar.toString),
+      Gen.oneOf(Gen.choose(0x0800, 0xd7ff), Gen.choose(0xe000, 0xffff)).map(_.toChar.toString),
+      // Valid surrogate pair (4 UTF-8 bytes)
+      Gen.choose(0x10000, 0x10ffff).map(cp => new String(Character.toChars(cp))),
+      // Lone high surrogate and lone low surrogate (each replaced with 1-byte '?' by UTF-8 encoder)
+      Gen.choose(0xd800, 0xdbff).map(_.toChar.toString),
+      Gen.choose(0xdc00, 0xdfff).map(_.toChar.toString)
+    )
+    val mixedStringGen: Gen[String] =
+      Gen.chooseNum(0, 40).flatMap(n => Gen.listOfN(n, utfChunkGen).map(_.mkString))
+
+    forAll(mixedStringGen) { source =>
+      CelFilterEngine.utf8ByteLength(source) == source.getBytes(StandardCharsets.UTF_8).length
     }
   }
 }

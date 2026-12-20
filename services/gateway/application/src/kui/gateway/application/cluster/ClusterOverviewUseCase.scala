@@ -21,7 +21,7 @@ import kui.contracts.consumer.GroupSortField
 import kui.contracts.paging.PageDto
 import kui.contracts.topic.TopicRowDto
 import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals}
-import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.gateway.application.client.{CallContext, CapabilityReportingServiceClient, ServiceClient}
 import kui.gateway.contract.dto.{ClusterOverviewDto, ClusterOverviewRow, GroupTotalsDto, TopicTotalsDto}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{CorrelationId, PageRequest, PageSize, PositiveInt, SortOrder}
@@ -207,7 +207,9 @@ object ClusterOverviewUseCase {
         now: Instant
     ): F[Section[List[ClusterRowDto]]] =
       for {
-        _ <- signals.reportTransportFailure(clusters.service, error)
+        _ <- Async[F].unlessA(CapabilityReportingServiceClient.isReportingTo(clusters, signals))(
+          signals.reportTransportFailure(clusters.service, error)
+        )
         cached <- cache.get(principal)
         _ <- logger.warn(context ++ Map("reason" -> reasonOf(error).wire))(
           s"the cluster list could not be fetched: ${error.message}"
@@ -315,8 +317,10 @@ object ClusterOverviewUseCase {
           )(context)
           .flatMap {
             case Left(error) =>
-              signals
-                .reportTransportFailure(client.service, error)
+              Async[F]
+                .unlessA(CapabilityReportingServiceClient.isReportingTo(client, signals))(
+                  signals.reportTransportFailure(client.service, error)
+                )
                 .as(sectionOfError[TopicTotalsDto](error, now))
             // The topic service answers with its own `Section` inside a 200 when it is serving a stale or
             // failed snapshot, and that inner state is the truth about this cluster. It is carried through
@@ -370,8 +374,10 @@ object ClusterOverviewUseCase {
           )(context)
           .flatMap {
             case Left(error) =>
-              signals
-                .reportTransportFailure(client.service, error)
+              Async[F]
+                .unlessA(CapabilityReportingServiceClient.isReportingTo(client, signals))(
+                  signals.reportTransportFailure(client.service, error)
+                )
                 .as(sectionOfError[GroupTotalsDto](error, now))
             // The consumer service's own freshness is carried through rather than replaced with `now`.
             // These totals are computed from rows that service may already have marked as coming from

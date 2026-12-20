@@ -28,7 +28,7 @@ final class NameIndex private (names: Vector[String]) {
     * somebody actually asks for a fuzzy match.
     */
   private lazy val postingLists: Map[String, IArray[Int]] = {
-    val buckets = mutable.HashMap.empty[String, mutable.ArrayBuffer[Int]]
+    val buckets = mutable.HashMap.empty[String, NameIndex.PostingBucket]
 
     @tailrec
     def indexDoc(docIdx: Int): Unit =
@@ -42,10 +42,8 @@ final class NameIndex private (names: Vector[String]) {
             if pos > lastStart then ()
             else {
               val trigram = doc.substring(pos, pos + NameIndex.NGram)
-              val buf = buckets.getOrElseUpdate(trigram, new mutable.ArrayBuffer[Int](4))
-              if buf.isEmpty || buf.last != docIdx then {
-                val _ = buf.addOne(docIdx)
-              }
+              val bucket = buckets.getOrElseUpdate(trigram, new NameIndex.PostingBucket)
+              bucket.addDoc(docIdx)
               indexPos(pos + 1)
             }
 
@@ -56,8 +54,8 @@ final class NameIndex private (names: Vector[String]) {
 
     indexDoc(0)
     val result = Map.newBuilder[String, IArray[Int]]
-    buckets.foreach { (trigram, docs) =>
-      val _ = result.addOne(trigram -> IArray.from(docs))
+    buckets.foreach { (trigram, bucket) =>
+      val _ = result.addOne(trigram -> bucket.toIArray)
     }
     result.result()
   }
@@ -88,7 +86,16 @@ final class NameIndex private (names: Vector[String]) {
   def size: Int = names.size
 
   private def substringMatches(needle: String): List[String] =
-    folded.indices.iterator.filter(i => folded(i).contains(needle)).map(names).toList
+    if needle.isEmpty then names.toList
+    else {
+      @tailrec
+      def loop(index: Int, acc: List[String]): List[String] =
+        if index < 0 then acc
+        else if folded(index).contains(needle) then loop(index - 1, names(index) :: acc)
+        else loop(index - 1, acc)
+
+      loop(folded.length - 1, Nil)
+    }
 
   private def rankedMatches(needle: String): List[String] = {
     val wanted = NameIndex.trigramsOf(needle)
@@ -110,7 +117,7 @@ final class NameIndex private (names: Vector[String]) {
       // `(-overlap, buildOrder)` exactly and guarantees stable build-order tie breaking.
       val packed =
         if totalPostings >= (names.length >>> 3).toLong then packDense(lists)
-        else packSparse(lists)
+        else packSparse(lists, totalPostings.toInt)
       Arrays.sort(packed)
 
       @tailrec
@@ -132,38 +139,33 @@ final class NameIndex private (names: Vector[String]) {
 
   private def packDense(lists: Vector[IArray[Int]]): Array[Long] = {
     val counts = new Array[Int](names.length)
-    val matched = new mutable.ArrayBuffer[Int]()
+    val matched = new Array[Int](names.length)
 
     @tailrec
-    def scanLists(listIdx: Int): Unit =
-      if listIdx >= lists.length then ()
+    def scanDocs(docs: IArray[Int], pos: Int, matchedCount: Int): Int =
+      if pos >= docs.length then matchedCount
       else {
-        val docs = lists(listIdx)
-
-        @tailrec
-        def scanDocs(pos: Int): Unit =
-          if pos >= docs.length then ()
-          else {
-            val docIdx = docs(pos)
-            val prev = counts(docIdx)
-            if prev == 0 then {
-              val _ = matched.addOne(docIdx)
-            }
-            counts(docIdx) = prev + 1
-            scanDocs(pos + 1)
-          }
-
-        scanDocs(0)
-        scanLists(listIdx + 1)
+        val docIdx = docs(pos)
+        val prev = counts(docIdx)
+        counts(docIdx) = prev + 1
+        if prev == 0 then {
+          matched(matchedCount) = docIdx
+          scanDocs(docs, pos + 1, matchedCount + 1)
+        } else scanDocs(docs, pos + 1, matchedCount)
       }
 
-    scanLists(0)
+    @tailrec
+    def scanLists(listIdx: Int, matchedCount: Int): Int =
+      if listIdx >= lists.length then matchedCount
+      else scanLists(listIdx + 1, scanDocs(lists(listIdx), 0, matchedCount))
+
+    val totalMatched = scanLists(0, 0)
     val maxHits = lists.length
-    val packed = new Array[Long](matched.length)
+    val packed = new Array[Long](totalMatched)
 
     @tailrec
     def fill(pos: Int): Unit =
-      if pos >= matched.length then ()
+      if pos >= totalMatched then ()
       else {
         val docIdx = matched(pos)
         packed(pos) = ((maxHits - counts(docIdx)).toLong << 32) | docIdx.toLong
@@ -174,50 +176,73 @@ final class NameIndex private (names: Vector[String]) {
     packed
   }
 
-  private def packSparse(lists: Vector[IArray[Int]]): Array[Long] = {
-    val counts = mutable.HashMap.empty[Int, Int]
+  private def packSparse(lists: Vector[IArray[Int]], totalPostings: Int): Array[Long] =
+    if totalPostings == 0 then Array.emptyLongArray
+    else {
+      val allDocs = new Array[Int](totalPostings)
 
-    @tailrec
-    def scanLists(listIdx: Int): Unit =
-      if listIdx >= lists.length then ()
-      else {
-        val docs = lists(listIdx)
+      @tailrec
+      def copyDocs(docs: IArray[Int], pos: Int, dst: Int): Int =
+        if pos >= docs.length then dst
+        else {
+          allDocs(dst) = docs(pos)
+          copyDocs(docs, pos + 1, dst + 1)
+        }
 
-        @tailrec
-        def scanDocs(pos: Int): Unit =
-          if pos >= docs.length then ()
+      @tailrec
+      def copyLists(listIdx: Int, dst: Int): Unit =
+        if listIdx >= lists.length then ()
+        else copyLists(listIdx + 1, copyDocs(lists(listIdx), 0, dst))
+
+      copyLists(0, 0)
+      Arrays.sort(allDocs)
+
+      @tailrec
+      def countUnique(pos: Int, prev: Int, unique: Int): Int =
+        if pos >= totalPostings then unique
+        else {
+          val doc = allDocs(pos)
+          if doc == prev then countUnique(pos + 1, prev, unique)
+          else countUnique(pos + 1, doc, unique + 1)
+        }
+
+      val uniqueCount = countUnique(1, allDocs(0), 1)
+      val maxHits = lists.length
+      val packed = new Array[Long](uniqueCount)
+
+      @tailrec
+      def rle(pos: Int, currentDoc: Int, hits: Int, outIdx: Int): Unit =
+        if pos >= totalPostings then {
+          packed(outIdx) = ((maxHits - hits).toLong << 32) | currentDoc.toLong
+        } else {
+          val doc = allDocs(pos)
+          if doc == currentDoc then rle(pos + 1, currentDoc, hits + 1, outIdx)
           else {
-            val docIdx = docs(pos)
-            val _ = counts.put(docIdx, counts.getOrElse(docIdx, 0) + 1)
-            scanDocs(pos + 1)
+            packed(outIdx) = ((maxHits - hits).toLong << 32) | currentDoc.toLong
+            rle(pos + 1, doc, 1, outIdx + 1)
           }
+        }
 
-        scanDocs(0)
-        scanLists(listIdx + 1)
-      }
-
-    scanLists(0)
-    val maxHits = lists.length
-    val packed = new Array[Long](counts.size)
-    val iter = counts.iterator
-
-    @tailrec
-    def fill(pos: Int): Unit =
-      if !iter.hasNext then ()
-      else {
-        val entry = iter.next()
-        val docIdx = entry._1
-        val hits = entry._2
-        packed(pos) = ((maxHits - hits).toLong << 32) | docIdx.toLong
-        fill(pos + 1)
-      }
-
-    fill(0)
-    packed
-  }
+      rle(1, allDocs(0), 1, 0)
+      packed
+    }
 }
 
 object NameIndex {
+
+  /** Primitive-backed posting accumulator avoiding `Int` boxing while remaining `var`-free. */
+  final private class PostingBucket {
+    private val builder = new mutable.ArrayBuilder.ofInt
+    private val lastDoc = Array(-1)
+
+    def addDoc(docIdx: Int): Unit =
+      if lastDoc(0) != docIdx then {
+        lastDoc(0) = docIdx
+        val _ = builder.addOne(docIdx)
+      }
+
+    def toIArray: IArray[Int] = IArray.unsafeFromArray(builder.result())
+  }
 
   /** The trigram width.
     *
@@ -231,7 +256,10 @@ object NameIndex {
   /** Builds an index. The input order is the tie-break order of every later query, so pass the list in the
     * order the caller wants ties resolved — usually already sorted.
     */
-  def of(names: List[String]): NameIndex = new NameIndex(names.toVector)
+  def of(names: List[String]): NameIndex = fromVector(names.toVector)
+
+  /** Builds an index directly from a `Vector` without an intermediate `List` conversion. */
+  def fromVector(names: Vector[String]): NameIndex = new NameIndex(names)
 
   /** Lazily scans `items` for up to `limit` elements whose name matches `query` under [[SearchMode.Plain]].
     *

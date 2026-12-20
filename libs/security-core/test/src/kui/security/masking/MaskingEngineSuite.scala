@@ -799,4 +799,82 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     assertNotEquals(a, a.copy(topicValuesPattern = None))
     assert(!a.equals("not-a-masking-rule"))
   }
+
+  test("renderNoSpaces matches Circe Json.noSpaces for all ISO control chars and all JsonNumber variants") {
+    val allIsoControls = ((0x00 to 0x1f) ++ (0x7f to 0x9f)).map(_.toChar).mkString
+    val trickyStrings = List(
+      "",
+      "plain ascii",
+      allIsoControls,
+      "quote\"slash\\back\bform\fnew\ncar\rtab\tend",
+      "emoji 🎉🔒 and unicode café 日本語",
+      "\u0000mid\u001fend\u007fnext\u009f"
+    )
+    val trickyNumbers: List[Json] = List(
+      Json.fromInt(0),
+      Json.fromInt(Int.MinValue),
+      Json.fromInt(Int.MaxValue),
+      Json.fromLong(Long.MinValue),
+      Json.fromLong(Long.MaxValue),
+      Json.fromDoubleOrNull(0.0),
+      Json.fromDoubleOrNull(-0.0),
+      Json.fromDoubleOrNull(3.141592653589793),
+      Json.fromFloatOrNull(1.5f),
+      Json.fromBigDecimal(BigDecimal("12345678901234567890.000100")),
+      json("1.25e+10"),
+      json("-0.0")
+    )
+
+    val combined = Json.obj(
+      "strings" -> Json.fromValues(trickyStrings.map(Json.fromString)),
+      "keys" -> Json.fromFields(trickyStrings.zipWithIndex.map((s, i) => (s, Json.fromInt(i)))),
+      "numbers" -> Json.fromValues(trickyNumbers),
+      "nested" -> Json.obj(
+        "a" -> Json.obj("b" -> Json.arr(Json.Null, Json.True, Json.False)),
+        "c" -> Json.arr()
+      )
+    )
+
+    assertEquals(MaskingEngine.renderNoSpaces(combined), combined.noSpaces)
+    trickyStrings.foreach { s =>
+      val js = Json.fromString(s)
+      assertEquals(MaskingEngine.renderNoSpaces(js), js.noSpaces, clue = s.map(_.toInt).mkString(","))
+    }
+    trickyNumbers.foreach { n =>
+      assertEquals(MaskingEngine.renderNoSpaces(n), n.noSpaces, clue = n.toString)
+    }
+  }
+
+  test("walkObject preserves untouched siblings and field order across Remove, Replace, and Mask") {
+    val prefixBranch = json("""{"keep":1}""")
+    val suffixBranch = json("""{"tail":[1,2,3]}""")
+    val doc = Json.obj(
+      "first" -> prefixBranch,
+      "pin" -> Json.fromString("1234"),
+      "last" -> suffixBranch
+    )
+
+    val masked = MaskingEngine.maskJson(List(onField(stars, "pin")), topic, Target.Value, doc)
+    assertEquals(masked.asObject.map(_.keys.toList), Some(List("first", "pin", "last")))
+    assertEquals(masked.hcursor.get[String]("pin").toOption, Some("****"))
+    assert(masked.asObject.flatMap(_("first")).exists(_ eq prefixBranch))
+    assert(masked.asObject.flatMap(_("last")).exists(_ eq suffixBranch))
+
+    val replaced =
+      MaskingEngine.maskJson(List(onField(MaskingKind.Replace("X"), "pin")), topic, Target.Value, doc)
+    assertEquals(replaced.asObject.map(_.keys.toList), Some(List("first", "pin", "last")))
+    assertEquals(replaced.hcursor.get[String]("pin").toOption, Some("X"))
+    assert(replaced.asObject.flatMap(_("first")).exists(_ eq prefixBranch))
+    assert(replaced.asObject.flatMap(_("last")).exists(_ eq suffixBranch))
+
+    val removed = MaskingEngine.maskJson(List(onField(MaskingKind.Remove, "pin")), topic, Target.Value, doc)
+    assertEquals(removed.asObject.map(_.keys.toList), Some(List("first", "last")))
+    assert(removed.asObject.flatMap(_("first")).exists(_ eq prefixBranch))
+    assert(removed.asObject.flatMap(_("last")).exists(_ eq suffixBranch))
+
+    val primitiveArray = Json.arr(Json.fromInt(1), Json.fromString("a"), Json.True, Json.Null)
+    val unchangedPrimArr =
+      MaskingEngine.maskJson(List(onField(stars, "pin")), topic, Target.Value, primitiveArray)
+    assert(unchangedPrimArr eq primitiveArray)
+  }
 }

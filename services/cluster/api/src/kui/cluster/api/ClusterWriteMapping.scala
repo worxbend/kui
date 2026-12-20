@@ -1,9 +1,10 @@
 package kui.cluster.api
 
-import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.{Arrays, Base64, Locale}
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.{Failure, Success, Try}
 
 import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.syntax.all.*
@@ -33,19 +34,56 @@ object ClusterWriteMapping {
     */
   val MaxInlineStoreBytes: Int = 256 * 1024
 
+  /** Maximum number of custom Kafka client property overrides accepted in one write or probe request. */
+  val MaxPropertyEntries: Int = 64
+
+  /** Maximum length of one custom Kafka client property key. */
+  val MaxPropertyKeyLength: Int = 128
+
+  /** Maximum length of one custom Kafka client property value. */
+  val MaxPropertyValueLength: Int = 4096
+
   private val MaxInlineStoreRawChars: Int = MaxInlineStoreBytes * 2
 
-  private val ForbiddenPropertySuffixes: List[String] =
-    List(".class", ".classes", ".cmd", ".endpoint.url", ".location")
+  private val ForbiddenPropertySuffixes: List[String] = List(
+    ".class",
+    ".classes",
+    ".cmd",
+    ".endpoint.url",
+    ".location",
+    ".file",
+    ".path",
+    ".url",
+    ".uri",
+    ".dir",
+    ".directory",
+    ".serializer",
+    ".deserializer",
+    ".serde.inner",
+    ".serde.type",
+    ".strategy"
+  )
 
   private val ForbiddenPropertyNames: Set[String] = Set(
     "metric.reporters",
     "security.providers",
+    "config.providers",
+    "bootstrap.controllers",
     "ssl.provider",
+    "ssl.secure.random.implementation",
+    "ssl.protocol",
+    "ssl.enabled.protocols",
+    "ssl.cipher.suites",
+    "ssl.keystore.type",
+    "ssl.truststore.type",
     "ssl.keymanager.algorithm",
     "ssl.trustmanager.algorithm",
     "request.timeout.ms",
-    "default.api.timeout.ms"
+    "default.api.timeout.ms",
+    "delivery.timeout.ms",
+    "max.block.ms",
+    "socket.connection.setup.timeout.ms",
+    "socket.connection.setup.timeout.max.ms"
   )
 
   private val HostnameVerificationKey: String = "ssl.endpoint.identification.algorithm"
@@ -130,26 +168,78 @@ object ClusterWriteMapping {
       raw: Map[String, String],
       verifyHostname: Boolean
   ): ValidatedNel[FieldError, ClientProperties] = {
-    val errors = raw.toList.sortBy(_._1).flatMap { (key, value) =>
-      val normalized = key.trim.toLowerCase(Locale.ROOT)
-
-      if normalized.isEmpty then List(FieldError.of("properties", "property names must not be blank"))
-      else if isForbiddenPropertyKey(normalized) then
-        List(
-          FieldError.of(
-            "properties",
-            s"'$key' is not allowed as a client property override"
-          )
-        )
-      else if verifyHostname && matchesNamedKey(normalized, HostnameVerificationKey) && value.trim.isEmpty
-      then
-        List(
-          FieldError.of(
-            "properties",
-            s"'$key' cannot be blank when verifyHostname is true"
-          )
-        )
+    val countErrors =
+      if raw.size > MaxPropertyEntries then
+        List(FieldError.of("properties", s"at most $MaxPropertyEntries property overrides are allowed"))
       else Nil
+
+    val entryErrors = raw.toList.sortBy(_._1).flatMap { (key, value) =>
+      val keyHasControl = key.exists(isControl)
+      val valueHasControl = value.exists(isControl)
+      val keyTooLong = key.length > MaxPropertyKeyLength
+      val valueTooLong = value.length > MaxPropertyValueLength
+      val normalized = key.trim.toLowerCase(Locale.ROOT)
+      val keyLabel = safePropertyKeyLabel(key)
+
+      val structural =
+        (if keyHasControl then
+           List(FieldError.of("properties", "property names must not contain control characters"))
+         else Nil) ++
+          (if valueHasControl then
+             List(
+               FieldError.of(
+                 "properties",
+                 keyLabel.fold("property values must not contain control characters")(k =>
+                   s"value for '$k' must not contain control characters"
+                 )
+               )
+             )
+           else Nil) ++
+          (if keyTooLong then
+             List(
+               FieldError.of(
+                 "properties",
+                 s"property names must be at most $MaxPropertyKeyLength characters"
+               )
+             )
+           else Nil) ++
+          (if valueTooLong then
+             List(
+               FieldError.of(
+                 "properties",
+                 keyLabel.fold(
+                   s"property values must be at most $MaxPropertyValueLength characters"
+                 )(k => s"value for '$k' must be at most $MaxPropertyValueLength characters")
+               )
+             )
+           else Nil)
+
+      val semantic =
+        if normalized.isEmpty then
+          if keyHasControl then Nil
+          else List(FieldError.of("properties", "property names must not be blank"))
+        else if isForbiddenPropertyKey(normalized) then
+          List(
+            FieldError.of(
+              "properties",
+              keyLabel.fold("property override is not allowed")(k =>
+                s"'$k' is not allowed as a client property override"
+              )
+            )
+          )
+        else if verifyHostname && matchesNamedKey(normalized, HostnameVerificationKey) && value.trim.isEmpty
+        then
+          List(
+            FieldError.of(
+              "properties",
+              keyLabel.fold("hostname verification algorithm cannot be blank when verifyHostname is true")(
+                k => s"'$k' cannot be blank when verifyHostname is true"
+              )
+            )
+          )
+        else Nil
+
+      structural ++ semantic
     }
 
     val duplicateErrors = raw.keys.toList
@@ -162,11 +252,13 @@ object ClusterWriteMapping {
       .map(trimmed =>
         FieldError.of(
           "properties",
-          s"'$trimmed' is specified more than once after trimming whitespace"
+          safePropertyKeyLabel(trimmed).fold(
+            "a property name is specified more than once after trimming whitespace"
+          )(k => s"'$k' is specified more than once after trimming whitespace")
         )
       )
 
-    NonEmptyList.fromList(errors ++ duplicateErrors) match {
+    NonEmptyList.fromList(countErrors ++ entryErrors ++ duplicateErrors) match {
       case None =>
         val trimmed = raw.map((key, value) => key.trim -> value)
         Validated.validNel(ClientProperties.fromRaw(trimmed))
@@ -174,10 +266,20 @@ object ClusterWriteMapping {
     }
   }
 
+  private def safePropertyKeyLabel(key: String): Option[String] =
+    if key.exists(isControl) || key.length > MaxPropertyKeyLength then None
+    else Some(key)
+
   private def isForbiddenPropertyKey(normalized: String): Boolean =
     ForbiddenPropertySuffixes.exists(normalized.endsWith) ||
+      isConfigProviderKey(normalized) ||
       ForbiddenPropertyNames.exists(matchesNamedKey(normalized, _)) ||
       ClusterProfile.ReservedPropertyKeys.exists(matchesNamedKey(normalized, _))
+
+  private def isConfigProviderKey(normalized: String): Boolean =
+    normalized == "config.providers" ||
+      normalized.startsWith("config.providers.") ||
+      normalized.contains(".config.providers.")
 
   private def matchesNamedKey(normalized: String, target: String): Boolean =
     normalized == target || normalized.endsWith(s".$target")
@@ -354,14 +456,14 @@ object ClusterWriteMapping {
   private def tlsOf(request: ClusterSecurityWrite): ValidatedNel[FieldError, TlsConfig] = {
     val validatedTruststore =
       request.truststore.traverse(material =>
-        checkInlineStoreSize("security.truststore.base64", material).map(_ =>
+        validateInlineStore("security.truststore", material).map(_ =>
           TrustStoreRef(StoreSource.Inline(material.base64), material.password, StoreType.Jks)
         )
       )
 
     val validatedKeystore =
       request.keystore.traverse(material =>
-        checkInlineStoreSize("security.keystore.base64", material).map(_ =>
+        validateInlineStore("security.keystore", material).map(_ =>
           KeyStoreRef(StoreSource.Inline(material.base64), material.password, None, StoreType.Jks)
         )
       )
@@ -377,29 +479,67 @@ object ClusterWriteMapping {
     }
   }
 
-  private def checkInlineStoreSize(
-      field: String,
+  private def validateInlineStore(
+      fieldPrefix: String,
       material: StoreMaterialWrite
-  ): ValidatedNel[FieldError, Unit] = {
-    val raw = material.base64.value
-    val exceedsCap =
-      if raw.length > MaxInlineStoreRawChars then true
-      else {
-        val compact = raw.filterNot(_.isWhitespace)
-        val padding =
-          if compact.endsWith("==") then 2L
-          else if compact.endsWith("=") then 1L
-          else 0L
-        val estimatedBytes = math.max(0L, (compact.length.toLong * 3L) / 4L - padding)
-        estimatedBytes > MaxInlineStoreBytes.toLong
-      }
+  ): ValidatedNel[FieldError, Unit] =
+    (
+      validateInlineStoreBase64(s"$fieldPrefix.base64", material.base64),
+      validateOptionalStorePassword(s"$fieldPrefix.password", material.password)
+    ).mapN((_, _) => ())
 
-    if exceedsCap then
+  private def isAsciiWhitespace(c: Char): Boolean =
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000b' || c == '\f'
+
+  private def validateInlineStoreBase64(
+      field: String,
+      base64: Secret[String]
+  ): ValidatedNel[FieldError, Unit] = {
+    val raw = base64.value
+    if raw.length > MaxInlineStoreRawChars then
       Validated.invalidNel(
         FieldError.of(field, s"inline store exceeds maximum size of $MaxInlineStoreBytes bytes")
       )
-    else Validated.validNel(())
+    else {
+      val compact = raw.filterNot(isAsciiWhitespace)
+      if compact.isEmpty then Validated.invalidNel(FieldError.of(field, "must not be empty"))
+      else {
+        val decodedLength: Either[String, Int] =
+          Try(Base64.getDecoder.decode(compact)) match {
+            case Failure(_) => Left("must be valid base64")
+            case Success(bytes) =>
+              try Right(bytes.length)
+              finally Arrays.fill(bytes, 0.toByte)
+          }
+
+        decodedLength match {
+          case Left(reason) => Validated.invalidNel(FieldError.of(field, reason))
+          case Right(len) if len <= 0 => Validated.invalidNel(FieldError.of(field, "must not be empty"))
+          case Right(len) if len > MaxInlineStoreBytes =>
+            Validated.invalidNel(
+              FieldError.of(field, s"inline store exceeds maximum size of $MaxInlineStoreBytes bytes")
+            )
+          case Right(_) => Validated.validNel(())
+        }
+      }
+    }
   }
+
+  private def validateOptionalStorePassword(
+      field: String,
+      password: Option[Secret[String]]
+  ): ValidatedNel[FieldError, Unit] =
+    password match {
+      case None => Validated.validNel(())
+      case Some(secret) =>
+        val raw = secret.value
+        val restrictions =
+          (if raw.isEmpty then List("must not be empty") else Nil) ++
+            (if raw.exists(isControl) then List("must not contain control characters") else Nil)
+
+        if restrictions.isEmpty then Validated.validNel(())
+        else Validated.invalidNel(FieldError(Some(field), restrictions))
+    }
 
   /** The mechanisms a write may set. Deliberately the three KUI integration-tests against a real broker: the
     * vendor mechanisms are configuration-file only until something can exercise them end to end.

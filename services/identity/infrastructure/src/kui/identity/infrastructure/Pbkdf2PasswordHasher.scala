@@ -45,7 +45,9 @@ object Pbkdf2PasswordHasher {
   /** Default maximum concurrent PBKDF2 derivations permitted by [[bounded]]. */
   val DefaultMaxConcurrent: Int = 8
 
-  private val Algorithm: String = "PBKDF2WithHmacSHA256"
+  private[infrastructure] def jcaAlgorithm(algorithm: PasswordAlgorithm): String = algorithm match {
+    case PasswordAlgorithm.Pbkdf2HmacSha256 => "PBKDF2WithHmacSHA256"
+  }
 
   private val SaltBytes: Int = 16
 
@@ -63,7 +65,8 @@ object Pbkdf2PasswordHasher {
               val algorithm = PasswordAlgorithm.Current
               val salt = new Array[Byte](SaltBytes)
               random.nextBytes(salt)
-              val derived = derive(password.value, salt, algorithm.defaultIterations, algorithm.keyLengthBits)
+              val derived =
+                derive(algorithm, password.value, salt, algorithm.defaultIterations, algorithm.keyLengthBits)
 
               PasswordHash(
                 algorithm,
@@ -80,7 +83,8 @@ object Pbkdf2PasswordHasher {
                 .blocking {
                   val salt = decoder.decode(against.saltBase64)
                   val expected = decoder.decode(against.hashBase64)
-                  val derived = derive(password.value, salt, against.iterations, expected.length * 8)
+                  val derived =
+                    derive(against.algorithm, password.value, salt, against.iterations, expected.length * 8)
                   constantTimeEquals(derived, expected)
                 }
                 // A hash whose base64 will not decode is a corrupt configuration entry, not a wrong password,
@@ -107,13 +111,14 @@ object Pbkdf2PasswordHasher {
     }
 
   private def derive(
+      algorithm: PasswordAlgorithm,
       password: String,
       salt: Array[Byte],
       iterations: Int,
       keyLengthBits: Int
   ): Array[Byte] = {
     val spec = new PBEKeySpec(password.toCharArray, salt, iterations, keyLengthBits)
-    try SecretKeyFactory.getInstance(Algorithm).generateSecret(spec).getEncoded
+    try SecretKeyFactory.getInstance(jcaAlgorithm(algorithm)).generateSecret(spec).getEncoded
     finally spec.clearPassword()
   }
 

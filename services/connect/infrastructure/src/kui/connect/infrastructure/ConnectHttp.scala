@@ -254,9 +254,24 @@ final class ConnectHttp[F[_]: Async](
 
   private def isWorkerWideFailure(error: KuiError): Boolean =
     error match {
-      case _: InfrastructureError.AuthFailed => true
       case _: InfrastructureError.CircuitOpen => true
-      case _ => error.code == ErrorCode.ConnectRebalancing
+      case _ => isWorkerWideErrorCode(error.code)
+    }
+
+  private def isWorkerWideErrorCode(code: ErrorCode): Boolean =
+    code match {
+      case ErrorCode.UpstreamAuth | ErrorCode.ConnectRebalancing => true
+      case ErrorCode.ClusterNotFound | ErrorCode.TopicNotFound | ErrorCode.SchemaNotFound |
+          ErrorCode.Validation | ErrorCode.ReadOnly | ErrorCode.GroupNotFound | ErrorCode.GroupNotEmpty |
+          ErrorCode.InvalidState | ErrorCode.Timeout | ErrorCode.FilterCompile | ErrorCode.ConnectorOffsets |
+          ErrorCode.UpstreamKsql | ErrorCode.UpstreamUnusable | ErrorCode.UpstreamUnavailable |
+          ErrorCode.Unsupported | ErrorCode.Forbidden | ErrorCode.Unauthenticated |
+          ErrorCode.AuthRateLimited | ErrorCode.CursorExpired | ErrorCode.CursorInvalid |
+          ErrorCode.CursorTooLarge | ErrorCode.ConfigVersionConflict | ErrorCode.StoreUnavailable |
+          ErrorCode.StoreReplayTimeout | ErrorCode.StoreTopicIncompatible | ErrorCode.StoreEnvelope |
+          ErrorCode.StoreCrypto | ErrorCode.StoreNotConfigured | ErrorCode.SerdeUnavailable |
+          ErrorCode.RouteNotFound | ErrorCode.Internal =>
+        false
     }
 
   /** One connector, from whichever of the two documents the worker sent.

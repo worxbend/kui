@@ -152,7 +152,12 @@ object OffsetRangeDto {
         // success.
         checked <-
           if until.value < from.value then
-            Left(DecodingFailure(s"until (${until.value}) is before from (${from.value})", cursor.history))
+            Left(
+              DecodingFailure(
+                s"until (${until.value}) is before from (${from.value})",
+                cursor.downField("until").history
+              )
+            )
           else Right(OffsetRangeDto(partition, from, until))
       } yield checked,
     (dto: OffsetRangeDto) =>

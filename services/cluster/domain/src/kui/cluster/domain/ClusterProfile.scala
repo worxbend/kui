@@ -160,6 +160,17 @@ object ClusterProfile {
   val ReservedPropertyKeys: Set[String] =
     Set("bootstrap.servers", "client.id", "security.protocol", "sasl.mechanism", "sasl.jaas.config")
 
+  /** Reserved keys enforced across static YAML configuration, stored `__kui_config` records, and runtime
+    * writes, including dot-prefixed client/listener overrides (for example
+    * `producer.override.sasl.jaas.config` or `listener.name.*.sasl.jaas.config`) and KRaft
+    * `bootstrap.controllers`.
+    */
+  private val DomainReservedPropertyKeys: Set[String] =
+    ReservedPropertyKeys + "bootstrap.controllers"
+
+  private def isReservedPropertyKey(normalized: String): Boolean =
+    DomainReservedPropertyKeys.exists(target => normalized == target || normalized.endsWith(s".$target"))
+
   /** Builds a profile, accumulating **every** violation.
     *
     * Accumulation rather than fail-fast because the caller is either the startup configuration validator —
@@ -230,8 +241,16 @@ object ClusterProfile {
     val blank = properties.keys.filter(_.trim.isEmpty)
 
     val reserved = properties.keys
-      .filter(key => ReservedPropertyKeys.contains(key.trim.toLowerCase(java.util.Locale.ROOT)))
+      .filter(key => isReservedPropertyKey(key.trim.toLowerCase(java.util.Locale.ROOT)))
       .toList
+      .sorted
+
+    val duplicates = properties.keys.toList
+      .groupBy(_.trim)
+      .toList
+      .collect {
+        case (trimmed, keys) if trimmed.nonEmpty && keys.size > 1 => trimmed
+      }
       .sorted
 
     val blankCheck =
@@ -253,7 +272,21 @@ object ClusterProfile {
           )
         )
 
-    (blankCheck, reservedCheck).mapN((_, _) => properties)
+    val duplicateCheck =
+      if duplicates.isEmpty then Validated.validNel(())
+      else
+        Validated.invalid(
+          NonEmptyList.fromListUnsafe(
+            duplicates.map { trimmed =>
+              FieldError.of(
+                "properties",
+                s"'$trimmed' is specified more than once after trimming whitespace"
+              )
+            }
+          )
+        )
+
+    (blankCheck, reservedCheck, duplicateCheck).mapN((_, _, _) => properties)
   }
 
   private def validateAdmin(admin: AdminTuning): ValidatedNel[FieldError, AdminTuning] =

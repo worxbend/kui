@@ -1076,4 +1076,80 @@ final class CelFilterEngineSuite extends KuiIOSuite {
       .parSequence
       .map(results => assertEquals(results, List.fill(8)(Right(true))))
   }
+
+  test("oversized filterSource fails fast before hashing, cache access, or compilation") {
+    val limits = generous.copy(maxSourceBytes = 32)
+    // Multibyte UTF-8 source: 11 emoji = 22 UTF-16 chars (<= 32) but 44 UTF-8 bytes (> 32).
+    val oversizedMultibyte = s"'${"\uD83D\uDE00" * 11}' != ''"
+    val oversizedBytes = oversizedMultibyte.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+    assert(oversizedMultibyte.length <= 32 && oversizedBytes > 32)
+
+    val compileCalls = new AtomicInteger(0)
+    val cacheGetCalls = new AtomicInteger(0)
+    val cacheLoadCalls = new AtomicInteger(0)
+
+    val countingCompiler = interceptingCompiler { src =>
+      val _ = compileCalls.incrementAndGet()
+      CelEnvironment.compiler.compile(src)
+    }
+
+    for {
+      count <- counting
+      results <- BoundedCache
+        .makeEither[IO, String, KuiError, CelFilterEngine.PreparedProgram](
+          "filter.programs",
+          cluster,
+          limits.cacheSize,
+          Some(limits.cacheTtl),
+          CacheMetrics.noop[IO]
+        )
+        .use { cache =>
+          val observedCache =
+            new TypedBoundedCache[IO, String, KuiError, CelFilterEngine.PreparedProgram] {
+              def get(key: String): IO[Option[CelFilterEngine.PreparedProgram]] =
+                IO(cacheGetCalls.incrementAndGet()) *> cache.get(key)
+              def getOrLoad(key: String)(
+                  load: => IO[CelFilterEngine.PreparedProgram]
+              ): IO[CelFilterEngine.PreparedProgram] =
+                IO(cacheLoadCalls.incrementAndGet()) *> cache.getOrLoad(key)(load)
+              def getOrLoadEither(key: String)(
+                  load: => IO[Either[KuiError, CelFilterEngine.PreparedProgram]]
+              ): IO[Either[KuiError, CelFilterEngine.PreparedProgram]] =
+                IO(cacheLoadCalls.incrementAndGet()) *> cache.getOrLoadEither(key)(load)
+              def put(key: String, value: CelFilterEngine.PreparedProgram): IO[Unit] = cache.put(key, value)
+              def invalidate(key: String): IO[Unit] = cache.invalidate(key)
+              def invalidateAll: IO[Unit] = cache.invalidateAll
+              def stats: IO[CacheStats] = cache.stats
+            }
+
+          val port = CelFilterEngine.fromCache[IO](limits, count.metrics, observedCache, countingCompiler)
+          val unrelatedId = FilterId.of("record.partition == 0")
+          val matchingId = FilterId.of(oversizedMultibyte)
+          for {
+            reg <- port.register(oversizedMultibyte)
+            tested <- port.test(oversizedMultibyte, record)
+            predMismatchId <- port.predicate(unrelatedId, Some(oversizedMultibyte))
+            predMatchId <- port.predicate(matchingId, Some(oversizedMultibyte))
+          } yield (reg, tested, predMismatchId, predMatchId)
+        }
+      recorded <- count.calls.get
+    } yield {
+      val expectedError = ApplicationError.Invalid(
+        s"the filter is $oversizedBytes bytes and the limit is 32",
+        List(kui.kernel.error.FieldError.of("filterSource", "at most 32 bytes"))
+      )
+      assertEquals(results._1, Left(expectedError))
+      assertEquals(results._2, Left(expectedError))
+      assertEquals(results._3, Left(expectedError))
+      assertEquals(results._4, Left(expectedError))
+      assertEquals(compileCalls.get(), 0, "oversized source must not invoke compiler")
+      assertEquals(cacheGetCalls.get(), 0, "oversized source must not probe cache")
+      assertEquals(cacheLoadCalls.get(), 0, "oversized source must not enter cache lock/loader")
+      assertEquals(
+        recorded,
+        List("compiled" -> "failure", "compiled" -> "failure"),
+        "register and test must preserve compile-failure metrics on size rejection"
+      )
+    }
+  }
 }

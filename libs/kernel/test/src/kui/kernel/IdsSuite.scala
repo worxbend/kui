@@ -287,4 +287,26 @@ final class IdsSuite extends ScalaCheckSuite {
       }
     }
   }
+
+  test("ASCII identifier smart constructors reject trailing newlines and control characters") {
+    val withTrailingNewlines = List("abc\n", "abc\r\n", "a\nb", "a\tb", "a\u0000b")
+
+    withTrailingNewlines.foreach { bad =>
+      assert(ClusterId.from(bad).isLeft, s"ClusterId must reject '$bad'")
+      assert(ServiceId.from(bad).isLeft, s"ServiceId must reject '$bad'")
+      assert(TopicName.from(bad).isLeft, s"TopicName must reject '$bad'")
+      assert(CorrelationId.from(bad).isLeft, s"CorrelationId must reject '$bad'")
+      assert(SerdeName.from(bad).isLeft, s"SerdeName must reject '$bad'")
+    }
+
+    // Single- and two-character slug boundaries
+    List("a", "0", "a0", "9z", "a-0", "a" + ("-" * 62) + "z").foreach { ok =>
+      assertEquals(ClusterId.from(ok).map(_.value), Right(ok), clue = ok)
+      assertEquals(ServiceId.from(ok).map(_.value), Right(ok), clue = ok)
+    }
+    List("--", "-a", "a-", "a" + ("-" * 63) + "z").foreach { bad =>
+      assert(ClusterId.from(bad).isLeft, clue = bad)
+      assert(ServiceId.from(bad).isLeft, clue = bad)
+    }
+  }
 }

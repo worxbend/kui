@@ -11,10 +11,10 @@ import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{Snapshot, SnapshotCell}
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, TopicName}
 import kui.security.Principal
-import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
+import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 import kui.topic.domain.{ClusterProfiles, ClusterRef, TopicError, TopicMutation, TopicSnapshot}
@@ -58,20 +58,6 @@ final class MutationAuditSuite extends KuiIOSuite {
       def requestRefresh(id: ClusterId): IO[Boolean] = refreshes.update(_ :+ id).as(true)
     }
 
-  /** The suite's stand-in for `TopicErrors.toKui`, which the api module owns and rule A3 keeps out of here.
-    *
-    * The `Unreachable` arm is not decoration. Until it was added every error this fixture could produce was a
-    * 4xx, so the guard's `if wire.code.httpStatus < 500` was only ever asked about codes on one side of its
-    * own boundary — the shape of hole this wave's clue names: the fixture could not express the failing
-    * input. It mirrors `TopicErrors`: a non-retryable `Unreachable` is `KUI-UPSTREAM-UNAVAILABLE`, a 503.
-    */
-  private def toKui(error: TopicError): KuiError = error match {
-    case TopicError.NotFound(topic) =>
-      ApplicationError.NotFound("topic", topic.value, ErrorCode.TopicNotFound)
-    case TopicError.Unreachable(detail, _) => InfrastructureError.Unreachable("kafka", detail)
-    case other => ApplicationError.Refused(ErrorCode.InvalidState, other.toString)
-  }
-
   private case class Rig(
       guard: MutationGuard[IO],
       records: Ref[IO, List[MutationRecord]],
@@ -95,8 +81,7 @@ final class MutationAuditSuite extends KuiIOSuite {
         profiles(readOnly),
         snapshotsOverride.getOrElse(snapshots(refreshes)),
         sink,
-        logger,
-        toKui
+        logger
       )
     } yield Rig(guard, records, refreshes, logger)
 
@@ -181,7 +166,7 @@ final class MutationAuditSuite extends KuiIOSuite {
     for {
       refreshes <- Ref.of[IO, List[ClusterId]](Nil)
       guard = MutationGuard
-        .make[IO](profiles(readOnly = false), snapshots(refreshes), failingSink, logger, toKui)
+        .make[IO](profiles(readOnly = false), snapshots(refreshes), failingSink, logger)
       succeeded <- guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
         IO.pure(Right(42): Either[TopicError, Int])
       )
@@ -228,20 +213,44 @@ final class MutationAuditSuite extends KuiIOSuite {
       unreachable <- built.guard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
         IO.pure(Left(TopicError.Unreachable("no route to the broker", retryable = false)))
       )
+      timedOut <- built.guard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
+        IO.pure(Left(TopicError.Unreachable("request timed out", retryable = true)))
+      )
       rejected <- built.guard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
         IO.pure(Left(TopicError.Rejected("delete.topic.enable is false")))
+      )
+      forbidden <- built.guard.guard(Caller, cluster, TopicMutation.AlterConfig, orders.value)(
+        IO.pure(Left(TopicError.Forbidden("ALTER_CONFIGS denied")))
+      )
+      alreadyExists <- built.guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
+        IO.pure(Left(TopicError.AlreadyExists(orders)))
       )
       records <- built.records.get
       refreshed <- built.refreshes.get
     } yield {
-      assert(unreachable.isLeft, unreachable.toString)
-      assert(rejected.isLeft, rejected.toString)
+      assertEquals(unreachable, Left(InfrastructureError.Unreachable("kafka", "no route to the broker")))
+      assertEquals(timedOut, Left(InfrastructureError.Timeout("kafka: request timed out", 0L)))
+      assertEquals(
+        rejected,
+        Left(ApplicationError.Invalid("the cluster refused the change: delete.topic.enable is false", Nil))
+      )
+      assertEquals(forbidden, Left(ApplicationError.Forbidden("KUI is not authorized: ALTER_CONFIGS denied")))
+      assertEquals(
+        alreadyExists,
+        Left(ApplicationError.Conflict("topic 'orders.v1' already exists on this cluster"))
+      )
       assertEquals(
         records.map(_.outcome),
-        List(MutationOutcome.Failed, MutationOutcome.Refused),
-        clue = "an unreachable cluster and a cluster that answered no were recorded as the same thing"
+        List(
+          MutationOutcome.Failed,
+          MutationOutcome.Unknown,
+          MutationOutcome.Refused,
+          MutationOutcome.Refused,
+          MutationOutcome.Refused
+        ),
+        clue = "unreachable, timed-out, and refused mutations must record distinct audit outcomes"
       )
-      // Neither is a success, so neither asks for a re-scrape.
+      // None is a success, so none asks for a re-scrape.
       assertEquals(refreshed, Nil)
     }
   }
@@ -333,8 +342,7 @@ final class MutationAuditSuite extends KuiIOSuite {
         profiles(readOnly = false),
         failingSnapshots,
         sink,
-        new FailingStructuredLogger[IO](new IllegalStateException("log disk full")),
-        toKui
+        new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
       )
       result <- guard.guard(Caller, cluster, TopicMutation.Create, orders.value)(
         IO.pure(Right(7): Either[TopicError, Int])
@@ -359,8 +367,7 @@ final class MutationAuditSuite extends KuiIOSuite {
         profiles(readOnly = true),
         snapshots(refreshes),
         sink,
-        new FailingStructuredLogger[IO](new IllegalStateException("log disk full")),
-        toKui
+        new FailingStructuredLogger[IO](new IllegalStateException("log disk full"))
       )
       result <- guard.guard(Caller, cluster, TopicMutation.Delete, orders.value)(
         IO.raiseError[Either[TopicError, Unit]](new AssertionError("the operation must not run"))
@@ -409,8 +416,7 @@ final class MutationAuditSuite extends KuiIOSuite {
           profiles(readOnly = true),
           snapshots(refreshes),
           sink,
-          blockingLogger,
-          toKui
+          blockingLogger
         )
         running <- guard
           .guard(Caller, cluster, TopicMutation.Delete, orders.value)(
@@ -445,7 +451,7 @@ final class MutationAuditSuite extends KuiIOSuite {
       sink = new AuditSink[IO] {
         def record(entry: MutationRecord): IO[Unit] = records.update(_ :+ entry)
       }
-      guard = MutationGuard.make[IO](flippingProfiles, snapshots(refreshes), sink, logger, toKui)
+      guard = MutationGuard.make[IO](flippingProfiles, snapshots(refreshes), sink, logger)
       result <- guard.checkAndAuditWritable(Caller, cluster, TopicMutation.Delete, orders.value)(
         IO.raiseError(new AssertionError("fallback must not be called by MutationGuard.make"))
       )
@@ -456,5 +462,69 @@ final class MutationAuditSuite extends KuiIOSuite {
       assertEquals(result.left.map(_.code), Left(ErrorCode.ReadOnly))
       assertEquals(written.map(_.outcome), List(MutationOutcome.Refused))
     }
+  }
+
+  test("checkWritable distinguishes Writable, ReadOnly, and ClusterNotFound") {
+    val missing = ClusterId.unsafe("missing")
+    for {
+      writable <- MutationGuard.checkWritable(profiles(readOnly = false), cluster, TopicMutation.Create)
+      readOnly <- MutationGuard.checkWritable(profiles(readOnly = true), cluster, TopicMutation.Delete)
+      notFound <- MutationGuard.checkWritable(profiles(readOnly = false), missing, TopicMutation.AlterConfig)
+    } yield {
+      assertEquals(writable, Right(()))
+      assertEquals(readOnly.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assert(readOnly.left.exists(_.message.contains("Local")), readOnly.toString)
+      assertEquals(
+        notFound,
+        Left(ApplicationError.NotFound("cluster", missing.value, ErrorCode.ClusterNotFound))
+      )
+    }
+  }
+
+  test("a missing cluster is audited as Failed via guard and checkAndAuditWritable without running op") {
+    val missing = ClusterId.unsafe("missing")
+    for {
+      built <- rig(readOnly = false)
+      guardResult <- built.guard.guard(Caller, missing, TopicMutation.AlterConfig, orders.value)(
+        IO.raiseError[Either[TopicError, Unit]](new AssertionError("op must not run for unknown cluster"))
+      )
+      checkResult <- built.guard.checkAndAuditWritable(
+        Caller,
+        missing,
+        TopicMutation.IncreasePartitions,
+        orders.value
+      )(
+        IO.raiseError(new AssertionError("fallback must not be called by MutationGuard.make"))
+      )
+      records <- built.records.get
+      refreshed <- built.refreshes.get
+    } yield {
+      val expected = Left(ApplicationError.NotFound("cluster", missing.value, ErrorCode.ClusterNotFound))
+      assertEquals(guardResult, expected)
+      assertEquals(checkResult, expected)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Failed, MutationOutcome.Failed))
+      assertEquals(records.map(_.kind), List(MutationKind.AlterTopicConfig, MutationKind.IncreasePartitions))
+      assert(
+        records.forall(_.detail.get("reason").exists(_.contains(ErrorCode.ClusterNotFound.wire))),
+        records.toString
+      )
+      assertEquals(refreshed, Nil)
+    }
+  }
+
+  test("kindOf maps every TopicMutation exhaustively to its MutationKind") {
+    val expected: Map[TopicMutation, MutationKind] = Map(
+      TopicMutation.Create -> MutationKind.CreateTopic,
+      TopicMutation.AlterConfig -> MutationKind.AlterTopicConfig,
+      TopicMutation.IncreasePartitions -> MutationKind.IncreasePartitions,
+      TopicMutation.Delete -> MutationKind.DeleteTopic
+    )
+
+    assertEquals(expected.keySet, TopicMutation.values.toSet)
+    TopicMutation.values.foreach(mutation => assertEquals(MutationGuard.kindOf(mutation), expected(mutation)))
+    assertEquals(
+      TopicMutation.values.map(MutationGuard.kindOf).distinct.length,
+      TopicMutation.values.length
+    )
   }
 }

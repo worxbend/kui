@@ -1,10 +1,17 @@
 package kui.alerts.application
 
+import java.time.Instant
+
+import cats.Functor
+import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO}
+import fs2.Stream
 import munit.CatsEffectSuite
 
-import kui.alerts.domain.AlertRule
-import kui.kernel.error.ErrorCode
+import kui.alerts.domain.{AlertEvent, AlertEventId, AlertRule, AlertRuleState, Evaluation}
+import kui.kernel.ClusterId
+import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.security.Principal
 import kui.security.audit.{AuditPrincipal, MutationOutcome}
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -175,6 +182,109 @@ final class AcknowledgementSuite extends CatsEffectSuite {
       val renderedLogs = logEntries.map(_.message).mkString("\n")
       assert(renderedLogs.contains("IllegalStateException"), renderedLogs)
       assert(!renderedLogs.contains(sinkCanary), renderedLogs)
+    }
+  }
+
+  private def storeWithOpenCount(
+      delegate: FakeStore,
+      readOpenCount: IO[Either[KuiError, Int]]
+  ): AlertStore[IO] =
+    new AlertStore[IO] {
+      def feed(
+          id: ClusterId,
+          principal: Principal,
+          limit: Int,
+          markRead: Option[Instant]
+      ): IO[AlertFeed] = delegate.feed(id, principal, limit, markRead)
+
+      override def openCountResult(id: ClusterId)(using Functor[IO]): IO[Either[KuiError, Int]] =
+        readOpenCount
+
+      def acknowledge(
+          id: ClusterId,
+          event: AlertEventId,
+          at: Instant,
+          by: String
+      ): IO[Either[KuiError, AlertEvent]] = delegate.acknowledge(id, event, at, by)
+
+      def record(id: ClusterId, evaluation: Evaluation, at: Instant): IO[Unit] =
+        delegate.record(id, evaluation, at)
+
+      def ruleState(id: ClusterId): IO[AlertRuleState] = delegate.ruleState(id)
+
+      def changes: Stream[IO, ClusterId] = delegate.changes
+    }
+
+  test("a typed failure in post-commit openCountResult still records exactly one Succeeded audit record") {
+    val open = event(AlertRule.OfflinePartitions, "")
+    val readError: KuiError = InfrastructureError.Unreachable("alert-store", "read-back failed")
+
+    for {
+      backing <- FakeStore.create
+      _ <- backing.seed(cluster, List(open))
+      audit <- RecordingSink.create
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new Profiles, audit, logger)
+      alerts = AlertUseCases
+        .make[IO](new Profiles, storeWithOpenCount(backing, IO.pure(Left(readError))), guard)
+      result <- alerts.acknowledge(caller, cluster, open.id)
+      records <- audit.written.get
+      feedAfter <- backing.feed(cluster, caller, 10, None)
+    } yield {
+      assertEquals(result, Left(readError))
+      assertEquals(feedAfter.openCount, 0)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("a raised error in post-commit openCountResult still records exactly one Succeeded audit record") {
+    val open = event(AlertRule.OfflinePartitions, "")
+    val boom = new IllegalStateException("projection store read failed")
+
+    for {
+      backing <- FakeStore.create
+      _ <- backing.seed(cluster, List(open))
+      audit <- RecordingSink.create
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new Profiles, audit, logger)
+      alerts = AlertUseCases.make[IO](new Profiles, storeWithOpenCount(backing, IO.raiseError(boom)), guard)
+      result <- alerts.acknowledge(caller, cluster, open.id).attempt
+      records <- audit.written.get
+      feedAfter <- backing.feed(cluster, caller, 10, None)
+    } yield {
+      assert(result.left.exists(_ eq boom), s"expected original error, got $result")
+      assertEquals(feedAfter.openCount, 0)
+      assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("cancellation during post-commit openCountResult still records exactly one Succeeded audit record") {
+    val open = event(AlertRule.OfflinePartitions, "")
+
+    TestControl.executeEmbed {
+      for {
+        backing <- FakeStore.create
+        _ <- backing.seed(cluster, List(open))
+        audit <- RecordingSink.create
+        logger <- FakeStructuredLogger[IO]
+        readStarted <- Deferred[IO, Unit]
+        guard = MutationGuard.make[IO](new Profiles, audit, logger)
+        alerts = AlertUseCases.make[IO](
+          new Profiles,
+          storeWithOpenCount(backing, readStarted.complete(()) >> IO.never),
+          guard
+        )
+        fiber <- alerts.acknowledge(caller, cluster, open.id).start
+        _ <- readStarted.get
+        _ <- fiber.cancel
+        outcome <- fiber.join
+        records <- audit.written.get
+        feedAfter <- backing.feed(cluster, caller, 10, None)
+      } yield {
+        assert(outcome.isCanceled, s"expected canceled outcome, got $outcome")
+        assertEquals(feedAfter.openCount, 0)
+        assertEquals(records.map(_.outcome), List(MutationOutcome.Succeeded))
+      }
     }
   }
 }

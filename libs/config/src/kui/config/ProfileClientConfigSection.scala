@@ -28,7 +28,7 @@ private[config] object ProfileClientConfigSection {
     if layers.first(key).isEmpty then none[ProfileClientConfig].validNel
     else {
       val url = readPure(
-        field(key, "the cluster service's base URL, such as http://kui-cluster:8081", readUrl(policy)),
+        field(key, "the cluster service's base URL, such as http://kui-cluster:8081", readBaseUrl(policy)),
         layers
       )
       val pollInterval = readPure(

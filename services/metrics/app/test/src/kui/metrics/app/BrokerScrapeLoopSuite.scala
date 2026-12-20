@@ -7,6 +7,7 @@ import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.CacheMetrics
 import kui.config.*
@@ -17,7 +18,7 @@ import kui.metrics.application.{MetricsReading, MetricsUseCases}
 import kui.metrics.domain.{BrokerSample, ThroughputRange}
 import kui.metrics.infrastructure.*
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The collector, assembled the way `MetricsWiring` assembles it, asked the way the route asks it.
   *
@@ -229,7 +230,7 @@ final class BrokerScrapeLoopSuite extends KuiIOSuite {
   private def loop(
       scrape: BrokerScrape[IO],
       interval: FiniteDuration,
-      log: FakeStructuredLogger[IO]
+      log: StructuredLogger[IO]
   ): Resource[IO, Unit] =
     Resource
       .eval(buffer(step = 1.second))
@@ -333,6 +334,35 @@ final class BrokerScrapeLoopSuite extends KuiIOSuite {
           ),
           1
         )
+      }
+  }
+
+  test("a failing logger on failed or raising scrapes does not terminate the background loop") {
+    val interval = 30.seconds
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("log appender down"))
+
+    TestControl
+      .executeEmbed(
+        for {
+          attempts <- Ref.of[IO, Int](0)
+          succeeded <- Ref.of[IO, Int](0)
+          flaky: BrokerScrape[IO] = (at: Instant) =>
+            attempts.updateAndGet(_ + 1).flatMap {
+              case 1 => IO.pure(Left(InfrastructureError.Unreachable("metrics-exporter", "refused")))
+              case 2 => IO.raiseError(new RuntimeException("boom"))
+              case _ =>
+                succeeded
+                  .update(_ + 1)
+                  .as(Right(BrokerSample.empty(at).copy(bytesInPerSecond = Some(42.0))))
+            }
+          _ <- loop(flaky, interval, failingLogger).use(_ => IO.sleep(interval * 2 + 1.second))
+          totalAttempts <- attempts.get
+          totalSucceeded <- succeeded.get
+        } yield (totalAttempts, totalSucceeded)
+      )
+      .map { (totalAttempts, totalSucceeded) =>
+        assertEquals(totalAttempts, 3)
+        assertEquals(totalSucceeded, 1)
       }
   }
 }

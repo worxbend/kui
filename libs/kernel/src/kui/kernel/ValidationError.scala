@@ -1,7 +1,6 @@
 package kui.kernel
 
 import scala.annotation.tailrec
-import scala.util.matching.Regex
 
 /** Why a value was refused by a smart constructor.
   *
@@ -126,10 +125,58 @@ object ValidationError {
   */
 private[kernel] object Checks {
 
-  def matching(field: String, pattern: Regex, expected: String)(
+  def isAsciiLetter(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+  def isAsciiDigit(c: Char): Boolean =
+    c >= '0' && c <= '9'
+
+  def isLowerAsciiAlnum(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+
+  def isAsciiAlnum(c: Char): Boolean =
+    isAsciiLetter(c) || isAsciiDigit(c)
+
+  def isAsciiSlug(raw: String, maxLen: Int): Boolean = {
+    val len = raw.length
+    if len == 0 || len > maxLen then false
+    else if !isLowerAsciiAlnum(raw.charAt(0)) || !isLowerAsciiAlnum(raw.charAt(len - 1)) then false
+    else {
+      @tailrec
+      def loop(index: Int, end: Int): Boolean =
+        if index >= end then true
+        else {
+          val c = raw.charAt(index)
+          if isLowerAsciiAlnum(c) || c == '-' then loop(index + 1, end)
+          else false
+        }
+
+      loop(1, len - 1)
+    }
+  }
+
+  def asciiSlug(field: String, maxLen: Int, expected: String)(
       raw: String
   ): Either[ValidationError, String] =
-    if pattern.matches(raw) then Right(raw)
+    if isAsciiSlug(raw, maxLen) then Right(raw)
+    else Left(ValidationError.Format(field, expected, raw))
+
+  def allChars(raw: String, minLen: Int, maxLen: Int)(pred: Char => Boolean): Boolean = {
+    val len = raw.length
+    if len < minLen || len > maxLen then false
+    else allCharsFrom(raw, 0, len)(pred)
+  }
+
+  @tailrec
+  def allCharsFrom(raw: String, index: Int, end: Int)(pred: Char => Boolean): Boolean =
+    if index >= end then true
+    else if pred(raw.charAt(index)) then allCharsFrom(raw, index + 1, end)(pred)
+    else false
+
+  def matchingChars(field: String, minLen: Int, maxLen: Int, expected: String)(pred: Char => Boolean)(
+      raw: String
+  ): Either[ValidationError, String] =
+    if allChars(raw, minLen, maxLen)(pred) then Right(raw)
     else Left(ValidationError.Format(field, expected, raw))
 
   /** Non-empty and no longer than `max` characters: the rule almost every free-form Kafka name follows, where

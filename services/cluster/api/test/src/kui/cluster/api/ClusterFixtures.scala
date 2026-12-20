@@ -47,6 +47,11 @@ object ClusterFixtures {
     */
   val Canary: String = "kui-secret-canary"
 
+  /** Base64-valid canary used for inline keystore/truststore write fixtures where Base64 syntax is enforced.
+    */
+  val Base64Canary: String =
+    java.util.Base64.getEncoder.encodeToString(Canary.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+
   /** A profile whose every credential is the canary. Its *shape* — SASL_SSL, SCRAM-SHA-512, a truststore and
     * a keystore — is what a response may say; nothing else in it may reach the wire.
     */

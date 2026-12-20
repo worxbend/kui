@@ -5,7 +5,6 @@ import java.util.concurrent.TimeoutException as JavaTimeoutException
 
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
-import scala.jdk.OptionConverters.*
 
 import cats.effect.Async
 import cats.effect.syntax.all.*
@@ -17,8 +16,7 @@ import org.apache.kafka.common.errors.{
   ClusterAuthorizationException,
   InvalidRequestException,
   LogDirNotFoundException,
-  UnknownTopicOrPartitionException,
-  UnsupportedVersionException
+  UnknownTopicOrPartitionException
 }
 import org.typelevel.log4cats.Logger
 
@@ -329,25 +327,13 @@ object KafkaClusterAdmin {
           // `NullPointerException` on the first field read.
           KafkaFutures
             .fromNullableFuture(Async[F].delay(admin.describeMetadataQuorum().quorumInfo()))
-            .map(_.flatMap { quorum =>
-              // During a KRaft controller election Kafka reports `leaderId = -1` (no elected leader).
-              // Treat that transient state as absent quorum rather than wrapping `-1` into `BrokerId`,
-              // which violates `BrokerId`'s non-negative invariant and fails downstream domain validation.
-              BrokerId.from(quorum.leaderId).toOption.map { leaderId =>
-                QuorumInfo(
-                  leaderId = leaderId,
-                  leaderEpoch = quorum.leaderEpoch,
-                  highWatermark = quorum.highWatermark,
-                  voters = Option(quorum.voters).fold(Nil)(_.asScala.toList.flatMap(voter)),
-                  observers = Option(quorum.observers).fold(Nil)(_.asScala.toList.flatMap(voter))
-                )
-              }
-            })
+            .map(_.flatMap(AdminConversions.quorumInfo))
         }
         .attempt
         .flatMap {
           case Right(quorum) => Async[F].pure(Right(quorum))
-          // A ZooKeeper cluster, or a broker before 3.3: absence is the answer, not a failure.
+          // A ZooKeeper cluster, a broker before 3.3, or a managed service (e.g. MSK Serverless) that
+          // does not expose metadata quorum: absence is the answer, not a failure.
           case Left(failure) if isUnsupported(failure) => Async[F].pure(Right(None))
           // KUI may not ask, so KUI does not know. Dimming a page for a missing ACL on an optional
           // panel is worse than an empty panel.
@@ -362,17 +348,6 @@ object KafkaClusterAdmin {
               Left(KafkaErrorMapper.map("describeMetadataQuorum", failure, apiTimeout(connection)))
             )
         }
-
-    private def voter(raw: org.apache.kafka.clients.admin.QuorumInfo.ReplicaState): Option[QuorumVoter] =
-      BrokerId.from(raw.replicaId).toOption.map { replicaId =>
-        QuorumVoter(
-          replicaId = replicaId,
-          logEndOffset = raw.logEndOffset,
-          // `-1` is the sentinel for "never fetched", and it renders as a date in 1970.
-          lastFetchTimestamp = raw.lastFetchTimestamp.toScala.filter(_ >= 0L),
-          lastCaughtUpTimestamp = raw.lastCaughtUpTimestamp.toScala.filter(_ >= 0L)
-        )
-      }
 
     // ---------------------------------------------------------------- capabilities
 
@@ -477,10 +452,7 @@ object KafkaClusterAdmin {
       connection.admin.apiTimeout.toMillis
 
     private def isUnsupported(failure: Throwable): Boolean =
-      KafkaFutures.unwrap(failure) match {
-        case _: UnsupportedVersionException => true
-        case _ => false
-      }
+      KafkaErrorMapper.isUnsupportedRpc(failure)
 
     private def isClusterAuthorization(failure: Throwable): Boolean =
       KafkaFutures.unwrap(failure) match {

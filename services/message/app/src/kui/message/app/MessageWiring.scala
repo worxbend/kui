@@ -43,7 +43,14 @@ import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
 import kui.security.PrincipalCodec
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.serde.{ClusterSerdes, SerdeFactory, SerdeMetrics, SerdeProfile}
+import kui.serde.{
+  ClusterSerdes,
+  SerdeFactory,
+  SerdeMetrics,
+  SerdeProfile,
+  SerdeRegistry,
+  SerdeRegistryMetrics
+}
 
 /** Everything the message service needs in order to be served, with no listener started.
   *
@@ -245,7 +252,8 @@ object MessageWiring {
       configured = ConfiguredClusterProfiles.of[F](clusters)
       profiles = liveClusterProfiles[F](configured, clusterStateOf)
       cacheMetrics <- Resource.eval(CacheMetrics.otel4s[F](meter))
-      serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics)
+      registryMetrics <- Resource.eval(SerdeRegistryMetrics.otel4s[F](meter))
+      serdes <- serdesFor[F](clusters, policy, telemetry, logger, cacheMetrics, registryMetrics)
       signingKey <- Resource.eval(cursorKeyFor[F](cursorKey, logger))
       // One CEL engine per cluster (MS-007). It is a `Resource` because it owns a bounded, TTL'd cache of
       // compiled programs, and it is built here rather than on the first filtered browse because CEL's
@@ -559,32 +567,41 @@ object MessageWiring {
       logger: StructuredLogger[F],
       metrics: CacheMetrics[F]
   ): Resource[F, Map[ClusterId, ClusterSerdes[F]]] =
-    for {
-      _ <- Resource.eval(clusters.traverse_(describe[F](_, logger)))
-      built <- clusters.parTraverse(cluster =>
-        clusterSerdesFor[F](cluster, policy, telemetry, logger, metrics).map(cluster.id -> _)
-      )
-    } yield built.toMap
+    Resource
+      .eval(telemetry.meter(Instrumentation).flatMap(SerdeRegistryMetrics.otel4s[F]))
+      .flatMap(serdesFor[F](clusters, policy, telemetry, logger, metrics, _))
 
-  private def clusterSerdesFor[F[_]: Async](
-      cluster: ClusterConfig,
+  private[app] def serdesFor[F[_]: Async](
+      clusters: List[ClusterConfig],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       logger: StructuredLogger[F],
-      metrics: CacheMetrics[F]
-  ): Resource[F, ClusterSerdes[F]] =
+      metrics: CacheMetrics[F],
+      registryMetrics: SerdeRegistryMetrics[F]
+  ): Resource[F, Map[ClusterId, ClusterSerdes[F]]] = {
+    val clustersById = clusters.iterator.map(cluster => cluster.id -> cluster).toMap
+    val registry = SerdeRegistry.dynamic[F](
+      factoriesFor = profile =>
+        clustersById.get(profile.cluster) match {
+          case Some(cluster) => factoriesFor[F](cluster, policy, telemetry, logger, metrics)
+          case None => Resource.pure[F, List[SerdeFactory[F]]](Nil)
+        },
+      metrics = registryMetrics,
+      log = Some(logger)
+    )
     for {
-      factories <- factoriesFor[F](cluster, policy, telemetry, logger, metrics)
-      serdes <- ClusterSerdes.resource[F](
-        SerdeProfile(
+      _ <- Resource.eval(clusters.traverse_(describe[F](_, logger)))
+      built <- clusters.parTraverse { cluster =>
+        val profile = SerdeProfile(
           cluster.id,
           ProfileVersion,
           ClusterSerdeFactories.rules(cluster),
           Map.empty[String, String]
-        ),
-        factories
-      )
-    } yield serdes
+        )
+        registry.forCluster(profile).map(cluster.id -> _)
+      }
+    } yield built.toMap
+  }
 
   /** One dedicated HTTP connection pool for this cluster's registry, or none at all when absent.
     *

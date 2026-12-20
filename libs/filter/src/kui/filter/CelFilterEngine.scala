@@ -207,6 +207,42 @@ object CelFilterEngine {
         )
       )
 
+  /** Computes the exact UTF-8 encoded byte length of `source` (matching `source.getBytes(UTF_8).length`)
+    * without allocating an intermediate `Array[Byte]`.
+    */
+  private[filter] def utf8ByteLength(source: String): Int = {
+    val len = source.length
+
+    @annotation.tailrec
+    def loop(index: Int, total: Long): Long =
+      if index >= len then total
+      else {
+        val c = source.charAt(index)
+        if c < 0x80 then loop(index + 1, total + 1L)
+        else if c < 0x800 then loop(index + 1, total + 2L)
+        else if Character.isHighSurrogate(c) then
+          if index + 1 < len && Character.isLowSurrogate(source.charAt(index + 1)) then
+            loop(index + 2, total + 4L)
+          else loop(index + 1, total + 1L)
+        else if Character.isLowSurrogate(c) then loop(index + 1, total + 1L)
+        else loop(index + 1, total + 3L)
+      }
+
+    math.min(loop(0, 0L), Int.MaxValue.toLong).toInt
+  }
+
+  private[filter] def checkSourceSize(limits: FilterLimits, source: String): Either[KuiError, Unit] = {
+    val bytes = utf8ByteLength(source)
+    if bytes > limits.maxSourceBytes then
+      Left(
+        ApplicationError.Invalid(
+          s"the filter is $bytes bytes and the limit is ${limits.maxSourceBytes}",
+          List(FieldError.of("filterSource", s"at most ${limits.maxSourceBytes} bytes"))
+        )
+      )
+    else Right(())
+  }
+
   /** Compilation, as a pure function, so that the size and complexity rules are testable without an effect.
     *
     * The order matters. Size is checked **before** parsing, because parsing a megabyte of text to discover it
@@ -218,16 +254,8 @@ object CelFilterEngine {
       compiler: dev.cel.compiler.CelCompiler,
       limits: FilterLimits,
       source: String
-  ): Either[KuiError, CelAbstractSyntaxTree] = {
-    val bytes = source.getBytes(StandardCharsets.UTF_8).length
-    if bytes > limits.maxSourceBytes then
-      Left(
-        ApplicationError.Invalid(
-          s"the filter is $bytes bytes and the limit is ${limits.maxSourceBytes}",
-          List(FieldError.of("filterSource", s"at most ${limits.maxSourceBytes} bytes"))
-        )
-      )
-    else
+  ): Either[KuiError, CelAbstractSyntaxTree] =
+    checkSourceSize(limits, source).flatMap { _ =>
       validated(compiler, source).flatMap { ast =>
         catchCompile(CelNavigableAst.fromAst(ast).getRoot.allNodes().count()).flatMap { nodes =>
           if nodes > limits.maxAstNodes then
@@ -240,7 +268,7 @@ object CelFilterEngine {
           else Right(ast)
         }
       }
-  }
+    }
 
   /** CEL's own compile errors, turned into `KUI-FILTER-COMPILE` with the position kept.
     *
@@ -299,24 +327,36 @@ object CelFilterEngine {
   ) extends MessageFilterPort[F] {
 
     def register(source: String): F[Either[KuiError, FilterId]] =
-      compiled(source).map(_.map(_ => FilterId.of(source)))
+      checkSourceSize(limits, source) match {
+        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
+        case Right(()) =>
+          val id = FilterId.of(source)
+          compiledChecked(id.value, source).map(_.as(id))
+      }
 
     def predicate(id: FilterId, source: Option[String]): F[Either[KuiError, MessagePredicate[F]]] =
       source match {
-        case Some(text) if FilterId.of(text) != id =>
-          // Check this before consulting the cache. Otherwise a source/id mismatch is rejected on a cold
-          // replica but silently accepted on a warm one, so the same request runs different filters based
-          // only on which pod receives it.
-          Sync[F].pure(
-            Left(
-              ApplicationError.Invalid(
-                "the filter source does not match the filter id it was sent with",
-                List(FieldError.of("filterId", "must be sha256(filterSource) truncated to 16 characters"))
-              )
-            )
-          )
         case Some(text) =>
-          compiled(text).map(_.map(program))
+          checkSourceSize(limits, text) match {
+            case Left(error) => Sync[F].pure(Left(error))
+            case Right(()) =>
+              val computed = FilterId.of(text)
+              if computed != id then
+                // Check this before consulting the cache. Otherwise a source/id mismatch is rejected on a
+                // cold replica but silently accepted on a warm one, so the same request runs different
+                // filters based only on which pod receives it.
+                Sync[F].pure(
+                  Left(
+                    ApplicationError.Invalid(
+                      "the filter source does not match the filter id it was sent with",
+                      List(
+                        FieldError.of("filterId", "must be sha256(filterSource) truncated to 16 characters")
+                      )
+                    )
+                  )
+                )
+              else compiledChecked(computed.value, text).map(_.map(program))
+          }
         case None =>
           cache.get(id.value).map {
             case Some(cached) => Right(program(cached))
@@ -337,11 +377,17 @@ object CelFilterEngine {
           }
       }
 
-    /** The prepared program for a source, single-flight compiled through `TypedBoundedCache.getOrLoadEither`
-      * on a cold miss, with 64-bit `FilterId` collision verification.
+    /** The prepared program for a source, enforcing `maxSourceBytes` before hashing or locking the cache,
+      * then single-flight compiling through `TypedBoundedCache.getOrLoadEither` on a cold miss with 64-bit
+      * `FilterId` collision verification.
       */
-    private def compiled(source: String): F[Either[KuiError, PreparedProgram]] = {
-      val key = FilterId.of(source).value
+    private def compiled(source: String): F[Either[KuiError, PreparedProgram]] =
+      checkSourceSize(limits, source) match {
+        case Left(error) => metrics.compiled("failure").attempt.void.as(Left(error))
+        case Right(()) => compiledChecked(FilterId.of(source).value, source)
+      }
+
+    private def compiledChecked(key: String, source: String): F[Either[KuiError, PreparedProgram]] =
       cache.getOrLoadEither(key)(runPrepare(source)).flatMap {
         case Left(error) => Async[F].pure(Left(error))
         case Right(cached) if cached.source == source => Async[F].pure(Right(cached))
@@ -349,7 +395,6 @@ object CelFilterEngine {
           // Rare 64-bit `FilterId` collision: recompile and overwrite with the requested source.
           compileAndPut(key, source)
       }
-    }
 
     private def runPrepare(source: String): F[Either[KuiError, PreparedProgram]] =
       Sync[F].interruptible(prepare(compiler, runtime, limits, source)).flatTap {

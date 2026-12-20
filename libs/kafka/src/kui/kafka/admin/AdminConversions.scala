@@ -226,6 +226,41 @@ object AdminConversions {
           .toList
       )
       .sortBy(_.path)
+
+  // ------------------------------------------------------------------ KRaft metadata quorum
+
+  /** Converts a KRaft `QuorumInfo` into KUI's model.
+    *
+    * During a KRaft controller election Kafka reports `leaderId = -1` (no elected leader). Treat that
+    * transient state (and `null`) as absent quorum rather than wrapping a negative id into `BrokerId`, which
+    * violates `BrokerId`'s non-negative invariant and fails downstream domain validation.
+    */
+  def quorumInfo(raw: jadmin.QuorumInfo | Null): Option[QuorumInfo] =
+    Option(raw).flatMap { quorum =>
+      BrokerId.from(quorum.leaderId).toOption.map { leaderId =>
+        QuorumInfo(
+          leaderId = leaderId,
+          leaderEpoch = quorum.leaderEpoch,
+          highWatermark = quorum.highWatermark,
+          voters = Option(quorum.voters).fold(Nil)(_.asScala.toList.flatMap(quorumVoter)),
+          observers = Option(quorum.observers).fold(Nil)(_.asScala.toList.flatMap(quorumVoter))
+        )
+      }
+    }
+
+  def quorumVoter(raw: jadmin.QuorumInfo.ReplicaState | Null): Option[QuorumVoter] =
+    Option(raw).flatMap { state =>
+      BrokerId.from(state.replicaId).toOption.map { replicaId =>
+        QuorumVoter(
+          replicaId = replicaId,
+          logEndOffset = state.logEndOffset,
+          // `-1` is the sentinel for "never fetched", and it renders as a date in 1970.
+          lastFetchTimestamp = Option(state.lastFetchTimestamp).flatMap(_.toScala).filter(_ >= 0L),
+          lastCaughtUpTimestamp = Option(state.lastCaughtUpTimestamp).flatMap(_.toScala).filter(_ >= 0L)
+        )
+      }
+    }
+
   // ------------------------------------------------------------------ consumer groups
 
   /** The only place in KUI that reads a Kafka group-state value.

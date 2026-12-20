@@ -807,4 +807,169 @@ final class AdminClientPoolSuite extends KuiIOSuite {
   test("closeAll abandons pending calls and waits for an in-flight evict release to finish") {
     closeAllWaitsForInFlightRelease(_.evict(id))
   }
+
+  // ------------------------------------------------------------ connection fingerprinting
+
+  test("changing bootstrapServers, security, overrides, or timeouts atomically replaces the pooled client") {
+    val withNewBootstrap = plaintext.copy(bootstrapServers = BootstrapServers.unsafe("broker2:9092"))
+    val withSasl = withNewBootstrap.copy(
+      security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslPlaintext,
+        SaslMechanism.Plain("alice", Secret("pw-1")),
+        None
+      )
+    )
+    val withRotatedPassword = withNewBootstrap.copy(
+      security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslPlaintext,
+        SaslMechanism.Plain("alice", Secret("pw-2")),
+        None
+      )
+    )
+    val withOverride = withRotatedPassword.copy(
+      overrides = ClientProperties.fromRaw(Map("connections.max.idle.ms" -> "120000"))
+    )
+    val withRequestTimeout = withOverride.copy(
+      admin = withOverride.admin.copy(requestTimeout = 15.seconds)
+    )
+    val withApiTimeout = withRequestTimeout.copy(
+      admin = withRequestTimeout.admin.copy(apiTimeout = 45.seconds)
+    )
+
+    for {
+      t <- tracker
+      _ <- poolOf(t, AdminMetrics.noop[IO]).use { pool =>
+        for {
+          _ <- pool.run(plaintext, "describeCluster")(succeed)
+          _ <- pool.run(withNewBootstrap, "describeCluster")(succeed)
+          _ <- pool.run(withSasl, "describeCluster")(succeed)
+          _ <- pool.run(withRotatedPassword, "describeCluster")(succeed)
+          _ <- pool.run(withOverride, "describeCluster")(succeed)
+          _ <- pool.run(withRequestTimeout, "describeCluster")(succeed)
+          _ <- pool.run(withApiTimeout, "describeCluster")(succeed)
+          createdWhileOpen <- t.created.get
+          closedWhileOpen <- t.closed.get
+        } yield {
+          assertEquals(createdWhileOpen, 7)
+          assertEquals(closedWhileOpen, 6, "every replaced client must be closed before caching the new one")
+        }
+      }
+      closedAfterPool <- t.closed.get
+      seen <- t.properties.get
+    } yield {
+      assertEquals(closedAfterPool, 7)
+      assertEquals(seen.headOption.flatMap(_.get("bootstrap.servers")), Some("broker:9092"))
+      assertEquals(seen(1).get("bootstrap.servers"), Some("broker2:9092"))
+      assertEquals(seen(4).get("connections.max.idle.ms"), Some("120000"))
+      assertEquals(seen(5).get(AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG), Some("15000"))
+      assertEquals(seen(6).get(AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG), Some("45000"))
+    }
+  }
+
+  test("changing only chunk sizes, parallelism, or refresh intervals retains the pooled client") {
+    val tuned = plaintext.copy(
+      admin = plaintext.admin.copy(
+        topicChunkSize = 50,
+        partitionChunkSize = 75,
+        groupChunkSize = 10,
+        parallelism = 2,
+        metadataRefresh = 10.seconds,
+        capabilityRefresh = 10.minutes
+      )
+    )
+
+    for {
+      t <- tracker
+      _ <- poolOf(t, AdminMetrics.noop[IO]).use { pool =>
+        pool.run(plaintext, "describeCluster")(succeed) >>
+          pool.run(tuned, "describeCluster")(succeed)
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assertEquals(created, 1, "non-client AdminTuning changes must reuse the pooled Admin client")
+      assertEquals(closed, 1)
+    }
+  }
+
+  test("replacing a keystore-backed connection closes the old client and wipes its materialized keystore") {
+    for {
+      t <- tracker
+      oldLocation <- poolOf(t, AdminMetrics.noop[IO]).use { pool =>
+        for {
+          _ <- pool.run(withKeystore, "describeCluster")(succeed)
+          seen <- t.properties.get
+          path = seen.headOption
+            .flatMap(_.get("ssl.truststore.location"))
+            .getOrElse(fail("no truststore was materialized"))
+          _ <- IO(assert(JFiles.exists(JPath.of(path)), s"$path was never written"))
+          _ <- pool.run(plaintext, "describeCluster")(succeed)
+          closedAfterSwap <- t.closed.get
+          existsAfterSwap <- IO(JFiles.exists(JPath.of(path)))
+        } yield {
+          assertEquals(closedAfterSwap, 1)
+          assert(!existsAfterSwap, s"$path outlived the replaced client")
+          path
+        }
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assertEquals(created, 2)
+      assertEquals(closed, 2)
+      assert(!JFiles.exists(JPath.of(oldLocation)))
+    }
+  }
+
+  test("concurrent callers observing a connection change replace the stale client exactly once") {
+    val updated = plaintext.copy(bootstrapServers = BootstrapServers.unsafe("broker-next:9092"))
+
+    for {
+      t <- tracker
+      _ <- poolOf(t, AdminMetrics.noop[IO]).use { pool =>
+        pool.run(plaintext, "describeCluster")(succeed) >>
+          List.fill(10)(pool.run(updated, "describeCluster")(succeed)).parSequence.void
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assertEquals(created, 2, "concurrent callers must coalesce onto one replacement client")
+      assertEquals(closed, 2)
+    }
+  }
+
+  test("a failed replacement evicts the stale client and does not fall back to outdated credentials") {
+    val invalidReplacement = plaintext.copy(
+      security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.AwsMskIam(None, None, None),
+        None
+      )
+    )
+
+    for {
+      t <- tracker
+      outcome <- poolOf(t, AdminMetrics.noop[IO]).use { pool =>
+        for {
+          _ <- pool.run(plaintext, "describeCluster")(succeed)
+          failed <- pool.run(invalidReplacement, "describeCluster")(succeed).attempt
+          closedAfterFailure <- t.closed.get
+          _ <- pool.run(plaintext, "describeCluster")(succeed)
+        } yield (failed, closedAfterFailure)
+      }
+      created <- t.created.get
+      closed <- t.closed.get
+    } yield {
+      assert(
+        outcome._1.left.toOption.exists {
+          case KafkaClientConfigurationFailure(_) => true
+          case _ => false
+        },
+        outcome._1.toString
+      )
+      assertEquals(outcome._2, 1, "stale client must be closed before attempting replacement")
+      assertEquals(created, 2, "subsequent call must build fresh client rather than reusing stale one")
+      assertEquals(closed, 2)
+    }
+  }
 }

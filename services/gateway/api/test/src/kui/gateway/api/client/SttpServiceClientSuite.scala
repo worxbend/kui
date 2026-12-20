@@ -1235,4 +1235,187 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       assert(sent(2).uri.contains("pageSize=25"), sent(2).uri)
     }
   }
+
+  test(
+    "streamBytes translates local transport pool, shutdown, and policy refusals into local UpstreamRejections"
+  ) {
+    import kui.contracts.capability.{CapabilityKey, CapabilityState}
+    import kui.gateway.application.capability.{
+      CapabilityRegistry,
+      CapabilitySignals,
+      ReadinessSignal,
+      RegistryConfig
+    }
+    import kui.gateway.application.client.CapabilityReportingServiceClient
+    import kui.http.upstream.HttpTls
+
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+
+    def runWith(error: Throwable): IO[(Either[Throwable, Unit], CapabilityState)] = {
+      val failingBackend =
+        StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ => IO.raiseError(error))
+
+      (for {
+        logger <- cats.effect.kernel.Resource.eval(kui.testkit.fakes.FakeStructuredLogger[IO])
+        registry <- CapabilityRegistry.resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        signals <- cats.effect.kernel.Resource.eval(
+          CapabilitySignals.make[IO](RegistryConfig.Default, registry, List(Fixture.Cluster))
+        )
+        _ <- cats.effect.kernel.Resource.eval(
+          signals.updateService(Fixture.Cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
+        )
+        raw <- SttpServiceClient.resource[IO](
+          Fixture.Cluster,
+          Fixture.config(),
+          PrincipalCodec.inProcess[IO],
+          Telemetry.noop[IO],
+          logger,
+          failingBackend
+        )
+        wrapped = CapabilityReportingServiceClient.wrap[IO](raw, signals)
+      } yield (wrapped, registry)).use { case (client, registry) =>
+        for {
+          outcome <- client
+            .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+            .compile
+            .drain
+            .attempt
+          _ <- IO.sleep(10.millis)
+          state <- registry.state(CapabilityKey(Fixture.Cluster, None))
+        } yield (outcome, state)
+      }
+    }
+
+    val program = for {
+      cap <- runWith(HttpTls.CapacityExceeded())
+      closed <- runWith(HttpTls.TransportClosed())
+      addr <- runWith(HttpTls.AddressRejected())
+    } yield (cap, closed, addr)
+
+    TestControl.executeEmbed(program).map {
+      case ((capOut, capState), (closedOut, closedState), (addrOut, addrState)) =>
+        capOut match {
+          case Left(
+                rej @ SttpServiceClient.UpstreamRejection(err @ InfrastructureError.Timeout(op, afterMs))
+              ) =>
+            assert(rej.isLocalRefusal, "CapacityExceeded must be marked as a local refusal")
+            assertEquals(op, s"${Fixture.Cluster.value} (transport queue full)")
+            assertEquals(afterMs, 0L)
+            assertEquals(err.code, ErrorCode.Timeout)
+            assert(err.code.retryable)
+            assertEquals(
+              kui.gateway.api.StreamRelay.terminalErrorOf(Some(rej), Fixture.Cluster.value),
+              err
+            )
+          case other => fail(s"expected local UpstreamRejection(Timeout), got $other")
+        }
+        assertEquals(capState, CapabilityState.Available, "CapacityExceeded must never dim a healthy service")
+
+        closedOut match {
+          case Left(
+                rej @ SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))
+              ) =>
+            assert(rej.isLocalRefusal, "TransportClosed must be marked as a local refusal")
+            assertEquals(upstream, Fixture.Cluster.value)
+            assertEquals(cause, "transport closed")
+          case other => fail(s"expected local UpstreamRejection(Unreachable), got $other")
+        }
+        assertEquals(
+          closedState,
+          CapabilityState.Available,
+          "TransportClosed must never dim a healthy service"
+        )
+
+        addrOut match {
+          case Left(
+                rej @ SttpServiceClient.UpstreamRejection(InfrastructureError.Unreachable(upstream, cause))
+              ) =>
+            assert(rej.isLocalRefusal, "AddressRejected must be marked as a local refusal")
+            assertEquals(upstream, Fixture.Cluster.value)
+            assertEquals(cause, "refused by the URL policy")
+          case other => fail(s"expected local UpstreamRejection(Unreachable), got $other")
+        }
+        assertEquals(addrState, CapabilityState.Available, "AddressRejected must never dim a healthy service")
+    }
+  }
+
+  test(
+    "streamBytes fails fast with CircuitOpen when the service circuit breaker is open without calling transport"
+  ) {
+    val endpoint = AlertsStreamEndpoint.endpoint[IO]
+    val rawWire = "event: done\ndata: {\"reason\":\"exhausted\",\"cursor\":null}\n\n"
+
+    val program = for {
+      failCalls <- Ref.of[IO, Boolean](true)
+      streamAttempts <- Ref.of[IO, Int](0)
+      backend = StreamBackendStub[IO, Fs2Streams[IO]](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { req =>
+          if req.uri.path.contains("stream") then
+            streamAttempts.update(_ + 1) *> IO.pure(
+              ResponseStub.adjust(
+                Stream.emits(rawWire.getBytes(StandardCharsets.UTF_8).toList).covary[IO],
+                StatusCode.Ok
+              )
+            )
+          else
+            failCalls.get.flatMap {
+              case true => IO.raiseError(new java.net.ConnectException("refused"))
+              case false => IO.pure(ResponseStub.adjust(clusterBody.noSpaces, StatusCode.Ok))
+            }
+        }
+      logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+      outcome <- SttpServiceClient
+        .resource[IO](
+          Fixture.Cluster,
+          Fixture.config(timeout = 1.second),
+          PrincipalCodec.inProcess[IO],
+          Telemetry.noop[IO],
+          logger,
+          backend
+        )
+        .use { client =>
+          for {
+            // Trip the default 5-failure circuit breaker via finite calls.
+            _ <- client.call(getCluster, cluster)(Fixture.context()).replicateA_(5)
+            // While circuit is Open, streamBytes must fail fast with CircuitOpen and never touch transport.
+            whileOpen <- client
+              .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+              .compile
+              .drain
+              .attempt
+            attemptsWhileOpen <- streamAttempts.get
+            // Once resetTimeout (30s default) elapses, streamBytes is admitted again.
+            _ <- IO.sleep(31.seconds)
+            afterReset <- client
+              .streamBytes(endpoint, cluster)(Fixture.context(Some(cluster)))
+              .compile
+              .to(Array)
+            attemptsAfterReset <- streamAttempts.get
+          } yield (
+            whileOpen,
+            attemptsWhileOpen,
+            new String(afterReset, StandardCharsets.UTF_8),
+            attemptsAfterReset
+          )
+        }
+    } yield outcome
+
+    TestControl.executeEmbed(program).map {
+      case (whileOpen, attemptsWhileOpen, afterReset, attemptsAfterReset) =>
+        whileOpen match {
+          case Left(SttpServiceClient.UpstreamRejection(InfrastructureError.CircuitOpen(upstream, _))) =>
+            assertEquals(upstream, Fixture.Cluster.value)
+          case other =>
+            fail(s"expected UpstreamRejection(InfrastructureError.CircuitOpen), got $other")
+        }
+        assertEquals(attemptsWhileOpen, 0, "streamBytes must not call transport while circuit is open")
+        assertEquals(afterReset, rawWire)
+        assertEquals(attemptsAfterReset, 1)
+    }
+  }
 }

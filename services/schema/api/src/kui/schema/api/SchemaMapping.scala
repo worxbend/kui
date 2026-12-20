@@ -3,6 +3,7 @@ package kui.schema.api
 import cats.data.ValidatedNel
 import cats.syntax.all.*
 
+import kui.http.ControlTextSanitizer
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{PageRequest, PageSize, PositiveInt, Subject}
 import kui.schema.contract.dto.*
@@ -140,30 +141,9 @@ object SchemaMapping {
 
   private val SupportedLevels: String = CompatibilityLevel.values.map(_.wire).mkString(", ")
 
-  private def isControlChar(c: Char): Boolean =
-    SubjectValidation.isControlChar(c)
-
   /** Bounds and sanitizes raw user input before reflecting it into a validation error message. */
-  private def sanitizeReflectedInput(raw: String): String = {
-    val truncated = raw.length > MaxReflectedInputLength
-    val needsSanitize = truncated || raw.exists(isControlChar)
-    if !needsSanitize then raw
-    else {
-      val rawLimit = if truncated then MaxReflectedInputLength - 3 else raw.length
-      val limit =
-        if truncated && rawLimit > 0 && Character.isHighSurrogate(raw.charAt(rawLimit - 1)) then rawLimit - 1
-        else rawLimit
-      val sb = new java.lang.StringBuilder(if truncated then MaxReflectedInputLength else limit)
-      0.until(limit).foreach { i =>
-        val c = raw.charAt(i)
-        val _ = sb.append(if isControlChar(c) then '?' else c)
-      }
-      if truncated then {
-        val _ = sb.append("...")
-      }
-      sb.toString
-    }
-  }
+  private def sanitizeReflectedInput(raw: String): String =
+    ControlTextSanitizer.sanitize(raw, MaxReflectedInputLength, replacement = '?')
 
   /** The version path segment as a selector.
     *

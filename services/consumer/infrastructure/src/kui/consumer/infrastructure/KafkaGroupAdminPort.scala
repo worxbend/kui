@@ -144,11 +144,7 @@ object KafkaGroupAdminPort {
         wanted = partitionsOf(described, commitsByGroup)
         endsAndBegins <-
           if wanted.isEmpty then (noEnds, noEnds).pure[F]
-          else
-            (
-              offsets.endOffsets(connection, wanted),
-              offsets.beginningOffsets(connection, wanted)
-            ).parTupled
+          else offsets.offsetBounds(connection, wanted)
         (ends, begins) = endsAndBegins
         _ <- ends.left.toOption.traverse_(error =>
           logger.debug(context ++ Map("error.code" -> error.code.wire))(
@@ -213,17 +209,14 @@ object KafkaGroupAdminPort {
               )
           }
         )
-        offline <- EitherT(offsets.leaderless(connection, partitions))
+        window <- EitherT(offsets.offsetWindow(connection, partitions, atEpochMilli))
+        offline = window.leaderless
         askable = partitions.diff(offline)
-        begin <- EitherT(
-          offsets
-            .beginningOffsets(connection, askable)
-            .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
+        begin <- EitherT.fromEither[F](
+          requireResults(window.beginning, askable, MissingResource.TopicPartition)
         )
-        end <- EitherT(
-          offsets
-            .endOffsets(connection, askable)
-            .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
+        end <- EitherT.fromEither[F](
+          requireResults(window.end, askable, MissingResource.TopicPartition)
         )
         committed <- EitherT(
           admin
@@ -232,11 +225,9 @@ object KafkaGroupAdminPort {
         )
         timestamps <- atEpochMilli match {
           case None => EitherT.pure[F, KuiError](Map.empty[TopicPartition, Option[Offset]])
-          case Some(epochMilli) =>
-            EitherT(
-              offsets
-                .offsetsForTimes(connection, askable.map(_ -> epochMilli).toMap)
-                .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
+          case Some(_) =>
+            EitherT.fromEither[F](
+              requireResults(window.atTimestamp, askable, MissingResource.TopicPartition)
             )
         }
       } yield OffsetWindow(
@@ -373,9 +364,19 @@ object KafkaGroupAdminPort {
       val committedOffset = committed.get(partition)
       val beginOffset = offsets.beginOffsets.get(partition)
       val endOffset = offsets.endOffsets.get(partition)
-      val lag =
-        if groupSkipped.get(partition).contains(SkipReason.NoLeader) then PartitionLag.noLeader
-        else LagMath.lagOf(committedOffset, beginOffset, endOffset)
+      val lag = (groupSkipped.get(partition), offsets.endOffsetsKnown) match {
+        case (Some(SkipReason.NoLeader), _) => PartitionLag.noLeader
+        case (
+              Some(
+                SkipReason.NotAuthorized(_) | SkipReason.NotFound(_) | SkipReason.Unsupported(_) |
+                SkipReason.Failed(_, _)
+              ),
+              _
+            ) | (None, false) =>
+          if committedOffset.isEmpty then PartitionLag.noCommit else PartitionLag.Unknown
+        case (None, true) =>
+          LagMath.lagOf(committedOffset, beginOffset, endOffset)
+      }
 
       PartitionState(
         partition = partition.partition,

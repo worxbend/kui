@@ -114,11 +114,17 @@ object CapabilityReportingServiceClient {
       cause: Throwable
   ): F[Unit] = {
     val report: F[Unit] = cause match {
+      case typed: TypedStreamRejection if typed.isLocalRefusal =>
+        Async[F].unit
       case typed: TypedStreamRejection =>
         signals.reportTransportFailure(service, typed.error)
       case UpstreamFailure(typed) =>
         signals.reportTransportFailure(service, typed)
       case _: CancellationException =>
+        Async[F].unit
+      case other
+          if UpstreamClient.isTransportRefusalCause(other) ||
+            UpstreamClient.isAddressRejectedCause(other) =>
         Async[F].unit
       case NonFatal(other) =>
         val infra =

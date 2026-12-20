@@ -1,5 +1,7 @@
 package kui.alerts.app
 
+import java.time.Instant
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.testkit.TestControl
@@ -7,9 +9,19 @@ import cats.effect.{IO, Ref}
 import munit.CatsEffectSuite
 
 import kui.alerts.application.EvaluateAlerts
-import kui.alerts.domain.{AlertRuleState, Evaluation}
+import kui.alerts.domain.{
+  AlertEvent,
+  AlertKey,
+  AlertRule,
+  AlertRuleState,
+  AlertSeverity,
+  Evaluation,
+  RuleOutcome,
+  RuleReport
+}
 import kui.kernel.ClusterId
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.kernel.error.InfrastructureError
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The cadence, and what a pass that raises does to the fibre.
   *
@@ -95,5 +107,47 @@ final class AlertEvaluationLoopSuite extends CatsEffectSuite {
         } yield logged.count(_.message.contains("raised instead of answering"))
       )
       .map(raised => assertEquals(raised, 3))
+  }
+
+  test("a failing logger on summary logs or raised passes does not terminate the background loop") {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("appender down"))
+    val openedEvent = AlertEvent.open(
+      AlertKey(AlertRule.OfflinePartitions, ""),
+      AlertSeverity.Critical,
+      Instant.EPOCH,
+      "offline partitions",
+      ""
+    )
+    val noisyEvaluation = Evaluation(
+      opened = List(openedEvent),
+      refreshed = Nil,
+      resolved = Nil,
+      state = AlertRuleState.empty,
+      reports = List(
+        RuleReport(
+          AlertRule.DiskUsage,
+          RuleOutcome.NotEvaluated(InfrastructureError.Unreachable("kafka-admin", "refused"))
+        )
+      )
+    )
+
+    TestControl
+      .executeEmbed(
+        for {
+          passes <- Ref.of[IO, Int](0)
+          evaluate = new EvaluateAlerts[IO] {
+            def pass(id: ClusterId): IO[Evaluation] =
+              passes.updateAndGet(_ + 1).flatMap {
+                case 1 => IO.pure(noisyEvaluation)
+                case 2 => IO.raiseError(new RuntimeException("the adapter threw"))
+                case _ => IO.pure(Evaluation(Nil, Nil, Nil, AlertRuleState.empty, Nil))
+              }
+          }
+          seen <- AlertEvaluationLoop
+            .resource[IO](cluster, evaluate, interval, failingLogger)
+            .use(_ => IO.sleep(interval * 2 + 1.second) >> passes.get)
+        } yield seen
+      )
+      .map(seen => assertEquals(seen, 3))
   }
 }

@@ -145,12 +145,14 @@ object TrackQuery {
       correlationKey = correlationKey
     )
 
-  private def clamp(limit: Option[Int], maxLimit: Int): Int =
+  private def clamp(limit: Option[Int], maxLimit: Int): Int = {
+    val effectiveMax = math.max(1, maxLimit)
     limit match {
-      case Some(value) if value > 0 && value <= maxLimit => value
-      case Some(value) if value > maxLimit => maxLimit
-      case _ => maxLimit
+      case Some(value) if value > 0 && value <= effectiveMax => value
+      case Some(value) if value > effectiveMax => effectiveMax
+      case _ => effectiveMax
     }
+  }
 
   private def atLeastOneTopic(topics: List[TopicName]): Either[KuiError, NonEmptyList[TopicName]] = {
     val distinct = topics.distinct

@@ -328,4 +328,67 @@ final class ConsumerMutationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  private def detailFieldsOf(body: String): List[String] =
+    io.circe.parser
+      .parse(body)
+      .toOption
+      .flatMap(_.hcursor.downField("details").as[List[io.circe.Json]].toOption)
+      .getOrElse(Nil)
+      .flatMap(_.hcursor.get[String]("field").toOption)
+
+  test("validation branches populate structured FieldError details and never echo raw offset map keys") {
+    val oversizedKey = "attacker\r\n\u001b[31m" + ("K" * 512)
+    val cases: List[(String, ResetPlanRequest, String, Option[String])] = List(
+      (
+        "negative partition",
+        ResetPlanRequest(Topic, List(-2), ResetTarget.Earliest, None, None, None, None),
+        "partitions",
+        None
+      ),
+      (
+        "non-positive durationMs",
+        ResetPlanRequest(Topic, List(0), ResetTarget.Duration, None, None, None, Some(0L)),
+        "durationMs",
+        None
+      ),
+      (
+        "overflowing durationMs",
+        ResetPlanRequest(Topic, List(0), ResetTarget.Duration, None, None, None, Some(MaxDurationMs + 1L)),
+        "durationMs",
+        None
+      ),
+      (
+        "oversized control-char offset key",
+        ResetPlanRequest(Topic, Nil, ResetTarget.Offset, None, Some(Map(oversizedKey -> 10L)), None, None),
+        "offsets",
+        Some("attacker")
+      ),
+      (
+        "negative offset value",
+        ResetPlanRequest(Topic, Nil, ResetTarget.Offset, None, Some(Map("3" -> -5L)), None, None),
+        "offsets.3",
+        None
+      )
+    )
+
+    cases.foldLeft(IO.unit) { case (acc, (label, request, expectedField, forbiddenEcho)) =>
+      acc *> resource().use { (server, stubs) =>
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          val raw = response.body.swap.getOrElse(fail(s"$label: expected error body"))
+          assertEquals(response.code, StatusCode.BadRequest, clue = label)
+          assert(raw.contains("KUI-VALIDATION"), clue = s"$label: $raw")
+          assertEquals(detailFieldsOf(raw), List(expectedField), clue = s"$label: $raw")
+          forbiddenEcho.foreach { marker =>
+            assert(!raw.contains(marker), clue = s"$label echoed raw key into 400 response: $raw")
+            assert(!raw.contains("KKKK"), clue = s"$label echoed oversized key into 400 response: $raw")
+          }
+          assertEquals(planned, Nil, clue = label)
+        }
+      }
+    }
+  }
 }

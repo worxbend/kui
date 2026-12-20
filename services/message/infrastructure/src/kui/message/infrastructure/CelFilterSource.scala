@@ -1,5 +1,7 @@
 package kui.message.infrastructure
 
+import java.time.Instant
+
 import cats.Applicative
 import cats.syntax.all.*
 
@@ -111,9 +113,23 @@ final class CelFilterSource[F[_]: Applicative](engines: Map[ClusterId, MessageFi
     FilterableRecord(
       partition = record.partition.value,
       offset = record.offset.value,
-      timestampMs = record.timestamp.toEpochMilli,
+      timestampMs = CelFilterSource.toEpochMilliClamped(record.timestamp),
       keyAsText = record.key.text,
       valueAsText = record.value.text,
       headers = record.headers.map(header => header.key -> header.value).toMap
     )
+}
+
+object CelFilterSource {
+
+  private val MinEpochMilliInstant: Instant = Instant.ofEpochMilli(Long.MinValue)
+  private val MaxEpochMilliInstant: Instant = Instant.ofEpochMilli(Long.MaxValue)
+
+  /** Converts an arbitrary `Instant` to epoch milliseconds without throwing `ArithmeticException`, saturating
+    * extreme instants outside `[Instant.ofEpochMilli(Long.MinValue), Instant.ofEpochMilli(Long.MaxValue)]`.
+    */
+  private[infrastructure] def toEpochMilliClamped(instant: Instant): Long =
+    if instant.isBefore(MinEpochMilliInstant) then Long.MinValue
+    else if instant.isAfter(MaxEpochMilliInstant) then Long.MaxValue
+    else instant.toEpochMilli
 }

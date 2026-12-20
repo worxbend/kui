@@ -12,7 +12,7 @@ import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
 import kui.contracts.topic.TopicDetailDto
 import kui.gateway.application.capability.CapabilitySignals
-import kui.gateway.application.client.{CallContext, ServiceClient}
+import kui.gateway.application.client.{CallContext, CapabilityReportingServiceClient, ServiceClient}
 import kui.gateway.contract.dto.TopicOverviewDto
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId, ServiceId, TopicName}
@@ -70,6 +70,11 @@ object TopicOverviewUseCase {
       * (ADR-039 §6).
       */
     def service: Option[ServiceId] = None
+
+    /** Whether this source's backing client already reports transport failures to `signals`, avoiding
+      * duplicate global semaphore acquisitions on failure.
+      */
+    def isReportingTo(signals: CapabilitySignals[F]): Boolean = false
 
     def fetch(cluster: ClusterId, topic: TopicName, context: CallContext): F[Either[KuiError, List[Json]]]
   }
@@ -151,8 +156,10 @@ object TopicOverviewUseCase {
         topicSection <- answer match {
           case Right(response) => Async[F].pure(response.topic)
           case Left(error) =>
-            signals
-              .reportTransportFailure(topics.service, error)
+            Async[F]
+              .unlessA(CapabilityReportingServiceClient.isReportingTo(topics, signals))(
+                signals.reportTransportFailure(topics.service, error)
+              )
               .as(sectionOfError[TopicDetailDto](error, now))
         }
         sections <- par4(
@@ -193,8 +200,10 @@ object TopicOverviewUseCase {
           source.fetch(cluster, topic, context).flatMap {
             case Right(values) => Async[F].pure(Section.Ok(values, now))
             case Left(error) =>
-              source.service
-                .traverse_(signals.reportTransportFailure(_, error))
+              Async[F]
+                .unlessA(source.isReportingTo(signals))(
+                  source.service.traverse_(signals.reportTransportFailure(_, error))
+                )
                 .as(sectionOfError[List[Json]](error, now))
           }
       }

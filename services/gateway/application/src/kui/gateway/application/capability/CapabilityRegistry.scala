@@ -134,7 +134,8 @@ object CapabilityRegistry {
       lock <- Resource.eval(Semaphore[F](1))
       subscriberSlots <- Resource.eval(Semaphore[F](subscriberLimit.toLong))
       states <- Resource.eval(Ref.of[F, Map[CapabilityKey, CapabilityEntry]](Map.empty))
-      pending <- Resource.eval(Ref.of[F, Map[CapabilityKey, CapabilityState]](Map.empty))
+      pending <- Resource.eval(Ref.of[F, Map[CapabilityKey, PendingOutage[F]]](Map.empty))
+      nextPendingToken <- Resource.eval(Ref.of[F, Long](0L))
       subscribers <- Resource.eval(Ref.of[F, Map[Long, Subscriber[F]]](Map.empty))
       nextId <- Resource.eval(Ref.of[F, Long](0L))
       probe <- Resource.eval(Ref.of[F, ServiceId => F[Unit]](_ => Async[F].unit))
@@ -149,6 +150,7 @@ object CapabilityRegistry {
       gauge,
       states,
       pending,
+      nextPendingToken,
       subscribers,
       nextId,
       probe,
@@ -338,6 +340,12 @@ object CapabilityRegistry {
           .create
       )
 
+  final private case class PendingOutage[F[_]](
+      state: CapabilityState,
+      token: Long,
+      cancel: F[Unit]
+  )
+
   final private class Impl[F[_]: Async](
       config: RegistryConfig,
       logger: StructuredLogger[F],
@@ -347,7 +355,8 @@ object CapabilityRegistry {
       subscriberLimit: Int,
       gauge: UpDownCounter[F, Long],
       states: Ref[F, Map[CapabilityKey, CapabilityEntry]],
-      pending: Ref[F, Map[CapabilityKey, CapabilityState]],
+      pending: Ref[F, Map[CapabilityKey, PendingOutage[F]]],
+      nextPendingToken: Ref[F, Long],
       subscribers: Ref[F, Map[Long, Subscriber[F]]],
       nextId: Ref[F, Long],
       probe: Ref[F, ServiceId => F[Unit]],
@@ -373,11 +382,11 @@ object CapabilityRegistry {
         Async[F].uncancelable { _ =>
           rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
             decide(key, next).flatMap {
-              // Any report other than the outage itself cancels a pending outage. Without this, a service
-              // that failed once and recovered inside the debounce window would still be published as down
-              // when the window closed -- the sidebar would go red for a service that was already fine
-              // again, which is precisely the flicker the debounce exists to remove.
-              case Decision.Ignore => pending.update(_ - key)
+              // Any report other than the outage itself cancels a pending outage and its timer fiber.
+              // Without this, a service that failed once and recovered inside the debounce window would
+              // still be published as down when the window closed -- or a stale timer could prematurely
+              // commit a subsequent transient outage before its own debounce window elapsed.
+              case Decision.Ignore => clearPending(key)
               case Decision.Publish(previous) => commit(key, next, previous, now)
               case Decision.Hold => hold(key, next)
             }
@@ -406,32 +415,40 @@ object CapabilityRegistry {
         case _ => false
       }
 
-    /** Remembers the pending outage and, one debounce later, publishes it if it is still true.
+    /** Remembers the pending outage and, one debounce later, publishes it if the same outage generation is
+      * still pending.
       *
       * The fiber is supervised so that releasing the registry cancels it; a pending outage that outlived its
       * registry would publish into a closed topic.
       */
     private def hold(key: CapabilityKey, next: CapabilityState): F[Unit] =
+      pending.get.flatMap { held =>
+        held.get(key) match {
+          case Some(existing) =>
+            // A service that is failing on every proxied request reports the same outage many times a
+            // second, and each report carries a freshly stamped `since` because the committed state is
+            // still `Available`, so `CapabilityFold.stickySince` has nothing to be sticky about. The
+            // pending entry is where the outage first became known, so `since` is taken from it and the
+            // later report only refreshes the reason and message while keeping the original timer and
+            // generation token.
+            pending.update(_.updated(key, existing.copy(state = carrySince(existing.state, next))))
+          case None =>
+            // One timer per pending outage generation, not one per report. Supervised so that releasing the
+            // registry cancels it; a pending outage that outlived its registry would publish into a closed
+            // topic.
+            for {
+              token <- nextPendingToken.getAndUpdate(_ + 1L)
+              fiber <- supervisor.supervise(Async[F].sleep(config.debounce) *> confirm(key, token))
+              _ <- pending.update(_.updated(key, PendingOutage(next, token, fiber.cancel)))
+            } yield ()
+        }
+      }
+
+    /** Removes any pending outage for `key` and cancels its superseded debounce fiber best-effort. */
+    private def clearPending(key: CapabilityKey): F[Unit] =
       pending
-        .modify { held =>
-          // A service that is failing on every proxied request reports the same outage many times a
-          // second, and each report carries a freshly stamped `since` because the committed state is
-          // still `Available`, so `CapabilityFold.stickySince` has nothing to be sticky about. The
-          // pending entry is where the outage first became known, so `since` is taken from it and the
-          // later report only refreshes the reason and message. Without this the pending value changed
-          // on every report and no timer ever recognised the outage it was scheduled for.
-          val entering = !held.contains(key)
-          val effective = held.get(key).fold(next)(carrySince(_, next))
-          (held.updated(key, effective), entering)
-        }
-        .flatMap { entering =>
-          // One timer per pending outage, not one per report. Supervised so that releasing the registry
-          // cancels it; a pending outage that outlived its registry would publish into a closed topic.
-          Async[F]
-            .whenA(entering)(
-              supervisor.supervise(Async[F].sleep(config.debounce) *> confirm(key)).void
-            )
-        }
+        .modify(held => (held - key, held.get(key)))
+        .flatMap(_.traverse_(_.cancel.recover { case NonFatal(_) => () }))
 
     /** Keeps the instant an outage began while its reason is allowed to change underneath it.
       *
@@ -445,25 +462,32 @@ object CapabilityRegistry {
         case _ => next
       }
 
-    /** Publishes whatever outage is still pending for this key once the debounce window has closed.
+    /** Publishes the pending outage for `key` once its debounce window has closed, iff the entry still
+      * matches `expectedToken`.
       *
-      * It deliberately does not compare against the value the timer was scheduled with. Anything that is not
-      * an outage -- a recovery, a `NotConfigured` -- already removed the pending entry when it was reported,
-      * so an entry that is still here has been an outage for the whole window. Requiring exact equality
-      * instead meant a second report of the same outage, differing only in its message, both failed the check
-      * and was deleted by it, and the outage was never published at all.
+      * It deliberately compares the monotonic generation token rather than the exact `CapabilityState` value:
+      * repeated reports of the same ongoing outage update the message/reason in place while keeping the same
+      * token, whereas a recovery followed by a later outage receives a fresh token so an older timer that
+      * raced with cancellation can never prematurely commit the newer outage.
       */
-    private def confirm(key: CapabilityKey): F[Unit] =
+    private def confirm(key: CapabilityKey, expectedToken: Long): F[Unit] =
       lock.permit.surround {
         Async[F].uncancelable { _ =>
-          pending.modify(held => (held - key, held.get(key))).flatMap {
-            case Some(held) =>
-              Clock[F].realTimeInstant
-                .flatMap(now =>
-                  states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
-                )
-            case None => Async[F].unit
-          }
+          pending
+            .modify { held =>
+              held.get(key) match {
+                case Some(entry) if entry.token == expectedToken => (held - key, Some(entry.state))
+                case _ => (held, None)
+              }
+            }
+            .flatMap {
+              case Some(held) =>
+                Clock[F].realTimeInstant
+                  .flatMap(now =>
+                    states.get.flatMap(current => commit(key, held, current.get(key).map(_.state), now))
+                  )
+              case None => Async[F].unit
+            }
         }
       }
 
@@ -481,7 +505,7 @@ object CapabilityRegistry {
         val entry = CapabilityEntry(key, next, now, known.get(key))
 
         states.update(_.updated(key, entry)) *>
-          pending.update(_ - key) *>
+          clearPending(key) *>
           Async[F].defer(record(key, previous, next)).recover { case NonFatal(_) => () } *>
           Async[F].defer(log(key, previous, next)).recover { case NonFatal(_) => () } *>
           publish(CapabilityChange(entry, previous))

@@ -575,4 +575,218 @@ final class ValidationSuite extends KuiSuite {
     )
     assertEquals(fromCli.map(p => (p.key, p.source)), List(("kui.streaming.cursorKey", ConfigSourceName.Cli)))
   }
+
+  test("cors enabled=true requires at least one explicit origin while disabled allows empty origins") {
+    val omittedOriginsFile = ConfigFixtures.yaml(
+      """kui:
+        |  gateway:
+        |    cors:
+        |      enabled: true
+        |""".stripMargin
+    )
+    val omittedProblems = problems(load(List(omittedOriginsFile)))
+    assertEquals(omittedProblems.map(_.key), List("kui.gateway.cors.origins"))
+    assertEquals(omittedProblems.head.source, ConfigSourceName.File(omittedOriginsFile.toString))
+
+    val emptyOriginsFile = ConfigFixtures.yaml(
+      """kui:
+        |  gateway:
+        |    cors:
+        |      enabled: true
+        |      origins: []
+        |""".stripMargin
+    )
+    val emptyProblems = problems(load(List(emptyOriginsFile)))
+    assertEquals(emptyProblems.map(_.key), List("kui.gateway.cors.origins"))
+    assertEquals(emptyProblems.head.source, ConfigSourceName.File(emptyOriginsFile.toString))
+
+    val fromEnv = problems(
+      load(Nil, env = Map("KUI_GATEWAY_CORS_ENABLED" -> "true", "KUI_GATEWAY_CORS_ORIGINS" -> " , "))
+    )
+    assertEquals(fromEnv.map(_.key), List("kui.gateway.cors.origins"))
+    assertEquals(fromEnv.head.source, ConfigSourceName.Env)
+
+    val enabledFromCli = problems(
+      KuiConfigSource
+        .loadFrom[IO](List("--kui.gateway.cors.enabled=true"), Nil, Map.empty, UrlPolicy.Dev)
+        .unsafeRunSync()
+    )
+    assertEquals(enabledFromCli.map(_.key), List("kui.gateway.cors.origins"))
+    assertEquals(enabledFromCli.head.source, ConfigSourceName.Cli)
+
+    // Invalid boolean on enabled must not emit a phantom cross-field error on origins.
+    val badBool = problems(load(Nil, env = Map("KUI_GATEWAY_CORS_ENABLED" -> "maybe")))
+    assertEquals(badBool.map(_.key), List("kui.gateway.cors.enabled"))
+
+    // Disabled CORS with omitted or empty origins remains valid.
+    val disabledOmitted =
+      load(List(ConfigFixtures.yaml("kui:\n  gateway:\n    cors:\n      enabled: false\n")))
+        .fold(errors => fail(errors.render), identity)
+    assertEquals(disabledOmitted.gateway.cors, CorsConfig(enabled = false, Nil))
+  }
+
+  test("principalKeys rejects negative, non-canonical, non-zero-start, and gapped indices") {
+    val cliNegative = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List(
+            "--kui.gateway.principalKeys.-1.kid=k1",
+            "--kui.gateway.principalKeys.-1.key=neg-secret-canary"
+          ),
+          Nil,
+          Map.empty,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(cliNegative.map(_.key), List("kui.gateway.principalKeys.-1"))
+    assertEquals(cliNegative.head.source, ConfigSourceName.Cli)
+    assert(!cliNegative.head.render.contains("neg-secret-canary"), cliNegative.head.render)
+
+    val envNegative = problems(
+      load(
+        Nil,
+        env = Map(
+          "KUI_GATEWAY_PRINCIPALKEYS__1_KID" -> "k1",
+          "KUI_GATEWAY_PRINCIPALKEYS__1_KEY" -> "env-neg-secret-canary"
+        )
+      )
+    )
+    assertEquals(envNegative.map(_.key), List("kui.gateway.principalKeys.-1"))
+    assertEquals(envNegative.head.source, ConfigSourceName.Env)
+    assert(!envNegative.head.render.contains("env-neg-secret-canary"), envNegative.head.render)
+
+    val envNonZeroStart = problems(
+      load(
+        Nil,
+        env = Map(
+          "KUI_GATEWAY_PRINCIPALKEYS_1_KID" -> "k1",
+          "KUI_GATEWAY_PRINCIPALKEYS_1_KEY" -> "secret-1"
+        )
+      )
+    )
+    assertEquals(envNonZeroStart.map(_.key), List("kui.gateway.principalKeys.1"))
+    assert(envNonZeroStart.head.problem.contains("numbered from 0"), envNonZeroStart.head.problem)
+
+    val cliGapped = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List(
+            "--kui.gateway.principalKeys.0.kid=k0",
+            "--kui.gateway.principalKeys.0.key=secret-0",
+            "--kui.gateway.principalKeys.2.kid=k2",
+            "--kui.gateway.principalKeys.2.key=secret-2"
+          ),
+          Nil,
+          Map.empty,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(cliGapped.map(_.key), List("kui.gateway.principalKeys.2"))
+    assert(cliGapped.head.problem.contains("2 follows 0"), cliGapped.head.problem)
+
+    val cliLeadingZero = problems(
+      KuiConfigSource
+        .loadFrom[IO](
+          List(
+            "--kui.gateway.principalKeys.01.kid=k1",
+            "--kui.gateway.principalKeys.01.key=secret-01"
+          ),
+          Nil,
+          Map.empty,
+          UrlPolicy.Dev
+        )
+        .unsafeRunSync()
+    )
+    assertEquals(cliLeadingZero.map(_.key), List("kui.gateway.principalKeys.01"))
+
+    // Dense 0-based keys via env still load cleanly in index order.
+    val denseLoaded = load(
+      Nil,
+      env = Map(
+        "KUI_GATEWAY_PRINCIPALKEYS_0_KID" -> "k0",
+        "KUI_GATEWAY_PRINCIPALKEYS_0_KEY" -> "secret-0",
+        "KUI_GATEWAY_PRINCIPALKEYS_1_KID" -> "k1",
+        "KUI_GATEWAY_PRINCIPALKEYS_1_KEY" -> "secret-1"
+      )
+    ).fold(errors => fail(errors.render), identity)
+    assertEquals(denseLoaded.gateway.principalKeys.map(_.kid), List("k0", "k1"))
+  }
+
+  test(
+    "upstream base-URL decoders reject query strings and fragments while metrics scrape targets allow queries"
+  ) {
+    val badSuffixes = List("?token=abc", "?", "#section", "#")
+
+    badSuffixes.foreach { suffix =>
+      val file = ConfigFixtures.yaml(
+        s"""kui:
+           |  gateway:
+           |    services:
+           |      cluster:
+           |        url: "https://cluster.example.com/api$suffix"
+           |  clusterProfiles:
+           |    url: "https://profiles.example.com/base$suffix"
+           |  telemetry:
+           |    otlpEndpoint: "https://otel.example.com:4318/v1$suffix"
+           |  clusters:
+           |    - name: prod
+           |      bootstrapServers: "kafka:9092"
+           |      schemaRegistry:
+           |        url: "https://sr-1.example.com,https://sr-2.example.com/sr$suffix"
+           |      connect:
+           |        - url: "https://connect.example.com:8083$suffix"
+           |      ksql:
+           |        url: "https://ksql.example.com:8088$suffix"
+           |""".stripMargin
+      )
+
+      List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+        val found = problems(load(List(file), policy = policy))
+        assertEquals(
+          found.map(_.key).sorted,
+          List(
+            "kui.clusterProfiles.url",
+            "kui.clusters.0.connect.0.url",
+            "kui.clusters.0.ksql.url",
+            "kui.clusters.0.schemaRegistry.url",
+            "kui.gateway.services.cluster.url",
+            "kui.telemetry.otlpEndpoint"
+          ),
+          clue = s"$policy $suffix"
+        )
+      }
+    }
+
+    // Clean base URLs with path prefixes and Prometheus exposition scrape targets with query params succeed.
+    val validFile = ConfigFixtures.yaml(
+      """kui:
+        |  gateway:
+        |    services:
+        |      cluster:
+        |        url: "https://cluster.example.com/api"
+        |  clusterProfiles:
+        |    url: "https://profiles.example.com/base"
+        |  telemetry:
+        |    otlpEndpoint: "https://otel.example.com:4318/v1"
+        |  metrics:
+        |    sources:
+        |      prod:
+        |        url: "https://metrics.example.com:9404/metrics?format=prometheus"
+        |        kind: prometheus
+        |  clusters:
+        |    - name: prod
+        |      bootstrapServers: "kafka:9092"
+        |      schemaRegistry:
+        |        url: "https://sr-1.example.com/sr,https://sr-2.example.com/sr"
+        |      connect:
+        |        - url: "https://connect.example.com:8083/connect"
+        |      ksql:
+        |        url: "https://ksql.example.com:8088/ksql"
+        |""".stripMargin
+    )
+    assert(load(List(validFile), policy = UrlPolicy.Strict).isRight)
+    assert(SafeUrl.from("https://example.com/path?a=1#frag", UrlPolicy.Strict).isRight)
+  }
 }

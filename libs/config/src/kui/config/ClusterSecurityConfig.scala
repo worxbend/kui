@@ -398,9 +398,9 @@ object ClusterSecurityConfig {
 
     def url(leaf: String): Problems[String] =
       text(leaf).andThen { value =>
-        SafeUrl.from(value, policy) match {
+        ConfigLayers.readTokenEndpointUrl(policy)(value) match {
           case Right(safe) => safe.value.validNel
-          case Left(error) => problem(leaf, error.message).invalidNel
+          case Left(error) => problem(leaf, error).invalidNel
         }
       }
 
@@ -408,9 +408,9 @@ object ClusterSecurityConfig {
       raw(leaf).map(_.trim).filter(_.nonEmpty) match {
         case None => None.validNel
         case Some(value) =>
-          SafeUrl.from(value, policy) match {
+          ConfigLayers.readTokenEndpointUrl(policy)(value) match {
             case Right(safe) => Some(safe.value).validNel
-            case Left(error) => problem(leaf, error.message).invalidNel
+            case Left(error) => problem(leaf, error).invalidNel
           }
       }
 

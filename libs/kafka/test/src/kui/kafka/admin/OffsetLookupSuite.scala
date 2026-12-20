@@ -11,6 +11,7 @@ import org.apache.kafka.clients.admin.{
   DescribeTopicsResult,
   KuiTestAdminResults,
   ListOffsetsResult,
+  OffsetSpec,
   TopicDescription
 }
 import org.apache.kafka.common.errors.{
@@ -21,7 +22,7 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicPartition as KafkaTopicPartition, TopicPartitionInfo}
 
-import kui.kafka.{AdminClientPool, FakeAdminMetrics, SkipReason}
+import kui.kafka.{AdminClientPool, AdminMetrics, BatchResult, FakeAdminMetrics, SkipReason}
 import kui.kernel.cluster.{
   AdminTuning,
   BootstrapServers,
@@ -501,6 +502,269 @@ final class OffsetLookupSuite extends KuiIOSuite {
     lookup.endOffsets(connection, Set(partition(0))).map { answer =>
       assertEquals(answer.map(_.values), Right(Map.empty[TopicPartition, Offset]))
       assertEquals(answer.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
+    }
+  }
+
+  // ---------------------------------------------------------------- shared-metadata multi-spec queries
+
+  private def multiSpecAdmin(
+      describeCalls: Ref[IO, Int],
+      listCalls: Ref[IO, Int],
+      partitions: List[TopicPartitionInfo],
+      earliest: Map[KafkaTopicPartition, Long],
+      latest: Map[KafkaTopicPartition, Long],
+      timestamp: Map[KafkaTopicPartition, Long] = Map.empty
+  ): Admin =
+    Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "describeTopics" then {
+              describeCalls.update(_ + 1).unsafeRunSyncHere()
+              describeTopics(partitions)
+            } else if method.getName == "listOffsets" then {
+              listCalls.update(_ + 1).unsafeRunSyncHere()
+              val request = Option(args)
+                .flatMap(_.headOption)
+                .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
+                .getOrElse(Map.empty)
+              val answers = request.toList.flatMap {
+                case (tp: KafkaTopicPartition, spec: OffsetSpec) =>
+                  val source = spec match {
+                    case _: OffsetSpec.EarliestSpec => earliest
+                    case _: OffsetSpec.LatestSpec => latest
+                    case _: OffsetSpec.TimestampSpec => timestamp
+                    case _ => Map.empty[KafkaTopicPartition, Long]
+                  }
+                  source.get(tp).map(tp -> _)
+                case _ => None
+              }.toMap
+              listOffsets(answers)
+            } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+  test("offsetBounds runs describeTopics once and shares metadata across end and beginning lookups") {
+    for {
+      describeCalls <- Ref.of[IO, Int](0)
+      listCalls <- Ref.of[IO, Int](0)
+      admin = multiSpecAdmin(
+        describeCalls = describeCalls,
+        listCalls = listCalls,
+        partitions = List(info(0, hasLeader = true), info(1, hasLeader = false)),
+        earliest = Map(kafkaPartition(0) -> 10L),
+        latest = Map(kafkaPartition(0) -> 100L)
+      )
+      lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+      bounds <- lookup.offsetBounds(connection, Set(partition(0), partition(1)))
+      describes <- describeCalls.get
+      lists <- listCalls.get
+    } yield {
+      assertEquals(describes, 1, "offsetBounds must issue exactly one describeTopics sweep")
+      assertEquals(lists, 2, "offsetBounds must issue one latest and one earliest listOffsets sweep")
+      assertEquals(bounds._1.map(_.values), Right(Map(partition(0) -> Offset.unsafe(100L))))
+      assertEquals(bounds._1.map(_.skipped), Right(Map(partition(1) -> SkipReason.NoLeader)))
+      assertEquals(bounds._2.map(_.values), Right(Map(partition(0) -> Offset.unsafe(10L))))
+      assertEquals(bounds._2.map(_.skipped), Right(Map(partition(1) -> SkipReason.NoLeader)))
+    }
+  }
+
+  test("offsetBounds makes no calls for empty partitions and no listOffsets when all are leaderless") {
+    for {
+      describeCalls <- Ref.of[IO, Int](0)
+      listCalls <- Ref.of[IO, Int](0)
+      admin = multiSpecAdmin(
+        describeCalls = describeCalls,
+        listCalls = listCalls,
+        partitions = List(info(0, hasLeader = false)),
+        earliest = Map.empty,
+        latest = Map.empty
+      )
+      lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+      emptyBounds <- lookup.offsetBounds(connection, Set.empty)
+      describesAfterEmpty <- describeCalls.get
+      offlineBounds <- lookup.offsetBounds(connection, Set(partition(0)))
+      describesAfterOffline <- describeCalls.get
+      listsAfterOffline <- listCalls.get
+    } yield {
+      assertEquals(describesAfterEmpty, 0)
+      assertEquals(emptyBounds._1.map(_.isEmpty), Right(true))
+      assertEquals(emptyBounds._2.map(_.isEmpty), Right(true))
+      assertEquals(describesAfterOffline, 1)
+      assertEquals(listsAfterOffline, 0)
+      assertEquals(offlineBounds._1.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
+      assertEquals(offlineBounds._2.map(_.skipped), Right(Map(partition(0) -> SkipReason.NoLeader)))
+    }
+  }
+
+  test("offsetBounds keeps ends and begins independent when one spec times out and invalidates the pool") {
+    val p0 = partition(0)
+    val timedOutEarliest: Admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            if method.getName == "describeTopics" then describeTopics(List(info(0, hasLeader = true)))
+            else if method.getName == "listOffsets" then {
+              val request = Option(args)
+                .flatMap(_.headOption)
+                .collect { case map: java.util.Map[?, ?] => map.asScala.toMap }
+                .getOrElse(Map.empty)
+              val isEarliest = request.values.exists(_.isInstanceOf[OffsetSpec.EarliestSpec])
+              if isEarliest then
+                listOffsetsMap(Map(kafkaPartition(0) -> failedFuture(new TimeoutException("earliest slow"))))
+              else listOffsets(Map(kafkaPartition(0) -> 99L))
+            } else throw new AssertionError(s"unexpected Admin method ${method.getName}")
+        }
+      )
+      .asInstanceOf[Admin]
+
+    for {
+      created <- Ref.of[IO, Int](0)
+      closed <- Ref.of[IO, Int](0)
+      factory: AdminClientPool.Factory[IO] = (_, _, _) =>
+        Resource.make(created.update(_ + 1).as(timedOutEarliest))(_ => closed.update(_ + 1))
+      bounds <- AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory).use { pool =>
+        val lookup = OffsetLookup.make[IO](pool)
+        lookup.offsetBounds(connection, Set(p0)) <* lookup.leaderless(connection, Set(p0))
+      }
+      totalCreated <- created.get
+      totalClosed <- closed.get
+    } yield {
+      assertEquals(bounds._1.map(_.values), Right(Map(p0 -> Offset.unsafe(99L))))
+      assertEquals(
+        bounds._2,
+        Left(InfrastructureError.Timeout(OffsetLookup.Operation, connection.admin.apiTimeout.toMillis))
+      )
+      assertEquals(totalCreated, 2, "timeout in earliest listOffsets must invalidate the pooled client")
+      assertEquals(totalClosed, 2)
+    }
+  }
+
+  test("offsetWindow runs describeTopics once across leaderless, beginning, end, and optional timestamp") {
+    for {
+      describeCalls <- Ref.of[IO, Int](0)
+      listCalls <- Ref.of[IO, Int](0)
+      admin = multiSpecAdmin(
+        describeCalls = describeCalls,
+        listCalls = listCalls,
+        partitions = List(info(0, hasLeader = true), info(1, hasLeader = false), info(2, hasLeader = true)),
+        earliest = Map(kafkaPartition(0) -> 5L, kafkaPartition(2) -> 0L),
+        latest = Map(kafkaPartition(0) -> 50L, kafkaPartition(2) -> 20L),
+        timestamp = Map(kafkaPartition(0) -> 25L, kafkaPartition(2) -> -1L)
+      )
+      lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+      withoutTs <- lookup.offsetWindow(connection, Set(partition(0), partition(1), partition(2)), None)
+      describesAfterNoTs <- describeCalls.get
+      listsAfterNoTs <- listCalls.get
+      withTs <- lookup.offsetWindow(
+        connection,
+        Set(partition(0), partition(1), partition(2)),
+        Some(1700000000000L)
+      )
+      describesAfterTs <- describeCalls.get
+      listsAfterTs <- listCalls.get
+    } yield {
+      assertEquals(describesAfterNoTs, 1, "offsetWindow(None) must run describeTopics once")
+      assertEquals(listsAfterNoTs, 2, "offsetWindow(None) must run earliest and latest listOffsets only")
+      assertEquals(describesAfterTs, 2, "offsetWindow(Some) must run describeTopics once")
+      assertEquals(listsAfterTs, 5, "offsetWindow(Some) must run earliest, latest, and timestamp listOffsets")
+
+      withoutTs match {
+        case Right(window) =>
+          assertEquals(window.leaderless, Set(partition(1)))
+          assertEquals(
+            window.beginning.values,
+            Map(partition(0) -> Offset.unsafe(5L), partition(2) -> Offset.unsafe(0L))
+          )
+          assertEquals(
+            window.end.values,
+            Map(partition(0) -> Offset.unsafe(50L), partition(2) -> Offset.unsafe(20L))
+          )
+          assertEquals(window.atTimestamp.isEmpty, true)
+        case Left(error) => fail(s"expected Right window without timestamp, got $error")
+      }
+
+      withTs match {
+        case Right(window) =>
+          assertEquals(window.leaderless, Set(partition(1)))
+          assertEquals(
+            window.atTimestamp.values,
+            Map(partition(0) -> Some(Offset.unsafe(25L)), partition(2) -> None)
+          )
+        case Left(error) => fail(s"expected Right window with timestamp, got $error")
+      }
+    }
+  }
+
+  test("offsetWindow makes no listOffsets calls when every partition is leaderless") {
+    for {
+      describeCalls <- Ref.of[IO, Int](0)
+      listCalls <- Ref.of[IO, Int](0)
+      admin = multiSpecAdmin(
+        describeCalls = describeCalls,
+        listCalls = listCalls,
+        partitions = List(info(0, hasLeader = false)),
+        earliest = Map.empty,
+        latest = Map.empty,
+        timestamp = Map.empty
+      )
+      lookup = OffsetLookup.make[IO](StubAdmin.pool(admin))
+      window <- lookup.offsetWindow(connection, Set(partition(0)), Some(1700000000000L))
+      describes <- describeCalls.get
+      lists <- listCalls.get
+    } yield {
+      assertEquals(describes, 1)
+      assertEquals(lists, 0)
+      assertEquals(
+        window,
+        Right(
+          OffsetLookup.OffsetWindowResult(
+            leaderless = Set(partition(0)),
+            beginning = BatchResult.empty,
+            end = BatchResult.empty,
+            atTimestamp = BatchResult.empty
+          )
+        )
+      )
+    }
+  }
+
+  test("default OffsetLookup trait methods delegate offsetBounds and offsetWindow to core methods") {
+    val p0 = partition(0)
+    val p1 = partition(1)
+    val minimal = new OffsetLookup[IO] {
+      def endOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+        IO.pure(Right(BatchResult.complete(partitions.map(_ -> Offset.unsafe(100L)).toMap)))
+      def beginningOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+        IO.pure(Right(BatchResult.complete(partitions.map(_ -> Offset.unsafe(10L)).toMap)))
+      def offsetsForTimes(conn: ClusterConnection, timestamps: Map[TopicPartition, Long]) =
+        IO.pure(Right(BatchResult.complete(timestamps.map((tp, _) => tp -> Some(Offset.unsafe(50L))))))
+      def leaderless(conn: ClusterConnection, partitions: Set[TopicPartition]) =
+        IO.pure(Right(Set(p1).intersect(partitions)))
+    }
+
+    for {
+      bounds <- minimal.offsetBounds(connection, Set(p0))
+      window <- minimal.offsetWindow(connection, Set(p0, p1), Some(1234L))
+    } yield {
+      assertEquals(bounds._1.map(_.values), Right(Map(p0 -> Offset.unsafe(100L))))
+      assertEquals(bounds._2.map(_.values), Right(Map(p0 -> Offset.unsafe(10L))))
+      assertEquals(
+        window,
+        Right(
+          OffsetLookup.OffsetWindowResult(
+            leaderless = Set(p1),
+            beginning = BatchResult.complete(Map(p0 -> Offset.unsafe(10L))),
+            end = BatchResult.complete(Map(p0 -> Offset.unsafe(100L))),
+            atTimestamp = BatchResult.complete(Map(p0 -> Some(Offset.unsafe(50L))))
+          )
+        )
+      )
     }
   }
 }

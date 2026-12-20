@@ -1,7 +1,5 @@
 package kui.kernel
 
-import scala.util.matching.Regex
-
 /** The identifiers KUI passes between its services, its browser client and Kafka.
   *
   * Every one of them is an `opaque type`: at compile time it is a distinct type that a bare `String` or `Int`
@@ -35,13 +33,12 @@ object ClusterId {
   val MaxLength: Int = 64
 
   private val Field: String = "clusterId"
-  private val Pattern: Regex = "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$".r
   private val Expected: String =
     "a lowercase slug of 1 to 64 letters, digits and dashes, starting and ending with a letter " +
       "or a digit"
 
   def from(raw: String): Either[ValidationError, ClusterId] =
-    Checks.matching(Field, Pattern, Expected)(raw)
+    Checks.asciiSlug(Field, MaxLength, Expected)(raw)
 
   /** ADR-031's derivation, as a total function with a transport-neutral failure message.
     *
@@ -71,7 +68,7 @@ object ClusterId {
   }
 
   private def isSlugCharacter(character: Char): Boolean =
-    (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')
+    Checks.isLowerAsciiAlnum(character)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): ClusterId = raw
@@ -114,14 +111,14 @@ opaque type TopicName = String
 
 object TopicName {
   private val Field: String = "topicName"
-  private val Pattern: Regex = "^[a-zA-Z0-9._-]+$".r
+  private val MaxLength: Int = 249
   private val Expected: String =
     "1 to 249 characters from letters, digits, '.', '_' and '-', and not '.' or '..'"
-  private val Reserved: Set[String] = Set(".", "..")
+  private val IsTopicChar: Char => Boolean = c => Checks.isAsciiAlnum(c) || c == '.' || c == '_' || c == '-'
 
   def from(raw: String): Either[ValidationError, TopicName] =
-    if raw.length > 249 || Reserved.contains(raw) then Left(ValidationError.Format(Field, Expected, raw))
-    else Checks.matching(Field, Pattern, Expected)(raw)
+    if raw != "." && raw != ".." && Checks.allChars(raw, 1, MaxLength)(IsTopicChar) then Right(raw)
+    else Left(ValidationError.Format(Field, Expected, raw))
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): TopicName = raw
@@ -227,11 +224,12 @@ opaque type CorrelationId = String
 
 object CorrelationId {
   private val Field: String = "correlationId"
-  private val Pattern: Regex = "^[A-Za-z0-9-]{1,64}$".r
+  private val MaxLength: Int = 64
   private val Expected: String = "1 to 64 letters, digits and dashes"
+  private val IsCorrelationChar: Char => Boolean = c => Checks.isAsciiAlnum(c) || c == '-'
 
   def from(raw: String): Either[ValidationError, CorrelationId] =
-    Checks.matching(Field, Pattern, Expected)(raw)
+    Checks.matchingChars(Field, 1, MaxLength, Expected)(IsCorrelationChar)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): CorrelationId = raw
@@ -250,13 +248,13 @@ opaque type ServiceId = String
 
 object ServiceId {
   private val Field: String = "serviceId"
-  private val Pattern: Regex = "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$".r
+  private val MaxLength: Int = 64
   private val Expected: String =
     "a lowercase slug of 1 to 64 letters, digits and dashes, starting and ending with a letter " +
       "or a digit"
 
   def from(raw: String): Either[ValidationError, ServiceId] =
-    Checks.matching(Field, Pattern, Expected)(raw)
+    Checks.asciiSlug(Field, MaxLength, Expected)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): ServiceId = raw

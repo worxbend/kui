@@ -1,6 +1,7 @@
 package kui.alerts.app
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Resource, Temporal}
 import cats.effect.syntax.all.*
@@ -66,9 +67,11 @@ object AlertEvaluationLoop {
       .pass(cluster)
       .flatMap(evaluation => log[F](cluster, evaluation, logger))
       .handleErrorWith(error =>
-        logger.error(error)(
-          s"the alert evaluation for cluster ${cluster.value} raised instead of answering; " +
-            "the events already open are kept and the next pass runs as scheduled"
+        safeLog(
+          logger.error(error)(
+            s"the alert evaluation for cluster ${cluster.value} raised instead of answering; " +
+              "the events already open are kept and the next pass runs as scheduled"
+          )
         )
       )
 
@@ -78,18 +81,18 @@ object AlertEvaluationLoop {
     * evaluated every minute would otherwise write one line a minute for ever, and a log nobody can read is a
     * log nobody reads. The two things worth a line are a change to the feed and a rule that could not run.
     */
-  private def log[F[_]](
+  private def log[F[_]: Temporal](
       cluster: ClusterId,
       evaluation: Evaluation,
       logger: StructuredLogger[F]
-  )(using Temporal[F]): F[Unit] = {
+  ): F[Unit] = {
     val unevaluated = evaluation.reports.collect {
       case report if report.outcome.isInstanceOf[RuleOutcome.NotEvaluated] => report.rule.wire
     }
 
     val moved =
-      logger
-        .info(
+      safeLog(
+        logger.info(
           Map(
             "cluster.id" -> cluster.value,
             "alerts.opened" -> evaluation.opened.size.toString,
@@ -99,16 +102,28 @@ object AlertEvaluationLoop {
           s"${evaluation.opened.size} alert(s) opened and ${evaluation.resolved.size} resolved on cluster " +
             cluster.value
         )
-        .whenA(evaluation.opened.nonEmpty || evaluation.resolved.nonEmpty)
+      ).whenA(evaluation.opened.nonEmpty || evaluation.resolved.nonEmpty)
 
     val refused =
-      logger
-        .warn(Map("cluster.id" -> cluster.value, "alerts.unevaluatedRules" -> unevaluated.mkString(",")))(
+      safeLog(
+        logger.warn(
+          Map("cluster.id" -> cluster.value, "alerts.unevaluatedRules" -> unevaluated.mkString(","))
+        )(
           s"${unevaluated.size} alert rule(s) could not be evaluated on cluster ${cluster.value}; their " +
             "rows say so rather than reporting nothing wrong, and no event of theirs was closed"
         )
-        .whenA(unevaluated.nonEmpty)
+      ).whenA(unevaluated.nonEmpty)
 
     moved *> refused
   }
+
+  private def safeLog[F[_]: Temporal](write: => F[Unit]): F[Unit] =
+    Temporal[F].unit
+      .flatMap { _ =>
+        try write
+        catch {
+          case NonFatal(_) => Temporal[F].unit
+        }
+      }
+      .handleError(_ => ())
 }

@@ -58,11 +58,17 @@ object SchemaRegistrySerde {
     */
   val SubjectParameter: String = "subject"
 
-  private val Summary: String =
-    "Decodes payloads written with a Confluent Schema Registry header - one magic byte, the schema id, " +
-      "then the body - by fetching that exact schema from the registry and using it. Avro, JSON Schema " +
-      "and Protobuf all decode. Schemas are cached by id, which is safe because a registry never " +
-      "reissues an id."
+  /** Canonical picker summary for [[SerdeName.SchemaRegistry]], shared across [[SchemaRegistrySerde]],
+    * [[SchemaRegistrySerdeFactory]], and any disabled factory rows so enabled and disabled picker entries
+    * display identical copy.
+    */
+  val PickerSummary: String =
+    "Reads and writes payloads carrying a Confluent Schema Registry header, fetching each record's schema " +
+      "from the registry by the id in the record (Avro, JSON Schema and Protobuf)."
+
+  /** Canonical [[SerdeDescription]] for [[SerdeName.SchemaRegistry]]. */
+  val Description: SerdeDescription =
+    SerdeDescription(SerdeName.SchemaRegistry, PickerSummary, coveredByIntegrationTest = false)
 
   def apply[F[_]: Async](
       registry: SchemaRegistry[F],
@@ -109,7 +115,7 @@ object SchemaRegistrySerde {
 
     val name: SerdeName = SerdeName.SchemaRegistry
 
-    val describe: SerdeDescription = SerdeDescription(name, Summary, coveredByIntegrationTest = false)
+    val describe: SerdeDescription = SchemaRegistrySerde.Description
 
     def claims(sample: Array[Byte]): Boolean = WireFormat.looksLikeRegistryPayload(sample)
 

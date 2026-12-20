@@ -9,14 +9,9 @@ import cats.effect.Async
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.apache.kafka.common.acl.AclBindingFilter
-import org.apache.kafka.common.errors.{
-  ClusterAuthorizationException,
-  InvalidRequestException,
-  SecurityDisabledException,
-  UnsupportedVersionException
-}
+import org.apache.kafka.common.errors.{ClusterAuthorizationException, SecurityDisabledException}
 
-import kui.kafka.{AdminClientPool, KafkaFutures}
+import kui.kafka.{AdminClientPool, KafkaErrorMapper, KafkaFutures}
 import kui.kernel.cluster.{AdminTuning, ClusterConnection}
 
 /** Asks a cluster what it supports.
@@ -167,10 +162,9 @@ object CapabilityProbe {
   private def outcomeOf[F[_]: Async, A](call: F[A], budget: FiniteDuration): F[Outcome] =
     call.timeout(budget).attempt.map {
       case Right(_) => Outcome.Present
+      case Left(failure) if KafkaErrorMapper.isUnsupportedRpc(failure) => Outcome.Absent
       case Left(failure) =>
         KafkaFutures.unwrap(failure) match {
-          case _: UnsupportedVersionException => Outcome.Absent
-          case _: InvalidRequestException => Outcome.Absent
           case _: SecurityDisabledException => Outcome.Absent
           case _: ClusterAuthorizationException => Outcome.Absent
           // A timeout, a broken connection, anything unmapped: KUI could not ask.

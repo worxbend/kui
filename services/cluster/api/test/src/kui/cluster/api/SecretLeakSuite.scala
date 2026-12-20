@@ -66,6 +66,7 @@ final class SecretLeakSuite extends CatsEffectSuite {
 
   private val profile = ClusterFixtures.profile()
   private val canary = ClusterFixtures.Canary
+  private val base64Canary = ClusterFixtures.Base64Canary
 
   private val topologyView =
     TopologyView(
@@ -92,8 +93,8 @@ final class SecretLeakSuite extends CatsEffectSuite {
       mechanism = Some("SCRAM-SHA-512"),
       username = Some("kui-service"),
       password = Some(Secret(canary)),
-      truststore = Some(StoreMaterialWrite(Secret(canary), Some(Secret(canary)))),
-      keystore = Some(StoreMaterialWrite(Secret(canary), Some(Secret(canary)))),
+      truststore = Some(StoreMaterialWrite(Secret(base64Canary), Some(Secret(canary)))),
+      keystore = Some(StoreMaterialWrite(Secret(base64Canary), Some(Secret(canary)))),
       verifyHostname = true
     ),
     properties = Map("ssl.truststore.password" -> canary),
@@ -313,7 +314,10 @@ final class SecretLeakSuite extends CatsEffectSuite {
 
   test("onlyTheProfileEndpointEmitsASecret") {
     responses.map { (_, answers) =>
-      val leaking = answers.collect { case (request, response) if response.body.contains(canary) => request }
+      val leaking = answers.collect {
+        case (request, response) if response.body.contains(canary) || response.body.contains(base64Canary) =>
+          request
+      }
       assertEquals(
         leaking,
         List("GET /internal/v1/clusters/prod-eu/profile"),
@@ -348,11 +352,13 @@ final class SecretLeakSuite extends CatsEffectSuite {
         } yield {
           val logged = entries.map(entry => entry.message + entry.context.mkString(" ")).mkString("\n")
           assert(!logged.contains(canary), logged)
+          assert(!logged.contains(base64Canary), logged)
 
           val attributes = spans
             .flatMap(span => span.getAttributes.asMap().values().toArray.toList.map(_.toString))
             .mkString("\n")
           assert(!attributes.contains(canary), attributes)
+          assert(!attributes.contains(base64Canary), attributes)
           assert(spans.nonEmpty, "no span was recorded, so this assertion proved nothing")
         }
       }

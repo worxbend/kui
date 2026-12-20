@@ -11,7 +11,7 @@ import cats.effect.kernel.{Async, Clock, Outcome, Ref, Resource}
 import cats.effect.std.Supervisor
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import io.circe.parser
+import io.circe.{parser, HCursor}
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.*
 import sttp.model.{HeaderNames, Uri}
@@ -353,6 +353,32 @@ object UpstreamCredentials {
       closed: Boolean = false
   )
 
+  /** Pure classification of [[OAuthState]] shared by the lock-free fast path and the atomic claim step. */
+  private enum StateDecision[F[_]] {
+    case Closed[F[_]]() extends StateDecision[F]
+    case Serve[F[_]](cached: CachedToken) extends StateDecision[F]
+    case Await[F[_]](
+        running: Deferred[F, Either[Failure, CachedToken]],
+        fallback: Option[CachedToken]
+    ) extends StateDecision[F]
+    case NeedsFetch[F[_]](fallback: Option[CachedToken]) extends StateDecision[F]
+  }
+
+  private def inspectState[F[_]](now: FiniteDuration, current: OAuthState[F]): StateDecision[F] =
+    if current.closed then StateDecision.Closed()
+    else {
+      val valid = current.cached.filter(_.isValid(now))
+      valid match {
+        case Some(cached) if cached.isFresh(now) => StateDecision.Serve(cached)
+        case Some(cached) if current.retryAfter.exists(now < _) => StateDecision.Serve(cached)
+        case _ =>
+          current.refreshing match {
+            case Some(running) => StateDecision.Await(running, valid)
+            case None => StateDecision.NeedsFetch(valid)
+          }
+      }
+    }
+
   /** What one call to the token source does, decided atomically against the shared state. */
   sealed private trait TokenStep[F[_]]
 
@@ -462,19 +488,11 @@ object UpstreamCredentials {
     private def cachedToken: F[Either[Failure, CachedToken]] =
       Clock[F].monotonic.flatMap { now =>
         state.get.flatMap { current =>
-          if current.closed then closedResult
-          else {
-            val valid = current.cached.filter(_.isValid(now))
-
-            valid match {
-              case Some(cached) if cached.isFresh(now) => cached.asRight[Failure].pure[F]
-              case Some(cached) if current.retryAfter.exists(now < _) => cached.asRight[Failure].pure[F]
-              case _ =>
-                current.refreshing match {
-                  case Some(running) => running.get.flatMap(orFallback(valid))
-                  case None => claimOrAwaitRefresh(now)
-                }
-            }
+          inspectState(now, current) match {
+            case StateDecision.Closed() => closedResult
+            case StateDecision.Serve(cached) => cached.asRight[Failure].pure[F]
+            case StateDecision.Await(running, fallback) => running.get.flatMap(orFallback(fallback))
+            case StateDecision.NeedsFetch(_) => claimOrAwaitRefresh(now)
           }
         }
       }
@@ -497,19 +515,12 @@ object UpstreamCredentials {
     private def next(now: FiniteDuration, candidate: Deferred[F, Either[Failure, CachedToken]])(
         current: OAuthState[F]
     ): (OAuthState[F], TokenStep[F]) =
-      if current.closed then (current, TokenStep.Closed())
-      else {
-        val valid = current.cached.filter(_.isValid(now))
-
-        valid match {
-          case Some(cached) if cached.isFresh(now) => (current, TokenStep.Serve(cached))
-          case Some(cached) if current.retryAfter.exists(now < _) => (current, TokenStep.Serve(cached))
-          case _ =>
-            current.refreshing match {
-              case Some(running) => (current, TokenStep.Await(running, valid))
-              case None => (current.copy(refreshing = Some(candidate)), TokenStep.Fetch(candidate, valid))
-            }
-        }
+      inspectState(now, current) match {
+        case StateDecision.Closed() => (current, TokenStep.Closed())
+        case StateDecision.Serve(cached) => (current, TokenStep.Serve(cached))
+        case StateDecision.Await(running, fallback) => (current, TokenStep.Await(running, fallback))
+        case StateDecision.NeedsFetch(fallback) =>
+          (current.copy(refreshing = Some(candidate)), TokenStep.Fetch(candidate, fallback))
       }
 
     /** A refresh's outcome for one caller: the outcome itself, unless it is a transient failure and the token
@@ -524,14 +535,24 @@ object UpstreamCredentials {
         case _ => result.pure[F]
       }
 
+    private def isActiveGate(
+        current: OAuthState[F],
+        gate: Deferred[F, Either[Failure, CachedToken]]
+    ): Boolean =
+      !current.closed && current.refreshing.exists(_ eq gate)
+
+    private def updateIfActiveGate(
+        gate: Deferred[F, Either[Failure, CachedToken]]
+    )(update: OAuthState[F] => OAuthState[F]): F[Unit] =
+      state.update(current => if isActiveGate(current, gate) then update(current) else current)
+
     /** Runs the refresh `gate` announces on the supervisor. If it cannot even be started — the supervisor is
       * already closed because the credentials are being released — the gate is completed with a typed failure
       * at once, so neither this caller nor any later one waits on a refresh that will never run.
       */
     private def start(gate: Deferred[F, Either[Failure, CachedToken]]): F[Unit] =
       state.get.flatMap { current =>
-        if current.closed || !current.refreshing.exists(_ eq gate) then
-          gate.complete(Left(Failure.Transport)).void
+        if !isActiveGate(current, gate) then gate.complete(Left(Failure.Transport)).void
         else
           supervisor
             .supervise(refresh(gate))
@@ -555,25 +576,14 @@ object UpstreamCredentials {
     ): F[Unit] = {
       val updateState = result match {
         case Right(fresh) =>
-          state.update { current =>
-            if current.closed || !current.refreshing.exists(_ eq gate) then current
-            else current.copy(cached = Some(fresh), refreshing = None, retryAfter = None)
-          }
+          updateIfActiveGate(gate)(_.copy(cached = Some(fresh), refreshing = None, retryAfter = None))
         case Left(failure) if isTransient(failure) =>
           Clock[F].monotonic.attempt.flatMap { nowOpt =>
-            state.update { current =>
-              if current.closed || !current.refreshing.exists(_ eq gate) then current
-              else {
-                val retryAfter = nowOpt.toOption.map(_ + EarlyRefreshRetryInterval)
-                current.copy(refreshing = None, retryAfter = retryAfter)
-              }
-            }
+            val retryAfter = nowOpt.toOption.map(_ + EarlyRefreshRetryInterval)
+            updateIfActiveGate(gate)(_.copy(refreshing = None, retryAfter = retryAfter))
           }
         case Left(_) =>
-          state.update { current =>
-            if current.closed || !current.refreshing.exists(_ eq gate) then current
-            else current.copy(refreshing = None, retryAfter = None)
-          }
+          updateIfActiveGate(gate)(_.copy(refreshing = None, retryAfter = None))
       }
 
       updateState.guarantee(gate.complete(result).void)
@@ -590,45 +600,10 @@ object UpstreamCredentials {
       endpoint match {
         case Left(_) => Failure.Transport.asLeft[CachedToken].pure[F]
         case Right(tokenUri) =>
-          val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
-          val sent = basicRequest
-            .post(tokenUri)
-            .attribute(UpstreamClient.ExactEndpointPathTag, true)
-            .auth
-            .basic(config.clientId, config.clientSecret.value)
-            .body(form)
-            .followRedirects(false)
-            .readTimeout(settings.requestTimeout)
-            // Http4sBackend enforces this while receiving the stream. ResponseAsInputStream is not supported
-            // by Http4sBackend, so the shared OAuth transport must cap before `asStringAlways` instead of
-            // delegating to BoundedResponse's InputStream reader.
-            .maxResponseBodyLength(settings.maxResponseBytes)
-            .response(asStringAlways)
-
-          val call = sent
+          val call = buildTokenRequest(tokenUri)
             .send(backend)
             .attempt
-            .flatMap {
-              case Left(error)
-                  if UpstreamClient.isResponseLimitCause(error) ||
-                    UpstreamClient.isResponseLimitFailure(error) =>
-                Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
-              case Left(UpstreamFailure(_: InfrastructureError.Timeout)) =>
-                Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
-              case Left(error) if Failover.isTimeoutCause(error) =>
-                Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
-              case Left(_) =>
-                Failure.Transport.asLeft[CachedToken].pure[F]
-              // BackendStub does not enforce request options, and a non-JVM backend may only expose a
-              // materialized body. Keep a defensive byte check here while production's Http4sBackend rejects
-              // the stream before allocation.
-              case Right(response)
-                  if UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes) =>
-                Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft[CachedToken].pure[F]
-              case Right(response) if !response.code.isSuccess =>
-                Failure.Rejected(response.code.code).asLeft[CachedToken].pure[F]
-              case Right(response) => parse(response.body, requestedAt).pure[F]
-            }
+            .map(classifyTokenResponse(_, requestedAt))
 
           if enforceOuterTimeout then
             call.timeoutTo(
@@ -638,44 +613,90 @@ object UpstreamCredentials {
           else call
       }
 
-    private def parse(body: String, requestedAt: FiniteDuration): Either[Failure, CachedToken] =
-      parser.parse(body).leftMap(_ => Failure.Malformed(MalformedReason.InvalidJson)).flatMap { json =>
-        if !json.isObject then Failure.Malformed(MalformedReason.InvalidJson).asLeft
-        else {
-          val cursor = json.hcursor
-          val token = cursor.downField("access_token").focus match {
-            case None => Failure.Malformed(MalformedReason.MissingToken).asLeft
-            case Some(value) =>
-              value.asString match {
-                case None => Failure.Malformed(MalformedReason.InvalidToken).asLeft
-                case Some(raw) if raw.trim.isEmpty =>
-                  Failure.Malformed(MalformedReason.EmptyToken).asLeft
-                case Some(raw) if !BearerTokenPattern.matcher(raw).matches() =>
-                  Failure.Malformed(MalformedReason.InvalidToken).asLeft
-                case Some(raw) => Secret(raw).asRight
-              }
-          }
-          val expires = cursor.downField("expires_in").focus match {
-            case None => Failure.Malformed(MalformedReason.MissingExpiry).asLeft
-            case Some(value) =>
-              value.asNumber.flatMap(_.toLong) match {
-                case Some(seconds) if seconds > 0L && seconds <= MaxTokenLifetime.toSeconds =>
-                  seconds.seconds.asRight
-                case _ => Failure.Malformed(MalformedReason.InvalidExpiry).asLeft
-              }
-          }
+    private def buildTokenRequest(tokenUri: Uri): Request[String] = {
+      val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
+      basicRequest
+        .post(tokenUri)
+        .attribute(UpstreamClient.ExactEndpointPathTag, true)
+        .auth
+        .basic(config.clientId, config.clientSecret.value)
+        .body(form)
+        .followRedirects(false)
+        .readTimeout(settings.requestTimeout)
+        // Http4sBackend enforces this while receiving the stream. ResponseAsInputStream is not supported
+        // by Http4sBackend, so the shared OAuth transport must cap before `asStringAlways` instead of
+        // delegating to BoundedResponse's InputStream reader.
+        .maxResponseBodyLength(settings.maxResponseBytes)
+        .response(asStringAlways)
+    }
 
-          (token, expires).mapN { (value, lifetime) =>
-            val margin = settings.refreshBefore.min(lifetime / 2L)
-            val expiresAt = requestedAt + lifetime
-            CachedToken(
-              token = value,
-              authorizationHeader = s"Bearer ${value.value}",
-              refreshAt = expiresAt - margin,
-              expiresAt = expiresAt
-            )
+    private def classifyTokenResponse(
+        outcome: Either[Throwable, Response[String]],
+        requestedAt: FiniteDuration
+    ): Either[Failure, CachedToken] =
+      outcome match {
+        case Left(error)
+            if UpstreamClient.isResponseLimitCause(error) ||
+              UpstreamClient.isResponseLimitFailure(error) =>
+          Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft
+        case Left(UpstreamFailure(_: InfrastructureError.Timeout)) =>
+          Failure.TimedOut(settings.requestTimeout).asLeft
+        case Left(error) if Failover.isTimeoutCause(error) =>
+          Failure.TimedOut(settings.requestTimeout).asLeft
+        case Left(_) =>
+          Failure.Transport.asLeft
+        // BackendStub does not enforce request options, and a non-JVM backend may only expose a
+        // materialized body. Keep a defensive byte check here while production's Http4sBackend rejects
+        // the stream before allocation.
+        case Right(response)
+            if UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes) =>
+          Failure.ResponseTooLarge(settings.maxResponseBytes).asLeft
+        case Right(response) if !response.code.isSuccess =>
+          Failure.Rejected(response.code.code).asLeft
+        case Right(response) =>
+          parse(response.body, requestedAt)
+      }
+
+    private def parse(body: String, requestedAt: FiniteDuration): Either[Failure, CachedToken] =
+      for {
+        json <- parser.parse(body).leftMap(_ => Failure.Malformed(MalformedReason.InvalidJson))
+        _ <- Either.cond(json.isObject, (), Failure.Malformed(MalformedReason.InvalidJson))
+        cursor = json.hcursor
+        token <- parseAccessToken(cursor)
+        lifetime <- parseLifetime(cursor)
+      } yield {
+        val margin = settings.refreshBefore.min(lifetime / 2L)
+        val expiresAt = requestedAt + lifetime
+        CachedToken(
+          token = token,
+          authorizationHeader = s"Bearer ${token.value}",
+          refreshAt = expiresAt - margin,
+          expiresAt = expiresAt
+        )
+      }
+
+    private def parseAccessToken(cursor: HCursor): Either[Failure, Secret[String]] =
+      cursor.downField("access_token").focus match {
+        case None => Failure.Malformed(MalformedReason.MissingToken).asLeft
+        case Some(value) =>
+          value.asString match {
+            case None => Failure.Malformed(MalformedReason.InvalidToken).asLeft
+            case Some(raw) if raw.trim.isEmpty => Failure.Malformed(MalformedReason.EmptyToken).asLeft
+            case Some(raw) if !BearerTokenPattern.matcher(raw).matches() =>
+              Failure.Malformed(MalformedReason.InvalidToken).asLeft
+            case Some(raw) => Secret(raw).asRight
           }
-        }
+      }
+
+    private def parseLifetime(cursor: HCursor): Either[Failure, FiniteDuration] =
+      cursor.downField("expires_in").focus match {
+        case None => Failure.Malformed(MalformedReason.MissingExpiry).asLeft
+        case Some(value) =>
+          value.asNumber.flatMap(_.toLong) match {
+            case Some(seconds) if seconds > 0L && seconds <= MaxTokenLifetime.toSeconds =>
+              seconds.seconds.asRight
+            case _ => Failure.Malformed(MalformedReason.InvalidExpiry).asLeft
+          }
       }
 
     private val endpoint: Either[String, Uri] = Uri.parse(config.tokenEndpoint.value)

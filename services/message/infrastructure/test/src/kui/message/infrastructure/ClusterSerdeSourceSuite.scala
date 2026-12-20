@@ -133,7 +133,8 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
   }
 
   /** A stand-in for the registry serde once its registry answers: it claims payloads that start with the
-    * Confluent magic byte, which is what auto-detection asks it, and decodes them.
+    * Confluent magic byte, which is what auto-detection asks it, and decodes/encodes them with the 5-byte
+    * wire header.
     */
   private object RecoveredRegistry extends SimpleSerde[IO] {
     val name: SerdeName = registry
@@ -141,7 +142,7 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
     def decode(headers: List[RawHeader], bytes: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
       Right(DeserializeResult.json("""{"id":"o-1"}"""))
     def encode(input: String, headers: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
-      encodeFailure("not under test")
+      Right(Array[Byte](0, 0, 0, 0, 11) ++ input.getBytes("UTF-8"))
     def claims(sample: Array[Byte]): Boolean = sample.headOption.contains(0.toByte)
   }
 
@@ -669,5 +670,96 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
         assertEquals(metrics, List((brokenName, topic, SerializeFailureReason.Encode)), s"mode=$mode")
       }
     }
+  }
+
+  test(
+    "serialize with no explicit serde refuses with SerdeUnavailable when configured SchemaRegistry is down"
+  ) {
+    for {
+      recorded <- Ref.of[IO, List[(SerdeName, TopicName, SerializeFailureReason)]](Nil)
+      outcomes <- ClusterSerdes.resource[IO](profile, List(brokenFactory)).use { serdes =>
+        val source = new ClusterSerdeSource[IO](Map(cluster -> serdes), recordingMetrics(recorded))
+        for {
+          implicitProduce <- source.serialize(
+            cluster,
+            topic,
+            Target.Value,
+            requested = None,
+            properties = Map.empty,
+            text = Some("""{"id":"7"}""")
+          )
+          tombstone <- source.serialize(
+            cluster,
+            topic,
+            Target.Value,
+            requested = None,
+            properties = Map.empty,
+            text = None
+          )
+          explicitOverride <- source.serialize(
+            cluster,
+            topic,
+            Target.Value,
+            requested = Some(SerdeName.Json),
+            properties = Map.empty,
+            text = Some("""{"id":"7"}""")
+          )
+        } yield (implicitProduce, tombstone, explicitOverride)
+      }
+      metrics <- recorded.get
+    } yield {
+      assertEquals(outcomes._1, Left(InfrastructureError.SerdeUnavailable(registry.value, Unreachable)))
+      assertEquals(outcomes._2, Right(None))
+      assertEquals(
+        outcomes._3.map(_.map(bytes => new String(bytes, "UTF-8"))),
+        Right(Some("""{"id":"7"}"""))
+      )
+      assertEquals(metrics, List((registry, topic, SerializeFailureReason.Registry)))
+    }
+  }
+
+  test("serialize with no explicit serde recovers once the configured SchemaRegistry comes back") {
+    val payload = """{"id":"o-1"}"""
+    val expectedFramed = Array[Byte](0, 0, 0, 0, 11) ++ payload.getBytes("UTF-8")
+
+    val program = for {
+      recorded <- Ref.of[IO, List[(SerdeName, TopicName, SerializeFailureReason)]](Nil)
+      outcomes <- ClusterSerdes.resource[IO](profile, List(recoveringFactory())).use { serdes =>
+        val source = new ClusterSerdeSource[IO](Map(cluster -> serdes), recordingMetrics(recorded))
+        for {
+          before <- source.serialize(cluster, topic, Target.Value, None, Map.empty, Some(payload))
+          _ <- IO.sleep(ClusterSerdes.DefaultRetryAfter)
+          after <- source.serialize(cluster, topic, Target.Value, None, Map.empty, Some(payload))
+        } yield (before, after)
+      }
+      metrics <- recorded.get
+    } yield (outcomes._1, outcomes._2, metrics)
+
+    TestControl.executeEmbed(program).map { case (before, after, metrics) =>
+      assertEquals(before, Left(InfrastructureError.SerdeUnavailable(registry.value, Unreachable)))
+      assertEquals(after.map(_.map(_.toList)), Right(Some(expectedFramed.toList)))
+      assertEquals(metrics, List((registry, topic, SerializeFailureReason.Registry)))
+    }
+  }
+
+  test(
+    "serialize still returns SerdeUnavailable when metrics recording fails on an unavailable configured serde"
+  ) {
+    val brokenMetrics = new SerdeMetrics[IO] {
+      def deserializeFailed(serde: SerdeName, target: Target, topic: TopicName): IO[Unit] = IO.unit
+      def autodetected(serde: SerdeName): IO[Unit] = IO.unit
+      def serializeFailed(serde: SerdeName, topic: TopicName, reason: SerializeFailureReason): IO[Unit] =
+        IO.raiseError(new IllegalStateException("metrics backend down"))
+    }
+
+    ClusterSerdes
+      .resource[IO](profile, List(brokenFactory))
+      .use { serdes =>
+        new ClusterSerdeSource[IO](Map(cluster -> serdes), brokenMetrics)
+          .serialize(cluster, topic, Target.Value, None, Map.empty, Some("""{"id":"7"}"""))
+      }
+      .map(result =>
+        assertEquals(result, Left(InfrastructureError.SerdeUnavailable(registry.value, Unreachable)))
+      )
   }
 }

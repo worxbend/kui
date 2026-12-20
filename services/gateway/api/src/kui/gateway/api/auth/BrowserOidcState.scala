@@ -2,10 +2,9 @@ package kui.gateway.api.auth
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.time.Instant
 
 import scala.collection.immutable.TreeMap
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
 import cats.effect.kernel.{Clock, Ref, Sync}
 import cats.syntax.all.*
@@ -31,7 +30,7 @@ final class BrowserOidcState[F[_]: Sync] private (
     * the earliest pending expiry (clamped to >= 1 second) when the table is at [[maxEntries]].
     */
   private[auth] def bindWithRetryAfter(session: SessionId, state: String): F[Option[FiniteDuration]] =
-    Clock[F].realTimeInstant.flatMap { now =>
+    Clock[F].monotonic.flatMap { now =>
       pending.modify { current =>
         val live = current.prune(now)
         if live.entries.size >= maxEntries && !live.entries.contains(session) then {
@@ -46,7 +45,7 @@ final class BrowserOidcState[F[_]: Sync] private (
             case Some(old) => live.byExpiry - ((old.expiresAt, old.seq))
             case None => live.byExpiry
           }
-          val expiresAt = now.plusSeconds(BrowserOidcState.TtlSeconds)
+          val expiresAt = now + BrowserOidcState.Ttl
           val seq = live.nextSeq
           val next = BrowserOidcState.State(
             entries = live.entries.updated(session, BrowserOidcState.Entry(state, expiresAt, seq)),
@@ -62,7 +61,7 @@ final class BrowserOidcState[F[_]: Sync] private (
     bindWithRetryAfter(session, state).map(_.isEmpty)
 
   def consume(session: SessionId, state: String): F[Boolean] =
-    Clock[F].realTimeInstant.flatMap { now =>
+    Clock[F].monotonic.flatMap { now =>
       pending.modify { current =>
         val live = current.prune(now)
         live.entries.get(session) match {
@@ -81,7 +80,7 @@ final class BrowserOidcState[F[_]: Sync] private (
 object BrowserOidcState {
 
   val DefaultMaxEntries: Int = 10_000
-  private val TtlSeconds: Long = 600L
+  private val Ttl: FiniteDuration = 600.seconds
 
   /** Whether the `state` a callback carries is the one bound to this browser, compared in constant time.
     *
@@ -96,24 +95,22 @@ object BrowserOidcState {
       presented.getBytes(StandardCharsets.UTF_8)
     )
 
-  private given Ordering[Instant] = (a: Instant, b: Instant) => a.compareTo(b)
-
-  final private case class Entry(state: String, expiresAt: Instant, seq: Long)
+  final private case class Entry(state: String, expiresAt: FiniteDuration, seq: Long)
 
   final private case class State(
       entries: Map[SessionId, Entry],
-      byExpiry: TreeMap[(Instant, Long), SessionId],
+      byExpiry: TreeMap[(FiniteDuration, Long), SessionId],
       nextSeq: Long
   ) {
-    def prune(now: Instant): State = {
+    def prune(now: FiniteDuration): State = {
       @annotation.tailrec
       def loop(
           curEntries: Map[SessionId, Entry],
-          curExpiry: TreeMap[(Instant, Long), SessionId],
+          curExpiry: TreeMap[(FiniteDuration, Long), SessionId],
           changed: Boolean
       ): State =
         curExpiry.headOption match {
-          case Some((expiryKey @ (expiresAt, _), session)) if !expiresAt.isAfter(now) =>
+          case Some((expiryKey @ (expiresAt, _), session)) if now >= expiresAt =>
             loop(curEntries - session, curExpiry - expiryKey, changed = true)
           case _ =>
             if changed then State(curEntries, curExpiry, nextSeq) else this
@@ -124,7 +121,7 @@ object BrowserOidcState {
   }
 
   private object State {
-    val Empty: State = State(Map.empty, TreeMap.empty[(Instant, Long), SessionId], 0L)
+    val Empty: State = State(Map.empty, TreeMap.empty[(FiniteDuration, Long), SessionId], 0L)
   }
 
   /** Allocates fresh pending-state storage suspended in `F`. Preferred in production wiring (ADR-010). */

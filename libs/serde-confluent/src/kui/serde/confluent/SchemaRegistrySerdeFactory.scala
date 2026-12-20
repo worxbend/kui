@@ -45,10 +45,6 @@ object SchemaRegistrySerdeFactory {
   /** The subject the probe asks about. Nothing may ever register it; the 404 *is* the healthy answer. */
   val ProbeSubject: String = "kui-schema-registry-probe-subject"
 
-  private val Description: String =
-    "Reads and writes payloads carrying a Confluent Schema Registry header, fetching each record's schema " +
-      "from the registry by the id in the record."
-
   /** @param underlying
     *   the raw HTTP transport. Supplied rather than constructed so that a suite can hand in a stub backend
     *   and exercise the whole assembly - probe, caches, decode - without a socket, exactly as
@@ -62,15 +58,17 @@ object SchemaRegistrySerdeFactory {
       logger: StructuredLogger[F],
       metrics: CacheMetrics[F]
   ): SerdeFactory[F] =
-    withCredentials[F](
-      config,
-      SchemaRegistry.credentialsFor[F](config.auth),
-      underlying,
-      telemetry,
-      service,
-      logger,
-      metrics
-    )
+    SchemaRegistry.credentialsFor[F](config.auth) match {
+      case Right(credentials) =>
+        withCredentials[F](config, credentials, underlying, telemetry, service, logger, metrics)
+      case Left(error) =>
+        new SerdeFactory[F] {
+          val name: SerdeName = SerdeName.SchemaRegistry
+          val describe: SerdeDescription = SchemaRegistrySerde.Description
+          def create(profile: SerdeProfile): Resource[F, Either[String, Serde[F]]] =
+            Resource.pure(Left(error.message))
+        }
+    }
 
   /** Builds a Schema Registry serde factory using a caller-owned [[UpstreamCredentials]] seam (such as OAuth
     * client credentials) instead of static [[SchemaRegistryConfig.auth]].
@@ -97,7 +95,7 @@ object SchemaRegistrySerdeFactory {
 
     val name: SerdeName = SerdeName.SchemaRegistry
 
-    val describe: SerdeDescription = SerdeDescription(name, Description, coveredByIntegrationTest = false)
+    val describe: SerdeDescription = SchemaRegistrySerde.Description
 
     def create(profile: SerdeProfile): Resource[F, Either[String, Serde[F]]] =
       assemble(

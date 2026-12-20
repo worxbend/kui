@@ -58,44 +58,51 @@ object ResourceAccess {
     * [[Resource.Connector]], missing actions fall back to the matching parent [[Resource.Connect]] action via
     * [[Action.onParentConnect]], keeping connector/connect inheritance consistent with [[connector]].
     */
-  def anyNamed(resource: Resource, actions: Action*): ResourceAccess = {
-    val actionSet = actions.toSet
+  def anyNamedSet(resource: Resource, actions: Set[Action]): ResourceAccess = {
     val fallback =
-      if resource == Resource.Connector && actionSet.nonEmpty && actionSet.forall(_.onParentConnect.isDefined)
+      if resource == Resource.Connector && actions.nonEmpty && actions.forall(_.onParentConnect.isDefined)
       then
         Some(
           ResourceAccess(
             Resource.Connect,
             None,
-            actionSet.flatMap(_.onParentConnect),
+            actions.flatMap(_.onParentConnect),
             None,
             anyNamed = true
           )
         )
       else None
 
-    ResourceAccess(resource, None, actionSet, fallback, anyNamed = true)
+    ResourceAccess(resource, None, actions, fallback, anyNamed = true)
   }
 
-  /** A connector access, with the fallback to its parent connect cluster attached.
+  /** Varargs convenience overload of [[anyNamedSet]]. */
+  def anyNamed(resource: Resource, actions: Action*): ResourceAccess =
+    anyNamedSet(resource, actions.toSet)
+
+  /** A connector access, with the fallback to its parent connect cluster attached, taking a pre-built action
+    * set.
     *
     * The connector is named `"<connect>/<connector>"` because that is the name Kafbat's patterns are written
     * against; the fallback is named with the connect cluster alone.
     */
-  def connector(connect: String, connector: String, actions: Action*): ResourceAccess = {
-    val actionSet = actions.toSet
+  def connectorSet(connect: String, connector: String, actions: Set[Action]): ResourceAccess = {
     val fallback =
-      if actionSet.nonEmpty && actionSet.forall(_.onParentConnect.isDefined) then
-        Some(ResourceAccess(Resource.Connect, Some(connect), actionSet.flatMap(_.onParentConnect), None))
+      if actions.nonEmpty && actions.forall(_.onParentConnect.isDefined) then
+        Some(ResourceAccess(Resource.Connect, Some(connect), actions.flatMap(_.onParentConnect), None))
       else None
 
     ResourceAccess(
       resource = Resource.Connector,
       name = Some(s"$connect/$connector"),
-      actions = actionSet,
+      actions = actions,
       fallback = fallback
     )
   }
+
+  /** Varargs convenience overload of [[connectorSet]]. */
+  def connector(connect: String, connector: String, actions: Action*): ResourceAccess =
+    connectorSet(connect, connector, actions.toSet)
 
   /** Parses a canonical `"<connect>/<connector>"` connector resource name into `(connect, connector)`.
     *
@@ -305,11 +312,20 @@ object Rbac {
       clusterGateFor(policy, heldRoles, request.cluster)
         .orElse(readOnlyGate(flags, request.cluster, request.resources))
         .getOrElse {
-          val granted = effectivePermissionsFor(policy, heldRoles, request.cluster)
-          request.resources.iterator
-            .map(access => resourceGate(granted, access))
-            .collectFirst { case denied: Decision.Denied => denied }
-            .getOrElse(Decision.Allowed)
+          val useDefault = !hasClusterRolePermissions(heldRoles, request.cluster)
+
+          @tailrec
+          def checkResources(remaining: List[ResourceAccess]): Decision =
+            remaining match {
+              case Nil => Decision.Allowed
+              case access :: tail =>
+                resourceGate(policy, heldRoles, request.cluster, useDefault, access) match {
+                  case denied: Decision.Denied => denied
+                  case Decision.Allowed => checkResources(tail)
+                }
+            }
+
+          checkResources(request.resources)
         }
     }
 
@@ -430,18 +446,13 @@ object Rbac {
 
       if clusterGateFor(policy, heldRoles, cluster).isDefined then VisibilityScope.DenyAll
       else {
-        val granted = effectivePermissionsFor(policy, heldRoles, cluster)
-        val patterns = granted.collect {
-          case Permission(r, Some(pattern), actions) if r == resource && actions.contains(action) => pattern
-        }
+        val useDefault = !hasClusterRolePermissions(heldRoles, cluster)
+        val patterns = patternsForResource(policy, heldRoles, cluster, useDefault, resource, action)
 
         if resource == Resource.Connector then {
           val connectPatterns = action.onParentConnect match {
             case Some(parentAction) =>
-              granted.collect {
-                case Permission(Resource.Connect, Some(pattern), actions) if actions.contains(parentAction) =>
-                  pattern
-              }
+              patternsForResource(policy, heldRoles, cluster, useDefault, Resource.Connect, parentAction)
             case None => Nil
           }
 
@@ -452,6 +463,39 @@ object Rbac {
         else VisibilityScope.Matching(patterns)
       }
     }
+
+  private def patternsForResource(
+      policy: RbacPolicy,
+      heldRoles: List[Role],
+      cluster: Option[ClusterId],
+      useDefault: Boolean,
+      resource: Resource,
+      action: Action
+  ): List[ResourcePattern] = {
+    val builder = List.newBuilder[ResourcePattern]
+
+    def collectFrom(perms: List[Permission]): Unit =
+      perms.foreach { perm =>
+        perm.value match {
+          case Some(pattern) if perm.actions.contains(action) =>
+            val _ = builder.addOne(pattern)
+          case _ => ()
+        }
+      }
+
+    if useDefault then
+      policy.defaultRole.foreach(d => collectFrom(d.permissionsByResource.getOrElse(resource, Nil)))
+    else
+      heldRoles.foreach { role =>
+        if cluster.forall(role.clusters.contains) then
+          collectFrom(role.permissionsByResource.getOrElse(resource, Nil))
+      }
+
+    builder.result().distinct
+  }
+
+  private def hasClusterRolePermissions(heldRoles: List[Role], cluster: Option[ClusterId]): Boolean =
+    heldRoles.exists(role => cluster.forall(role.clusters.contains) && role.permissions.nonEmpty)
 
   private def matchesConnector(
       name: String,
@@ -484,11 +528,11 @@ object Rbac {
       cluster: Option[ClusterId],
       resources: List[ResourceAccess]
   ): Option[Decision.Denied] =
-    if !flags.readOnly then None
+    if !flags.readOnly || cluster.isEmpty || !resources.exists(_.actions.exists(_.isAlter)) then None
     else
-      cluster.flatMap { id =>
+      cluster.map { id =>
         val altering = resources.flatMap(_.actions).filter(_.isAlter).toSet
-        Option.when(altering.nonEmpty)(Decision.Denied(DenialReason.ReadOnlyCluster(id, altering)))
+        Decision.Denied(DenialReason.ReadOnlyCluster(id, altering))
       }
 
   /** The cluster gate: hold a role naming this cluster, or fall through to the default role. */
@@ -510,8 +554,14 @@ object Rbac {
     * direct connector permissions are evaluated against the parent connect cluster, so partial grants split
     * across `Resource.Connector` and `Resource.Connect` combine cleanly.
     */
-  private def resourceGate(granted: List[Permission], access: ResourceAccess): Decision = {
-    val missing = missingActions(granted, access, access.actions)
+  private def resourceGate(
+      policy: RbacPolicy,
+      heldRoles: List[Role],
+      cluster: Option[ClusterId],
+      useDefault: Boolean,
+      access: ResourceAccess
+  ): Decision = {
+    val missing = missingActionsFor(policy, heldRoles, cluster, useDefault, access, access.actions)
 
     if missing.isEmpty then Decision.Allowed
     else {
@@ -519,7 +569,8 @@ object Rbac {
         case Some(parent) if access.resource == Resource.Connector && parent.resource == Resource.Connect =>
           val mappedParentActions =
             missing.flatMap(action => action.onParentConnect.filter(parent.actions.contains))
-          val missingOnParent = missingActions(granted, parent, mappedParentActions)
+          val missingOnParent =
+            missingActionsFor(policy, heldRoles, cluster, useDefault, parent, mappedParentActions)
           missing.filter { action =>
             action.onParentConnect match {
               case Some(parentAction) if parent.actions.contains(parentAction) =>
@@ -529,7 +580,7 @@ object Rbac {
           }
 
         case Some(parent) =>
-          if fallbackAllows(granted, parent) then Set.empty else missing
+          if fallbackAllows(policy, heldRoles, cluster, useDefault, parent) then Set.empty else missing
 
         case None =>
           missing
@@ -541,15 +592,58 @@ object Rbac {
   }
 
   @tailrec
-  private def fallbackAllows(granted: List[Permission], current: ResourceAccess): Boolean = {
-    val missing = missingActions(granted, current, current.actions)
+  private def fallbackAllows(
+      policy: RbacPolicy,
+      heldRoles: List[Role],
+      cluster: Option[ClusterId],
+      useDefault: Boolean,
+      current: ResourceAccess
+  ): Boolean = {
+    val missing = missingActionsFor(policy, heldRoles, cluster, useDefault, current, current.actions)
     if missing.isEmpty then true
     else
       current.fallback match {
-        case Some(next) => fallbackAllows(granted, next)
+        case Some(next) => fallbackAllows(policy, heldRoles, cluster, useDefault, next)
         case None => false
       }
   }
+
+  private def missingActionsFor(
+      policy: RbacPolicy,
+      heldRoles: List[Role],
+      cluster: Option[ClusterId],
+      useDefault: Boolean,
+      access: ResourceAccess,
+      missing: Set[Action]
+  ): Set[Action] =
+    if missing.isEmpty then missing
+    else if useDefault then
+      policy.defaultRole match {
+        case Some(default) =>
+          missingActions(default.permissionsByResource.getOrElse(access.resource, Nil), access, missing)
+        case None => missing
+      }
+    else {
+      @tailrec
+      def loop(remainingRoles: List[Role], currentMissing: Set[Action]): Set[Action] =
+        if currentMissing.isEmpty then currentMissing
+        else
+          remainingRoles match {
+            case Nil => currentMissing
+            case role :: tail =>
+              val nextMissing =
+                if cluster.forall(role.clusters.contains) then
+                  missingActions(
+                    role.permissionsByResource.getOrElse(access.resource, Nil),
+                    access,
+                    currentMissing
+                  )
+                else currentMissing
+              loop(tail, nextMissing)
+          }
+
+      loop(heldRoles, missing)
+    }
 
   @tailrec
   private def missingActions(

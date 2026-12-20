@@ -32,7 +32,8 @@ import kui.cluster.infrastructure.{
   ClusterAdminAdapter,
   ClusterAdminClients,
   ConnectivityProbeAdapter,
-  KafkaPartitionSweeper
+  KafkaPartitionSweeper,
+  UrlBootstrapPolicy
 }
 import kui.config.store.*
 import kui.config.{ClusterConfig, StoreConfig, UrlPolicy}
@@ -214,7 +215,12 @@ object ClusterBootstrap {
       topology = ClusterTopologyUseCase.make[F](registry, snapshots, logger)
       brokers = BrokerDetailUseCase.make[F](registry, snapshots, admin, logger)
       capabilities = CapabilityReportUseCase.make[F](registry, snapshots)
-      write = ClusterWriteUseCase.make[F](registry, clusterStore, logger)
+      write = ClusterWriteUseCase.make[F](
+        registry,
+        clusterStore,
+        logger,
+        UrlBootstrapPolicy[F](urlPolicy)
+      )
       uiSettings = new UiSettingsUseCase[F](
         registry,
         UiSettingsStore.fromRepository(new StoredUiSettingsAdapter[F](configStore))

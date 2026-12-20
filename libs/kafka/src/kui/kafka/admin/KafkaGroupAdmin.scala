@@ -16,11 +16,7 @@ import org.apache.kafka.clients.admin.{
   ListGroupsOptions
 }
 import org.apache.kafka.clients.consumer.OffsetAndMetadata
-import org.apache.kafka.common.errors.{
-  GroupIdNotFoundException,
-  InvalidRequestException,
-  UnsupportedVersionException
-}
+import org.apache.kafka.common.errors.GroupIdNotFoundException
 import org.apache.kafka.common.{GroupState as KafkaGroupState, KafkaFuture}
 import org.typelevel.log4cats.Logger
 
@@ -189,11 +185,7 @@ object KafkaGroupAdmin {
         .getOrElse(SkipReason.Failed(ErrorCode.UpstreamUnavailable, "a coordinator did not answer"))
 
     private def isFilterUnsupported(failure: Throwable): Boolean =
-      KafkaFutures.unwrap(failure) match {
-        case _: UnsupportedVersionException => true
-        case _: InvalidRequestException => true
-        case _ => false
-      }
+      KafkaErrorMapper.isUnsupportedRpc(failure)
 
     // ---------------------------------------------------------------- describeGroups
 

@@ -531,13 +531,23 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
   }
 
   test("describeQuorumTreatsAnUnsupportedBrokerAsAbsentQuorum") {
-    val admin = adminWith { case ("describeMetadataQuorum", _) =>
-      KuiTestAdminResults.describeMetadataQuorum(new UnsupportedVersionException("zk cluster"))
-    }
+    val cases: List[Throwable] = List(
+      new UnsupportedVersionException("zk cluster"),
+      new InvalidRequestException("MSK Serverless"),
+      new CompletionException(new InvalidRequestException("wrapped MSK Serverless"))
+    )
 
-    KafkaClusterAdmin[IO](StubAdmin.pool(admin))
-      .describeQuorum(connection())
-      .map(result => assertEquals(result, Right(None)))
+    cases.foldLeft(IO.unit) { (acc, failure) =>
+      acc >> {
+        val admin = adminWith { case ("describeMetadataQuorum", _) =>
+          KuiTestAdminResults.describeMetadataQuorum(failure)
+        }
+
+        KafkaClusterAdmin[IO](StubAdmin.pool(admin))
+          .describeQuorum(connection())
+          .map(result => assertEquals(result, Right(None), clue = failure.toString))
+      }
+    }
   }
 
   test("describeQuorumReturnsNoneWhenLeaderIdIsNegativeDuringKraftElection") {
@@ -675,6 +685,61 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
         logs.exists(e => e.level == "debug" && e.message.contains("does not support authorized operations")),
         s"expected debug downgrade log, got $logs"
       )
+    }
+  }
+
+  test("describeClusterRetriesWithoutAuthorizedOperationsOnInvalidRequestException") {
+    val node1 = new Node(1, "b1", 9092)
+    val failures: List[Throwable] = List(
+      new InvalidRequestException("MSK Serverless"),
+      new CompletionException(new InvalidRequestException("wrapped MSK Serverless"))
+    )
+
+    failures.foldLeft(IO.unit) { (acc, failure) =>
+      acc >> {
+        val seenFlags = new CopyOnWriteArrayList[Boolean]()
+        val admin = adminWith { case ("describeCluster", (opts: DescribeClusterOptions) :: Nil) =>
+          val includeOps = opts.includeAuthorizedOperations()
+          val _ = seenFlags.add(includeOps)
+          if includeOps then
+            KuiTestAdminResults.describeClusterFutures(
+              KuiTestAdminResults.failed[java.util.Collection[Node]](failure),
+              KuiTestAdminResults.failed[Node](failure),
+              KuiTestAdminResults.failed[String](failure),
+              KuiTestAdminResults.failed[JSet[AclOperation]](failure)
+            )
+          else KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-msk", null)
+        }
+
+        for {
+          logger <- FakeStructuredLogger[IO]
+          calls <- Ref.of[IO, List[String]](Nil)
+          pool = recordingPool(calls, (_, call) => call(admin))
+          result <- KafkaClusterAdmin[IO](pool, Some(logger)).describeCluster(connection())
+          made <- calls.get
+          logs <- logger.entries
+        } yield {
+          assertEquals(made, List("describeCluster", "describeCluster"), failure.toString)
+          assertEquals(seenFlags.asScala.toList, List(true, false), failure.toString)
+          assertEquals(
+            result,
+            Right(
+              ClusterDescription(
+                kafkaClusterId = Some(KafkaClusterId.unsafe("cluster-msk")),
+                controller = Some(KafkaNode(broker1, "b1", 9092, None)),
+                nodes = List(KafkaNode(broker1, "b1", 9092, None)),
+                authorizedOperations = None
+              )
+            )
+          )
+          assert(
+            logs.exists(e =>
+              e.level == "debug" && e.message.contains("does not support authorized operations")
+            ),
+            s"expected debug downgrade log, got $logs"
+          )
+        }
+      }
     }
   }
 

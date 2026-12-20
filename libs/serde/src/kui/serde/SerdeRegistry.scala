@@ -1,8 +1,12 @@
 package kui.serde
 
-import cats.effect.{Resource, Sync}
+import cats.effect.{Async, Resource, Sync}
 import cats.syntax.all.*
 import org.typelevel.log4cats.Logger
+import org.typelevel.otel4s.Attribute
+import org.typelevel.otel4s.metrics.{Counter, Meter}
+
+import kui.observability.MetricNames
 
 /** How a Kafka-facing service gets the serdes for a cluster.
   *
@@ -58,14 +62,19 @@ object SerdeRegistry {
       for {
         factories <- factoriesFor(profile)
         serdes <- ClusterSerdes.resource[F](profile, factories)
-        _ <- Resource.eval(metrics.registryBuilt(profile))
+        _ <- Resource.eval(Sync[F].defer(metrics.registryBuilt(profile)).attempt.void)
         _ <- Resource.eval(
-          log.traverse_(
-            _.info(
-              s"serdes for cluster '${profile.cluster.value}' version ${profile.version}, in resolution " +
-                s"order: ${serdes.all.map(_.name.value).mkString(", ")}"
+          Sync[F]
+            .defer(
+              log.traverse_(
+                _.info(
+                  s"serdes for cluster '${profile.cluster.value}' version ${profile.version}, in resolution " +
+                    s"order: ${serdes.all.map(_.name.value).mkString(", ")}"
+                )
+              )
             )
-          )
+            .attempt
+            .void
         )
       } yield serdes
   }
@@ -81,7 +90,33 @@ trait SerdeRegistryMetrics[F[_]] {
 
 object SerdeRegistryMetrics {
 
+  val StartupReason: String = "startup"
+  val ProfileChangeReason: String = "profile_change"
+
   def noop[F[_]](using F: cats.Applicative[F]): SerdeRegistryMetrics[F] = new SerdeRegistryMetrics[F] {
     def registryBuilt(profile: SerdeProfile): F[Unit] = F.unit
+  }
+
+  /** Records `kui.serde.registry.built` with `{cluster, reason}` attributes and best-effort error isolation.
+    */
+  def otel4s[F[_]: Async](meter: Meter[F]): F[SerdeRegistryMetrics[F]] =
+    meter
+      .counter[Long](MetricNames.SerdeRegistryBuilt)
+      .withDescription("Serde registries built for a cluster")
+      .create
+      .map(counter => new Otel[F](counter))
+
+  final private class Otel[F[_]: Async](built: Counter[F, Long]) extends SerdeRegistryMetrics[F] {
+    def registryBuilt(profile: SerdeProfile): F[Unit] = {
+      val reason = if profile.version <= 1L then StartupReason else ProfileChangeReason
+      Async[F]
+        .defer(
+          built.inc(
+            Attribute(MetricNames.Attr.Cluster, profile.cluster.value),
+            Attribute(MetricNames.Attr.Reason, reason)
+          )
+        )
+        .handleError(_ => ())
+    }
   }
 }
