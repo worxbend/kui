@@ -6,15 +6,14 @@ import java.util.Base64
 
 import scala.collection.immutable.TreeMap
 
-import cats.effect.kernel.{Async, Resource, Sync}
-import cats.effect.std.AtomicCell
+import cats.effect.kernel.{Async, Ref, Resource, Sync}
 import cats.syntax.all.*
 
 import kui.kernel.Secret
 import kui.security.{Principal, PrincipalKind}
 
-/** The M0–M5 [[SessionStore]] adapter: everything lives in one process's heap, guarded by one [[AtomicCell]]
-  * (ADR-019).
+/** The M0–M5 [[SessionStore]] adapter: everything lives in one process's heap, guarded by one lock-free
+  * [[Ref]] (ADR-019).
   *
   * ==Why this is correct only for a single gateway replica==
   *
@@ -33,6 +32,7 @@ import kui.security.{Principal, PrincipalKind}
 object InMemorySessionStore {
 
   private val IdBytes: Int = 32
+  private val Base64UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
 
   final private case class Pool(
       sessions: Map[SessionId, (Long, Session)],
@@ -59,16 +59,56 @@ object InMemorySessionStore {
       Pool(bounded.sessions + (session.id -> (seq, session)), bounded.order + (seq -> session.id))
     }
 
-    def sweep(now: Instant, idleTimeout: java.time.Duration): (Pool, Int) = {
-      val (expired, alive) = sessions.partition { case (_, (_, session)) =>
-        session.isExpired(now, idleTimeout)
+    def expiredIds(now: Instant, idleTimeout: java.time.Duration): List[SessionId] = {
+      val expired = List.newBuilder[SessionId]
+      val iter = sessions.iterator
+      while iter.hasNext do {
+        val entry = iter.next()
+        if entry._2._2.isExpired(now, idleTimeout) then expired += entry._1
       }
-      if expired.isEmpty then (this, 0)
-      else {
-        val nextOrder = expired.values.foldLeft(order) { case (acc, (seq, _)) => acc - seq }
-        (Pool(alive, nextOrder), expired.size)
-      }
+      expired.result()
     }
+
+    def sweepCandidates(
+        candidates: List[SessionId],
+        now: Instant,
+        idleTimeout: java.time.Duration
+    ): (Pool, Int) =
+      if candidates.isEmpty then (this, 0)
+      else if candidates.size * 2 < sessions.size then {
+        // Incremental removal when only a small fraction expired, avoiding a full Map rebuild.
+        var nextSessions = sessions
+        var nextOrder = order
+        var removed = 0
+        var rest = candidates
+        while rest.nonEmpty do {
+          val id = rest.head
+          nextSessions.get(id) match {
+            case Some((seq, session)) if session.isExpired(now, idleTimeout) =>
+              nextSessions = nextSessions - id
+              nextOrder = nextOrder - seq
+              removed += 1
+            case _ => ()
+          }
+          rest = rest.tail
+        }
+        if removed == 0 then (this, 0) else (Pool(nextSessions, nextOrder), removed)
+      } else {
+        // Large fraction expired: rebuild both collections in one pass over surviving entries.
+        val aliveSessions = Map.newBuilder[SessionId, (Long, Session)]
+        val aliveOrder = TreeMap.newBuilder[Long, SessionId]
+        var removed = 0
+        val iter = sessions.iterator
+        while iter.hasNext do {
+          val entry = iter.next()
+          if entry._2._2.isExpired(now, idleTimeout) then removed += 1
+          else {
+            aliveSessions += entry
+            aliveOrder += (entry._2._1 -> entry._1)
+          }
+        }
+        if removed == 0 then (this, 0) else (Pool(aliveSessions.result(), aliveOrder.result()), removed)
+      }
   }
 
   private object Pool {
@@ -90,6 +130,9 @@ object InMemorySessionStore {
       entries.get(id).fold(this) { case (until, seq) =>
         RetiredPool(entries - id, byExpiry - ((until, seq)))
       }
+
+    def hasExpired(now: Instant): Boolean =
+      byExpiry.headOption.exists { case ((until, _), _) => !now.isBefore(until) }
 
     def prune(now: Instant): RetiredPool = {
       @annotation.tailrec
@@ -161,12 +204,12 @@ object InMemorySessionStore {
 
   private def build[F[_]: Async](config: SessionConfig): F[SessionStore[F]] =
     for {
-      cell <- AtomicCell[F].of(EmptyState)
+      ref <- Ref.of[F, State](EmptyState)
       random <- Sync[F].delay(new SecureRandom())
-    } yield new Impl[F](cell, config, random)
+    } yield new Impl[F](ref, config, random)
 
   final private class Impl[F[_]: Async](
-      cell: AtomicCell[F, State],
+      ref: Ref[F, State],
       config: SessionConfig,
       random: SecureRandom
   ) extends SessionStore[F] {
@@ -179,55 +222,68 @@ object InMemorySessionStore {
         id <- randomToken
         secret <- randomToken
         session = newSession(SessionId.unsafe(id), principal, Secret(secret), now)
-        _ <- cell.evalUpdate(state => Sync[F].pure(insert(state, session)))
+        _ <- ref.update(insert(_, session))
       } yield session
 
     def get(id: SessionId, now: Instant): F[Option[Session]] =
-      cell.evalModify { state =>
+      ref.modify { state =>
         state.find(id) match {
           case Some(session) if !session.isExpired(now, idleTimeout) =>
             val touched = session.copy(lastSeenAt = now)
-            Sync[F].pure((insert(state, touched), Some(touched)))
+            (insert(state, touched), Some(touched))
           case Some(_) =>
             // Expired, but not yet swept. Reported as absent — the caller must not be able to tell "expired"
             // from "never existed", which is the same information a forged id would otherwise leak.
-            Sync[F].pure((state, None))
+            (state, None)
           case None =>
-            Sync[F].pure((state, None))
+            (state, None)
         }
       }
 
     def rotate(id: SessionId, now: Instant): F[Option[Session]] =
       randomToken.flatMap { newId =>
-        cell.evalModify { state =>
+        ref.modify { state =>
           state.find(id) match {
             case Some(existing) if !existing.isExpired(now, idleTimeout) =>
               val rotated = existing.copy(id = SessionId.unsafe(newId), lastSeenAt = now)
-              Sync[F].pure((insert(retireState(state, id, now), rotated), Some(rotated)))
-            case _ => Sync[F].pure((state, None))
+              (insert(retireState(state, id, now), rotated), Some(rotated))
+            case _ => (state, None)
           }
         }
       }
 
     def delete(id: SessionId): F[Unit] =
-      cell.evalUpdate(state => Sync[F].pure(remove(state, id)))
+      ref.update(remove(_, id))
 
     def retire(id: SessionId, now: Instant): F[Unit] =
-      cell.evalUpdate(state => Sync[F].pure(retireState(state, id, now)))
+      ref.update(retireState(_, id, now))
 
     def isRetired(id: SessionId, now: Instant): F[Boolean] =
-      cell.get.map(_.retired.isRetired(id, now))
+      ref.get.map(_.retired.isRetired(id, now))
 
     def sweep(now: Instant): F[Int] =
-      cell.evalModify { state =>
-        val (anonPool, anonExpired) = state.anonymous.sweep(now, idleTimeout)
-        val (authPool, authExpired) = state.authenticated.sweep(now, idleTimeout)
-        val next = state.copy(
-          anonymous = anonPool,
-          authenticated = authPool,
-          retired = state.retired.prune(now)
-        )
-        Sync[F].pure((next, anonExpired + authExpired))
+      ref.get.flatMap { snapshot =>
+        val anonCandidates = snapshot.anonymous.expiredIds(now, idleTimeout)
+        val authCandidates = snapshot.authenticated.expiredIds(now, idleTimeout)
+        if anonCandidates.isEmpty && authCandidates.isEmpty && !snapshot.retired.hasExpired(now) then
+          Sync[F].pure(0)
+        else
+          ref.modify { state =>
+            val anonResult = state.anonymous.sweepCandidates(anonCandidates, now, idleTimeout)
+            val authResult = state.authenticated.sweepCandidates(authCandidates, now, idleTimeout)
+            val nextRetired = state.retired.prune(now)
+            val removed = anonResult._2 + authResult._2
+            if removed == 0 && (nextRetired eq state.retired) then (state, 0)
+            else
+              (
+                state.copy(
+                  anonymous = anonResult._1,
+                  authenticated = authResult._1,
+                  retired = nextRetired
+                ),
+                removed
+              )
+          }
       }
 
     // -----------------------------------------------------------------------------------------------------
@@ -287,7 +343,7 @@ object InMemorySessionStore {
       Sync[F].delay {
         val bytes = new Array[Byte](IdBytes)
         random.nextBytes(bytes)
-        Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
+        Base64UrlEncoder.encodeToString(bytes)
       }
   }
 }

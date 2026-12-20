@@ -2,6 +2,8 @@ package kui.config
 
 import scala.util.matching.Regex
 
+import kui.kernel.cluster.ClientProperties
+
 /** The raw Kafka client properties an operator may set alongside KUI's typed model, and the rule that keeps
   * them out of log lines.
   *
@@ -23,9 +25,11 @@ object ClientPropertyOverrides {
     * property name in Kafka and it contains none of the obvious words. A property test over real Kafka
     * property names is what found that, and it is why the list is a pattern rather than intuition.
     */
-  val SecretKeyPattern: Regex = "(?i).*(password|secret|key|token|credential|jaas|passwd|auth).*".r
+  val SecretKeyPattern: Regex =
+    "(?i).*(password|passphrase|secret|key|token|credential|jaas|passwd|auth).*".r
 
-  def isSecretKey(name: String): Boolean = SecretKeyPattern.matches(name)
+  def isSecretKey(name: String): Boolean =
+    ClientProperties.isSensitiveKey(name) || SecretKeyPattern.matches(name)
 
   /** The map as it may be printed: sensitive values replaced, keys kept.
     *

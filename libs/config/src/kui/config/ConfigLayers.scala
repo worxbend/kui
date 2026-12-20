@@ -194,10 +194,9 @@ private[config] object ConfigLayers {
     private def descend(json: Json, path: List[String]): Option[Json] =
       path.foldLeft(Option(json)) { (current, segment) =>
         current.flatMap { node =>
-          segment.toIntOption match {
-            case Some(index) => node.asArray.flatMap(_.lift(index))
-            case None => node.asObject.flatMap(_(segment))
-          }
+          node.asObject
+            .flatMap(_(segment))
+            .orElse(segment.toIntOption.flatMap(index => node.asArray.flatMap(_.lift(index))))
         }
       }
 

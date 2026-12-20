@@ -5,6 +5,7 @@ import io.circe.{Codec, Decoder, Encoder, HCursor, Json}
 import sttp.tapir.Schema
 
 import kui.contracts.ErrorEnvelope
+import kui.kernel.ValidationError
 
 /** The event names every KUI stream uses (ADR-035).
   *
@@ -62,7 +63,9 @@ object DoneReason {
   def fromWire(raw: String): Option[DoneReason] = values.find(_.wire == raw)
 
   given Codec[DoneReason] = Codec.from(
-    Decoder[String].emap(raw => fromWire(raw).toRight(s"'$raw' is not a done reason")),
+    Decoder[String].emap(raw =>
+      fromWire(raw).toRight(s"'${ValidationError.preview(raw)}' is not a done reason")
+    ),
     Encoder[String].contramap(_.wire)
   )
 

@@ -103,17 +103,18 @@ object RegisterSchemaUseCase {
           outcome: Either[KuiError, RegisteredVersion]
       ): F[Unit] =
         Temporal[F].unit.flatMap { _ =>
+          val safeSubject = SchemaLogSanitizer.sanitize(subject.value)
           outcome match {
             case Right(registered) =>
               logger.info(context(cluster, subject, principal))(
-                s"registered schema id ${registered.id.value} under ${subject.value}" +
+                s"registered schema id ${registered.id.value} under $safeSubject" +
                   registered.version.fold(
                     ", and the registry did not say which version it became"
                   )(version => s" as version ${version.value}")
               )
             case Left(error) =>
               logger.warn(context(cluster, subject, principal))(
-                s"the registration was refused: ${error.code.wire}: ${error.message}"
+                s"the registration was refused: ${error.code.wire}"
               )
           }
         }
@@ -127,8 +128,8 @@ object RegisterSchemaUseCase {
           "service.name" -> SchemaService.Id.value,
           "cluster.id" -> cluster.value,
           "operation" -> Operation,
-          "resource" -> subject.value,
-          "principal" -> principal.name.value
+          "resource" -> SchemaLogSanitizer.sanitize(subject.value),
+          "principal" -> SchemaLogSanitizer.sanitize(principal.name.value)
         )
     }
   }

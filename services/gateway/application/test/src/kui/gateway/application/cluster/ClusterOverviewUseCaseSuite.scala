@@ -847,4 +847,53 @@ final class ClusterOverviewUseCaseSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test("fallback cache evicts the least recently updated principal once MaxCachedScopes is exceeded") {
+    val max = ClusterOverviewUseCase.MaxCachedScopes
+    def principalOf(index: Int): Principal =
+      Principal(UserName.unsafe(s"user-$index"), Set.empty, PrincipalKind.Session)
+
+    Ref.of[IO, Boolean](false).flatMap { failing =>
+      val scripted = new ServiceClient[IO] {
+        val service: ServiceId = clusterService
+        def circuitStates: Stream[IO, CircuitEvent] = Stream.empty
+
+        def call[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] =
+          failing.get.map {
+            case true => Left(InfrastructureError.Unreachable("cluster", "down"))
+            case false => Right(ClustersResponse(List(row("prod-eu", healthy)), at).asInstanceOf[O])
+          }
+
+        def callPublic[I, O](endpoint: PublicEndpoint[I, ErrorEnvelope, O, Any], input: I)(
+            ctx: CallContext
+        ): IO[Either[KuiError, O]] = IO.raiseError(new UnsupportedOperationException)
+
+        def stream[I](
+            endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[IO, Byte], Fs2Streams[IO]],
+            input: I
+        )(ctx: CallContext): Stream[IO, SseEvent] = Stream.empty
+      }
+
+      using(scripted) { (overview, _) =>
+        for {
+          // Fill all MaxCachedScopes slots with user-1 .. user-max.
+          _ <- (1 to max).toList.traverse_(i => overview.overview(principalOf(i), correlationId))
+          // Touch user-1 again so user-2 becomes the least-recently-updated principal.
+          _ <- overview.overview(principalOf(1), correlationId)
+          // Inserting user-(max + 1) must evict user-2 while preserving user-1 and user-(max + 1).
+          _ <- overview.overview(principalOf(max + 1), correlationId)
+          _ <- failing.set(true)
+          firstStale <- overview.overview(principalOf(1), correlationId)
+          evicted <- overview.overview(principalOf(2), correlationId)
+          newestStale <- overview.overview(principalOf(max + 1), correlationId)
+        } yield {
+          assertEquals(firstStale.clusters.status, "stale")
+          assertEquals(evicted.clusters.status, "unavailable")
+          assertEquals(newestStale.clusters.status, "stale")
+        }
+      }
+    }
+  }
 }

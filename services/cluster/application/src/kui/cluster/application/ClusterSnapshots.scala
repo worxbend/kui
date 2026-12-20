@@ -77,13 +77,16 @@ object ClusterSnapshots {
       release.attempt.flatMap {
         case Right(()) => Async[F].unit
         case Left(failure) =>
-          logger.warn(
-            Map(
-              "service.name" -> ClusterService.Id.value,
-              "operation" -> ClusterTopologyUseCase.Operation,
-              "cluster.id" -> id.value
-            )
-          )(s"failed to release snapshot cells: ${failure.getClass.getName}")
+          logger
+            .warn(
+              Map(
+                "service.name" -> ClusterService.Id.value,
+                "operation" -> ClusterTopologyUseCase.Operation,
+                "cluster.id" -> id.value
+              )
+            )(s"failed to release snapshot cells: ${failure.getClass.getName}")
+            .attempt
+            .void
       }
     }
 
@@ -436,12 +439,12 @@ object ClusterSnapshots {
 
       val resource = for {
         _ <- Resource.eval(beforeStart(profile))
-        // One supervisor per cluster entry so forced refreshes and reconnect capability probes are
-        // cancelled when the cluster is removed or its profile rotates. Allocated before the cells so
-        // LIFO release stops periodic loops first and then cancels any in-flight supervised fibers.
-        entrySupervisor <- Supervisor[F]
+        // Acquisition order mirrors the fiber-to-cell dependency DAG so LIFO release tears down
+        // consumers strictly before the cells they call:
+        //   refreshSupervisor -> topologyCell -> reconnectSupervisor -> sweepCell -> capsCell
         capsCell <- capabilities
         sweepCell <- partitions
+        reconnectSupervisor <- Supervisor[F]
         // The window starts collecting now, and not when the first sample lands: `startedAt` is what
         // makes the coverage refusal mean anything, and a window stamped with its first sample would
         // claim a full six hours the moment a cluster that had been down for six hours answered once.
@@ -466,16 +469,17 @@ object ClusterSnapshots {
           profile.id,
           tuning.refreshInterval,
           metrics
-        )(load(profile, capsCell, sweepCell, window, wasOffline, entrySupervisor))
+        )(load(profile, capsCell, sweepCell, window, wasOffline, reconnectSupervisor))
         topologyCell <- topology
-      } yield (topologyCell, capsCell, sweepCell, window, entrySupervisor)
+        refreshSupervisor <- Supervisor[F]
+      } yield (topologyCell, capsCell, sweepCell, window, refreshSupervisor)
 
       // Compose before allocating, then mask the handoff to the owning map.
-      handoff(resource) { case ((topologyCell, capsCell, sweepCell, window, entrySupervisor), release) =>
+      handoff(resource) { case ((topologyCell, capsCell, sweepCell, window, refreshSupervisor), release) =>
         cells.update(
           _.updated(
             profile.id,
-            Entry(profile, topologyCell, capsCell, sweepCell, window, entrySupervisor, release)
+            Entry(profile, topologyCell, capsCell, sweepCell, window, refreshSupervisor, release)
           )
         )
       }
@@ -514,7 +518,7 @@ object ClusterSnapshots {
         partitions: SnapshotCell[F, TopicSweep],
         uptime: SeriesWindowCell[F, Boolean],
         wasOffline: Ref[F, Boolean],
-        entrySupervisor: Supervisor[F]
+        reconnectSupervisor: Supervisor[F]
     ): F[ClusterTopology] =
       for {
         probed <- capabilities.get
@@ -542,7 +546,7 @@ object ClusterSnapshots {
               measured <- uptimeOf(uptime, now)
               _ <- wasOffline.getAndSet(false).flatMap { recovered =>
                 if recovered then
-                  entrySupervisor
+                  reconnectSupervisor
                     .supervise(guardRefresh(profile.id, "capabilities", capabilities.refresh, logger))
                     .void
                     .recover { case _: IllegalStateException => () }

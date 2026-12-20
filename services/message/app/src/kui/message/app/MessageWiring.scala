@@ -535,7 +535,12 @@ object MessageWiring {
   ): Resource[F, List[SerdeFactory[F]]] =
     if cluster.schemaRegistry.isDefined then
       HttpTls
-        .resource[F](HttpTlsConfig.Default, policy, TransportCapacity)
+        .finiteResource[F](
+          HttpTlsConfig.Default,
+          policy,
+          TransportCapacity.finite,
+          TransportCapacity.queuedPerPool
+        )
         .flatMap(backend =>
           ClusterSerdeFactories.resourceForCluster[F](cluster, backend, telemetry, logger, metrics, policy)
         )

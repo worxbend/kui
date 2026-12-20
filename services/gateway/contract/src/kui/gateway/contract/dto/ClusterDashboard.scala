@@ -75,12 +75,56 @@ object TopicTotalsDto {
     * document exists to keep: a figure nobody can compute is absent, never estimated.
     */
   def of(rows: List[TopicMagnitudeDto], topicCount: Long): TopicTotalsDto =
+    from(rows, Some(topicCount))(_.name, _.partitionCount)
+
+  /** Single-pass totals over an arbitrary topic row list without allocating intermediate magnitude lists or
+    * sorting all entries. Only topics entering the top [[LargestShown]] allocate a [[TopicMagnitudeDto]].
+    */
+  def from[A](rows: List[A], totalItems: Option[Long])(
+      nameOf: A => TopicName,
+      partitionsOf: A => Int
+  ): TopicTotalsDto = {
+    val top = new Array[TopicMagnitudeDto](LargestShown)
+    var topCount = 0
+    var counted = 0
+    var partitionSum = 0
+    var rest = rows
+    while rest.nonEmpty do {
+      val row = rest.head
+      val partitions = partitionsOf(row)
+      val name = nameOf(row)
+      counted += 1
+      partitionSum += partitions
+      if topCount < LargestShown || ranksBefore(partitions, name, top(topCount - 1)) then {
+        val magnitude = TopicMagnitudeDto(name, partitions)
+        var pos = if topCount < LargestShown then topCount else LargestShown - 1
+        while pos > 0 && ranksBefore(partitions, name, top(pos - 1)) do {
+          top(pos) = top(pos - 1)
+          pos -= 1
+        }
+        top(pos) = magnitude
+        if topCount < LargestShown then topCount += 1
+      }
+      rest = rest.tail
+    }
+    val effectiveTopicCount = totalItems.getOrElse(counted.toLong)
+    var largest: List[TopicMagnitudeDto] = Nil
+    var idx = topCount - 1
+    while idx >= 0 do {
+      largest = top(idx) :: largest
+      idx -= 1
+    }
     TopicTotalsDto(
-      topicCount = topicCount,
-      countedTopics = rows.size,
-      partitionCount = Option.when(rows.size.toLong == topicCount)(rows.map(_.partitionCount).sum),
-      largest = rows.sortBy(row => (-row.partitionCount, row.name.value)).take(LargestShown)
+      topicCount = effectiveTopicCount,
+      countedTopics = counted,
+      partitionCount = Option.when(counted.toLong == effectiveTopicCount)(partitionSum),
+      largest = largest
     )
+  }
+
+  private def ranksBefore(partitions: Int, name: TopicName, other: TopicMagnitudeDto): Boolean =
+    partitions > other.partitionCount ||
+      (partitions == other.partitionCount && name.value.compareTo(other.name.value) < 0)
 
   given Codec[TopicTotalsDto] = Codec.from(
     (cursor: HCursor) =>
@@ -161,14 +205,78 @@ object GroupTotalsDto {
     *   each group's own `totalLag`, in the same order as `states`, `None` where the group had none
     */
   def of(states: List[GroupState], lags: List[Option[Long]], groupCount: Long): GroupTotalsDto = {
-    val counted = states.groupBy(identity).view.mapValues(_.size).toMap
-    val missing = lags.count(_.isEmpty)
+    val allStates = GroupState.values
+    val counts = new Array[Int](allStates.length)
+    var stateCount = 0
+    var restStates = states
+    while restStates.nonEmpty do {
+      counts(restStates.head.ordinal) += 1
+      stateCount += 1
+      restStates = restStates.tail
+    }
+
+    var missing = 0
+    var lagSum = 0L
+    var restLags = lags
+    while restLags.nonEmpty do {
+      restLags.head match {
+        case Some(lag) => lagSum += lag
+        case None => missing += 1
+      }
+      restLags = restLags.tail
+    }
+
+    build(allStates, counts, stateCount, missing, lagSum, groupCount)
+  }
+
+  /** Single-pass totals over an arbitrary consumer-group row list without allocating intermediate state or
+    * lag lists.
+    */
+  def from[A](rows: List[A], totalItems: Option[Long])(
+      stateOf: A => GroupState,
+      lagOf: A => Option[Long]
+  ): GroupTotalsDto = {
+    val allStates = GroupState.values
+    val counts = new Array[Int](allStates.length)
+    var counted = 0
+    var missing = 0
+    var lagSum = 0L
+    var rest = rows
+    while rest.nonEmpty do {
+      val row = rest.head
+      counts(stateOf(row).ordinal) += 1
+      counted += 1
+      lagOf(row) match {
+        case Some(lag) => lagSum += lag
+        case None => missing += 1
+      }
+      rest = rest.tail
+    }
+    val effectiveGroupCount = totalItems.getOrElse(counted.toLong)
+    build(allStates, counts, counted, missing, lagSum, effectiveGroupCount)
+  }
+
+  private def build(
+      allStates: Array[GroupState],
+      counts: Array[Int],
+      counted: Int,
+      missing: Int,
+      lagSum: Long,
+      groupCount: Long
+  ): GroupTotalsDto = {
+    var byState: List[GroupStateCountDto] = Nil
+    var idx = allStates.length - 1
+    while idx >= 0 do {
+      val count = counts(idx)
+      if count > 0 then byState = GroupStateCountDto(allStates(idx), count) :: byState
+      idx -= 1
+    }
     GroupTotalsDto(
       groupCount = groupCount,
-      byState = GroupState.All.flatMap(state => counted.get(state).map(GroupStateCountDto(state, _))),
+      byState = byState,
       // Absent, not zero, and absent for two different reasons that a screen renders the same way: a group
       // whose lag Kafka would not report, and a list longer than the page this was summed over.
-      totalLag = Option.when(missing == 0 && states.size.toLong == groupCount)(lags.flatten.sum),
+      totalLag = Option.when(missing == 0 && counted.toLong == groupCount)(lagSum),
       groupsWithoutLag = missing
     )
   }

@@ -144,7 +144,8 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
       logger <- FakeStructuredLogger[IO]
       reported <- Ref.of[IO, Vector[CapabilityState]](Vector.empty)
       snapshotCalls <- Ref.of[IO, Int](0)
-      staleInsideSnapshot <- Deferred[IO, Unit]
+      stateCalls <- Ref.of[IO, Int](0)
+      staleInsideState <- Deferred[IO, Unit]
       result <- CapabilityRegistry
         .resource[IO](
           RegistryConfig.Default.copy(debounce = 1.millisecond),
@@ -152,20 +153,21 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
           logger
         )
         .use { backing =>
-          // Wraps the real registry so that the first non-initial snapshot call (from the failing writer)
+          // Wraps the real registry so that the first non-initial state lookup (from the failing writer)
           // pauses for 100ms of virtual time. Without serialization in CapabilitySignals.update, the
           // concurrent recovery writer overtakes it, commits Available, and is then overwritten by the
           // stale Unavailable fold.
           val spying = new CapabilityRegistry[IO] {
             def snapshot: IO[Map[CapabilityKey, CapabilityState]] =
-              snapshotCalls.updateAndGet(_ + 1).flatMap { call =>
-                // Call 1 is the initial registration inside CapabilitySignals.make; call 2 is writer A.
-                if call == 2 then staleInsideSnapshot.complete(()) *> IO.sleep(100.millis) *> backing.snapshot
-                else backing.snapshot
-              }
+              snapshotCalls.update(_ + 1) *> backing.snapshot
 
             def entries: IO[List[CapabilityEntry]] = backing.entries
-            def state(key: CapabilityKey): IO[CapabilityState] = backing.state(key)
+            def state(key: CapabilityKey): IO[CapabilityState] =
+              stateCalls.updateAndGet(_ + 1).flatMap { call =>
+                // Call 1 is the initial registration inside CapabilitySignals.make; call 2 is writer A.
+                if call == 2 then staleInsideState.complete(()) *> IO.sleep(100.millis) *> backing.state(key)
+                else backing.state(key)
+              }
             def changes: Stream[IO, CapabilityChange] = backing.changes
             def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
 
@@ -186,7 +188,7 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
                 )
               )
               .start
-            _ <- staleInsideSnapshot.get
+            _ <- staleInsideState.get
             writerB <- signals
               .updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
               .start
@@ -196,11 +198,13 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
             finalState <- backing.state(clusterKey)
             finalInputs <- signals.inputs(clusterKey)
             sequence <- reported.get
-          } yield (finalState, finalInputs.readiness, sequence.toList)
+            snapshots <- snapshotCalls.get
+          } yield (finalState, finalInputs.readiness, sequence.toList, snapshots)
         }
     } yield result
 
-    TestControl.executeEmbed(program).map { case (finalState, finalReadiness, sequence) =>
+    TestControl.executeEmbed(program).map { case (finalState, finalReadiness, sequence, snapshots) =>
+      assertEquals(snapshots, 0, "update must use O(1) registry.state(key), never full registry.snapshot")
       assertEquals(finalReadiness, Some(ReadinessSignal.Ready))
       assertEquals(finalState, CapabilityState.Available)
       assertEquals(sequence.size, 2, s"expected two serialized reports, got $sequence")
@@ -218,9 +222,9 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
   test("canceling update mid-critical-section completes registry report so store and registry stay in sync") {
     val program = for {
       logger <- FakeStructuredLogger[IO]
-      snapshotCalls <- Ref.of[IO, Int](0)
-      enteredSnapshot <- Deferred[IO, Unit]
-      releaseSnapshot <- Deferred[IO, Unit]
+      stateCalls <- Ref.of[IO, Int](0)
+      enteredState <- Deferred[IO, Unit]
+      releaseState <- Deferred[IO, Unit]
       result <- CapabilityRegistry
         .resource[IO](
           RegistryConfig.Default.copy(debounce = 1.millisecond),
@@ -229,14 +233,13 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
         )
         .use { backing =>
           val gating = new CapabilityRegistry[IO] {
-            def snapshot: IO[Map[CapabilityKey, CapabilityState]] =
-              snapshotCalls.updateAndGet(_ + 1).flatMap { call =>
-                if call == 2 then enteredSnapshot.complete(()) *> releaseSnapshot.get *> backing.snapshot
-                else backing.snapshot
-              }
-
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] = backing.snapshot
             def entries: IO[List[CapabilityEntry]] = backing.entries
-            def state(key: CapabilityKey): IO[CapabilityState] = backing.state(key)
+            def state(key: CapabilityKey): IO[CapabilityState] =
+              stateCalls.updateAndGet(_ + 1).flatMap { call =>
+                if call == 2 then enteredState.complete(()) *> releaseState.get *> backing.state(key)
+                else backing.state(key)
+              }
             def changes: Stream[IO, CapabilityChange] = backing.changes
             def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
             def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
@@ -250,7 +253,7 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
             writer <- signals
               .updateService(cluster)(_.copy(readiness = Some(ReadinessSignal.Ready)))
               .start
-            _ <- enteredSnapshot.get
+            _ <- enteredState.get
             // A second waiter blocked on `lock.permit` remains cancelable while writer holds the lock.
             waiter <- signals
               .updateService(cluster)(
@@ -264,7 +267,7 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
             // Canceling writer after `store` was updated must let `registry.report` finish atomically.
             cancelWriter <- writer.cancel.start
             _ <- IO.sleep(10.millis)
-            _ <- releaseSnapshot.complete(())
+            _ <- releaseState.complete(())
             _ <- cancelWriter.joinWithNever
             finalInputs <- signals.inputs(clusterKey)
             finalState <- backing.state(clusterKey)
@@ -383,6 +386,75 @@ final class CapabilitySignalsSuite extends CatsEffectSuite {
         case other => fail(s"expected prod cluster Unavailable(UpstreamTimeout), got $other")
       }
       assertEquals(retiredState, CapabilityState.NotConfigured)
+    }
+  }
+
+  test("updateBatch updates service, live clusters, and retired clusters without calling registry.snapshot") {
+    val liveKey = CapabilityKey(cluster, Some(ClusterId.unsafe("prod-eu")))
+    val goneKey = CapabilityKey(cluster, Some(ClusterId.unsafe("gone")))
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      snapshotCalls <- Ref.of[IO, Int](0)
+      stateCalls <- Ref.of[IO, Int](0)
+      result <- CapabilityRegistry
+        .resource[IO](
+          RegistryConfig.Default.copy(debounce = 1.millisecond),
+          Telemetry.noop[IO],
+          logger
+        )
+        .use { backing =>
+          val spying = new CapabilityRegistry[IO] {
+            def snapshot: IO[Map[CapabilityKey, CapabilityState]] =
+              snapshotCalls.update(_ + 1) *> backing.snapshot
+            def entries: IO[List[CapabilityEntry]] = backing.entries
+            def state(key: CapabilityKey): IO[CapabilityState] =
+              stateCalls.update(_ + 1) *> backing.state(key)
+            def changes: Stream[IO, CapabilityChange] = backing.changes
+            def subscribe: Resource[IO, Stream[IO, CapabilityChange]] = backing.subscribe
+            def report(key: CapabilityKey, state: CapabilityState, name: Option[String]): IO[Unit] =
+              backing.report(key, state, name)
+            def probeNow(service: ServiceId): IO[Unit] = backing.probeNow(service)
+            def attachProbe(probe: ServiceId => IO[Unit]): IO[Unit] = backing.attachProbe(probe)
+          }
+
+          for {
+            signals <- CapabilitySignals.make[IO](RegistryConfig.Default, spying, List(cluster))
+            _ <- signals.update(goneKey)(
+              _.copy(
+                readiness = Some(ReadinessSignal.Ready),
+                serviceReport = Some(ClusterCapability(configured = true, Nil, "available"))
+              )
+            )
+            _ <- stateCalls.set(0)
+            _ <- signals.updateBatch { (_, _) =>
+              List(
+                clusterKey -> (_.copy(readiness = Some(ReadinessSignal.Ready))),
+                liveKey -> (_.copy(
+                  readiness = Some(ReadinessSignal.Ready),
+                  serviceReport =
+                    Some(ClusterCapability(configured = true, Nil, "available", Some("Prod EU")))
+                )),
+                goneKey -> (_.copy(serviceReport =
+                  Some(ClusterCapability(configured = false, Nil, "not_configured"))
+                ))
+              )
+            }
+            snapshots <- snapshotCalls.get
+            states <- stateCalls.get
+            serviceState <- backing.state(clusterKey)
+            liveState <- backing.state(liveKey)
+            goneState <- backing.state(goneKey)
+          } yield (snapshots, states, serviceState, liveState, goneState)
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map { case (snapshots, states, serviceState, liveState, goneState) =>
+      assertEquals(snapshots, 0)
+      assertEquals(states, 3)
+      assertEquals(serviceState, CapabilityState.Available)
+      assertEquals(liveState, CapabilityState.Available)
+      assertEquals(goneState, CapabilityState.NotConfigured)
     }
   }
 }

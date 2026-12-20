@@ -527,6 +527,9 @@ final class SchemaRegistrySerdeSuite extends KuiIOSuite {
       unparseableResult match {
         case Left(failure) =>
           assertEquals(failure.reason, SerializeFailureReason.Encode)
+          assertEquals(failure.toKuiError, ApplicationError.InvalidState(failure.cause))
+          assertEquals(failure.toKuiError.code, ErrorCode.InvalidState)
+          assert(failure.toKuiError.isInstanceOf[ApplicationError])
         case Right(_) => fail("expected unparseable schema encode failure")
       }
 

@@ -137,11 +137,12 @@ private[config] object UnknownKeysCheck {
       .map(_.split('.').toList)
     ++ AuthConfigSection.keys
     ++ RbacConfigSection.keys
-    ++ ClusterSecurityConfig
-      .keysUnder("kui.store.kafka.security")
-      .map(_.split('.').toList)
-    ++ ClusterSecurityConfig
-      .keysUnder("kui.clusters.*.security")
+    ++ securityKeyPatterns("kui.store.kafka.security")
+    ++ securityKeyPatterns("kui.clusters.*.security")
+
+  private def securityKeyPatterns(prefix: String): List[List[String]] =
+    ClusterSecurityConfig
+      .keysUnder(prefix)
       .flatMap { key =>
         val path = key.split('.').toList
         List(path, path :+ "*")

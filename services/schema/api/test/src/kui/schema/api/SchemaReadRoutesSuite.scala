@@ -371,4 +371,68 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "global compatibility requires SCHEMA:VIEW or SCHEMA:MODIFY_GLOBAL_COMPATIBILITY and refuses TOPIC:VIEW"
+  ) {
+    val topicOnly = RoleName.unsafe("topic-viewer")
+    val schemaViewer = RoleName.unsafe("orders-schema-viewer")
+    val globalCompatAdmin = RoleName.unsafe("global-compat-admin")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = topicOnly,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Topic,
+              Some(ResourcePattern.Everything),
+              Set(Action.TopicView)
+            )
+          )
+        ),
+        Role(
+          name = schemaViewer,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^orders-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        ),
+        Role(
+          name = globalCompatAdmin,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              None,
+              Set(Action.SchemaModifyGlobalCompatibility)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    serverWith(policy).use { backend =>
+      for {
+        topicDenied <- get(backend, s"${base()}/compatibility", Set(topicOnly))
+        viewerAllowed <- get(backend, s"${base()}/compatibility", Set(schemaViewer))
+        adminAllowed <- get(backend, s"${base()}/compatibility", Set(globalCompatAdmin))
+      } yield {
+        assertEquals(topicDenied.code.code, 403, topicDenied.body)
+        assertEquals(body(topicDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(viewerAllowed.code.code, 200, viewerAllowed.body)
+        assertEquals(body(viewerAllowed).hcursor.get[String]("level"), Right("FORWARD_TRANSITIVE"))
+        assertEquals(adminAllowed.code.code, 200, adminAllowed.body)
+        assertEquals(body(adminAllowed).hcursor.get[String]("level"), Right("FORWARD_TRANSITIVE"))
+      }
+    }
+  }
 }

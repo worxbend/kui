@@ -57,7 +57,11 @@ final class TrackRoutesSuite extends KuiIOSuite {
       decodeErrors = Nil
     )
 
-  private def postTrack(track: TrackUseCase[IO], topics: List[String]): IO[Response[String]] =
+  private def postTrack(
+      track: TrackUseCase[IO],
+      topics: List[String],
+      windowSeconds: Long = 300L
+  ): IO[Response[String]] =
     for {
       logger <- FakeStructuredLogger[IO]
       meter <- MeterProvider.noop[IO].get("kui.message")
@@ -76,7 +80,7 @@ final class TrackRoutesSuite extends KuiIOSuite {
           operator = TrackMatchDto.Operator.Contains,
           value = "order-42"
         ),
-        from = now.minusSeconds(300),
+        from = now.minusSeconds(windowSeconds),
         to = now,
         limit = Some(10)
       )
@@ -192,5 +196,26 @@ final class TrackRoutesSuite extends KuiIOSuite {
       )
     )
     assertEquals(twoFinished.map(r => (r.scanned, r.matched, r.truncated)), Right((10L, 1L, true)))
+  }
+
+  test("TrackRoutes maps domain 'until' validation failures to HTTP wire field 'to'") {
+    val unusedTrack = new TrackUseCase[IO] {
+      def track(query: TrackQuery, budget: PollBudget): Stream[IO, TrackEvent] =
+        Stream.raiseError[IO](new AssertionError("track should not be invoked on validation failure"))
+    }
+    val eightDaysSeconds = 8L * 24L * 3600L
+
+    for {
+      zeroWidth <- postTrack(unusedTrack, List("orders"), windowSeconds = 0L)
+      tooWide <- postTrack(unusedTrack, List("orders"), windowSeconds = eightDaysSeconds)
+    } yield List(zeroWidth, tooWide).foreach { response =>
+      assertEquals(response.code.code, 400, response.body)
+      val envelope = decode[ErrorEnvelope](response.body).fold(
+        err => fail(s"expected ErrorEnvelope JSON, got ${response.body}: $err"),
+        identity
+      )
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+      assertEquals(envelope.details.flatMap(_.field), List("to"))
+    }
   }
 }

@@ -143,7 +143,9 @@ object KernelCodecs {
   )
 
   given Codec[SearchMode] = Codec.from(
-    Decoder[String].emap(raw => SearchMode.fromWire(raw).toRight(s"'$raw' is not a search mode")),
+    Decoder[String].emap(raw =>
+      SearchMode.fromWire(raw).toRight(s"'${ValidationError.preview(raw)}' is not a search mode")
+    ),
     Encoder[String].contramap(_.wire)
   )
 
@@ -161,7 +163,9 @@ object KernelCodecs {
     * unreadable in a URL and breaks the moment a case is reordered.
     */
   given Codec[SortOrder] = Codec.from(
-    Decoder[String].emap(raw => SortOrder.fromWire(raw).toRight(s"'$raw' is not a sort order")),
+    Decoder[String].emap(raw =>
+      SortOrder.fromWire(raw).toRight(s"'${ValidationError.preview(raw)}' is not a sort order")
+    ),
     Encoder[String].contramap(_.wire)
   )
 

@@ -168,7 +168,7 @@ object TopicWiring {
         cacheMetrics,
         logger,
         scrapeTimeout,
-        onScrapeTimeout = cluster => pool.invalidate(cluster).attempt.void
+        onScrapeTimeout = pool.invalidate
       )
       detail = TopicDetailUseCase.make[F](admin, snapshots)
       config = TopicConfigUseCase.make[F](admin)

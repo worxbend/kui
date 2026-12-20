@@ -248,6 +248,20 @@ final class ConsumerFragmentsSuite extends ScalaCheckSuite {
       case Left(_: DecodingFailure) => ()
       case other => fail(s"expected DecodingFailure, got $other")
     }
+
+    val oversized = "f" * 4096
+    decode[AssignmentFreshness](Json.fromString(oversized).noSpaces) match {
+      case Left(failure: DecodingFailure) =>
+        assertEquals(failure.message, s"'${"f" * 128}... (4096 chars)' is not an assignment freshness")
+      case other => fail(s"expected DecodingFailure for oversized AssignmentFreshness, got $other")
+    }
+
+    val withControls = "STALE\r\n\u001b"
+    decode[AssignmentFreshness](Json.fromString(withControls).noSpaces) match {
+      case Left(failure: DecodingFailure) =>
+        assertEquals(failure.message, "'STALE\\r\\n\\u001b' is not an assignment freshness")
+      case other => fail(s"expected DecodingFailure for control-char AssignmentFreshness, got $other")
+    }
   }
 
   // -- GroupCodecs (Circe + Tapir KernelDecodeFailure) & GroupSortField -----------------------------

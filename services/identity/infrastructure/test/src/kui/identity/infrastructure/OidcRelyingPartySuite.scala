@@ -575,6 +575,31 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     }
   }
 
+  test("discovery, token-exchange, and JWKS requests explicitly disable HTTP redirects") {
+    for {
+      seen <- IO.ref(List.empty[(String, Boolean)])
+      backend = BackendStub[IO](summon).whenAnyRequest.thenRespondF { request =>
+        val uri = request.uri.toString
+        val body =
+          if uri.contains("openid-configuration") then discovery
+          else if uri.endsWith("/token") then s"""{"access_token":"opaque","id_token":"${idToken()}"}"""
+          else jwks
+        seen
+          .update(_ :+ (uri -> request.options.followRedirects))
+          .as(ResponseStub.adjust(body): sttp.client4.Response[StubBody])
+      }
+      outcome <- party(backend).use(_.complete("the-code", pending))
+      recorded <- seen.get
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("ada@example.com"))
+      assertEquals(recorded.size, 3)
+      assert(
+        recorded.forall { case (_, followRedirects) => !followRedirects },
+        s"expected followRedirects=false on all outbound OIDC requests, got $recorded"
+      )
+    }
+  }
+
   test("oversized discovery responses (ASCII and multi-byte UTF-8) are rejected and not cached") {
     val oversizedAscii = "x" * (OidcRelyingParty.MaxDiscoveryResponseBytes.toInt + 1)
     // 90,000 3-byte UTF-8 chars = 270,000 bytes > 256 KiB even though String.length < 256 KiB.

@@ -6,7 +6,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.message.HeaderDto
 import kui.http.principal.SecuredRoutes
-import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, KuiError}
 import kui.kernel.serde.SerdeName
 import kui.kernel.{ClusterId, OffsetRange, TopicName}
 import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
@@ -380,19 +380,35 @@ object MessageMutationRoutes {
               )
             else Right(())
           requests <- offsetsByRange.traverse((partition, offsets) =>
-            ResendRequest.of(
-              cluster = cluster,
-              source = SourceRange(source, partition, offsets),
-              // No destination partition: a resend lets Kafka's partitioner place the record, which keeps
-              // key-based ordering in the destination topic. Pinning every copied record to one partition
-              // is a way to make a replay behave unlike the traffic it is replaying.
-              destination = Destination(request.toTopic, None),
-              // Headers always travel. A resend that could drop them would be a resend that changes the
-              // records, and an operator replaying a dead-letter queue would have no way to know.
-              keepHeaders = true
-            )
+            ResendRequest
+              .of(
+                cluster = cluster,
+                source = SourceRange(source, partition, offsets),
+                // No destination partition: a resend lets Kafka's partitioner place the record, which keeps
+                // key-based ordering in the destination topic. Pinning every copied record to one partition
+                // is a way to make a replay behave unlike the traffic it is replaying.
+                destination = Destination(request.toTopic, None),
+                // Headers always travel. A resend that could drop them would be a resend that changes the
+                // records, and an operator replaying a dead-letter queue would have no way to know.
+                keepHeaders = true
+              )
+              .leftMap(normalizeResendFields)
           )
         } yield requests
+    }
+
+  private[api] def normalizeResendFields(error: KuiError): KuiError =
+    error match {
+      case DomainError.InvariantViolation(rule, fields) =>
+        DomainError.InvariantViolation(
+          rule,
+          fields.map {
+            case FieldError(Some("source.offsets"), restrictions) => FieldError(Some("ranges"), restrictions)
+            case FieldError(Some("destination"), restrictions) => FieldError(Some("toTopic"), restrictions)
+            case other => other
+          }
+        )
+      case other => other
     }
 
   private def serdeOf(field: String, raw: Option[String]): Either[KuiError, Option[SerdeName]] =

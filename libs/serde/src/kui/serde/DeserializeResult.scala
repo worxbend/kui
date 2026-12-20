@@ -1,5 +1,9 @@
 package kui.serde
 
+import java.util.Arrays
+
+import scala.compiletime.asMatchable
+
 import io.circe.Json
 
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
@@ -18,19 +22,50 @@ import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiEr
   * is two lines. If a third consumer appears, the right fix is a single home in `libs/kernel`, not a third
   * copy.
   */
-final case class RawHeader(key: String, value: Option[Array[Byte]])
+final case class RawHeader(key: String, value: Option[Array[Byte]]) {
+
+  override def equals(other: Any): Boolean =
+    other.asMatchable match {
+      case that: RawHeader =>
+        (this eq that) || (key == that.key && RawHeader.sameBytes(value, that.value))
+      case _ => false
+    }
+
+  override def hashCode(): Int =
+    (key, RawHeader.bytesHash(value)).##
+
+  override def toString: String = {
+    val renderedValue = value match {
+      case None => "None"
+      case Some(bytes) => s"Some(${bytes.length} bytes)"
+    }
+    s"RawHeader($key, $renderedValue)"
+  }
+}
 
 object RawHeader {
 
-  /** Structural equality on the bytes, which the generated `equals` of a case class holding an `Array` does
-    * not give: `Array` compares by reference. Tests compare headers constantly, and a reference comparison
-    * would make them pass or fail by accident.
-    */
   given CanEqual[RawHeader, RawHeader] = CanEqual.derived
 
+  private def sameBytes(left: Option[Array[Byte]], right: Option[Array[Byte]]): Boolean =
+    (left, right) match {
+      case (None, None) => true
+      case (Some(a), Some(b)) => Arrays.equals(a, b)
+      case _ => false
+    }
+
+  private def bytesHash(bytes: Option[Array[Byte]]): Int =
+    bytes match {
+      case None => 0
+      case Some(arr) => 31 + Arrays.hashCode(arr)
+    }
+
+  /** Structural equality on the bytes, kept for source and binary compatibility now that `==` compares bytes
+    * structurally.
+    */
   extension (header: RawHeader) {
     def sameAs(other: RawHeader): Boolean =
-      header.key == other.key && header.value.map(_.toSeq) == other.value.map(_.toSeq)
+      header == other
   }
 }
 
@@ -98,9 +133,18 @@ final case class SerializeFailure(
     * When the serializer classified the failure — an unreachable Schema Registry, a missing subject, an
     * unsupported write format — that `KuiError` survives verbatim so infrastructure outages keep their
     * 502/503/504 status and report to capability tracking instead of turning into HTTP 400 validation errors.
+    * When no explicit `KuiError` was attached, `reason` determines the algebraic classification so encode
+    * failures and registry outages are never flattened into HTTP 400 validation errors.
     */
   def toKuiError: KuiError =
-    error.getOrElse(ApplicationError.Invalid(cause, Nil))
+    error.getOrElse {
+      reason match {
+        case SerializeFailureReason.Validation => ApplicationError.Invalid(cause, Nil)
+        case SerializeFailureReason.Encode => ApplicationError.InvalidState(cause)
+        case SerializeFailureReason.Registry =>
+          InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, cause, Nil)
+      }
+    }
 }
 
 object SerializeFailure {

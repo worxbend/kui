@@ -54,6 +54,7 @@ object TrackResultDto {
 
   given Schema[TrackResultDto] = Schema
     .derived[TrackResultDto]
+    .modify(_.hits)(_.copy(isOptional = false))
     .description("What a track found, how much it read, and whether it stopped early")
 
   given CanEqual[TrackResultDto, TrackResultDto] = CanEqual.derived

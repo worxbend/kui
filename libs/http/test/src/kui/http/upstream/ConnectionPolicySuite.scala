@@ -5,6 +5,7 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import cats.effect.{IO, Resource}
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import munit.Assertions
 import org.http4s.client.RequestKey
 import sttp.client4.basicRequest
 import sttp.model.Uri
@@ -13,13 +14,18 @@ import kui.config.{HttpTlsConfig, UrlPolicy}
 import kui.testkit.KuiIOSuite
 
 final class ConnectionPolicySuite extends KuiIOSuite {
+  private given Assertions = this
+
   test("strict transport refuses a loopback connection before sending HTTP") {
     val requests = new AtomicInteger(0)
     server(requests).use { port =>
       HttpTls.resource[IO](HttpTlsConfig.Default).use { backend =>
         basicRequest.get(Uri.unsafeParse(s"http://127.0.0.1:$port/probe")).send(backend).attempt.map {
           result =>
-            assert(result.isLeft, "strict transport connected to loopback")
+            TransportAssertions.assertLeftCause[HttpTls.AddressRejected](
+              result,
+              "strict transport connected to loopback"
+            )
             assertEquals(requests.get(), 0)
         }
       }
@@ -45,7 +51,10 @@ final class ConnectionPolicySuite extends KuiIOSuite {
             .send(backend)
             .attempt
             .map { result =>
-              assert(result.isLeft)
+              TransportAssertions.assertLeftCause[HttpTls.AddressRejected](
+                result,
+                "strict transport must refuse DNS loopback answer"
+              )
               assertEquals(requests.get(), 0)
               assertEquals(lookups.get(), 1)
             }
@@ -112,7 +121,10 @@ final class ConnectionPolicySuite extends KuiIOSuite {
             second <- request.send(backend).attempt
           } yield {
             assertEquals(first.code.code, 200)
-            assert(second.isLeft)
+            TransportAssertions.assertLeftCause[HttpTls.AddressRejected](
+              second,
+              "rebound private address must be rejected"
+            )
             assertEquals(requests.get(), 1)
             assertEquals(lookups.get(), 2)
           }
@@ -141,15 +153,21 @@ final class ConnectionPolicySuite extends KuiIOSuite {
     )
     rejected.foreach { value =>
       val address = InetAddress.getByName(value)
-      assert(HttpTls.destination(key, UrlPolicy.Strict, _ => Array(address)).isLeft, value)
-      assert(
-        HttpTls
-          .destination(key, UrlPolicy.Strict, _ => Array(InetAddress.getByName("8.8.8.8"), address))
-          .isLeft,
-        value
+      assertEquals(
+        HttpTls.destination(key, UrlPolicy.Strict, _ => Array(address)),
+        Left(HttpTls.AddressRejected()),
+        clue = value
+      )
+      assertEquals(
+        HttpTls.destination(key, UrlPolicy.Strict, _ => Array(InetAddress.getByName("8.8.8.8"), address)),
+        Left(HttpTls.AddressRejected()),
+        clue = value
       )
     }
-    assert(HttpTls.destination(key, UrlPolicy.Strict, _ => Array.empty[InetAddress]).isLeft)
+    assertEquals(
+      HttpTls.destination(key, UrlPolicy.Strict, _ => Array.empty[InetAddress]),
+      Left(HttpTls.AddressRejected())
+    )
     val lookups = new AtomicInteger(0)
     val resolve: String => Array[InetAddress] = _ => {
       val count = lookups.incrementAndGet()
@@ -160,7 +178,7 @@ final class ConnectionPolicySuite extends KuiIOSuite {
     assert(!first.isUnresolved)
     assertEquals(first.getAddress.getHostAddress, "8.8.8.8")
     assertEquals(first.getPort, 443)
-    assert(HttpTls.destination(key, UrlPolicy.Strict, resolve).isLeft)
+    assertEquals(HttpTls.destination(key, UrlPolicy.Strict, resolve), Left(HttpTls.AddressRejected()))
     assertEquals(first.getAddress.getHostAddress, "8.8.8.8")
     assertEquals(lookups.get(), 2)
   }
@@ -195,7 +213,10 @@ final class ConnectionPolicySuite extends KuiIOSuite {
                 }
               }
             } yield {
-              assert(result.isLeft)
+              TransportAssertions.assertLeftCause[HttpTls.AddressRejected](
+                result,
+                "mixed DNS answer must fail with AddressRejected"
+              )
               assert(!connected, "a policy rejection occurred only after TCP connected")
             }
           }

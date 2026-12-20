@@ -64,22 +64,17 @@ final class ChangePasswordUseCase[F[_]: Sync](
                 val principal = Principal(account.name, Set.empty, PrincipalKind.Session)
 
                 def writeAudit(outcome: MutationOutcome): F[Unit] =
-                  Sync[F].uncancelable { _ =>
-                    Sync[F]
-                      .defer(
-                        audit.record(
-                          AuthenticationRecord(
-                            now,
-                            AuthenticationEvent.PasswordChange,
-                            account.name.value,
-                            principal,
-                            outcome,
-                            Map.empty
-                          )
-                        )
-                      )
-                      .handleError(_ => ())
-                  }
+                  AuthAuditing.recordBestEffort(
+                    audit,
+                    AuthenticationRecord(
+                      now,
+                      AuthenticationEvent.PasswordChange,
+                      account.name.value,
+                      principal,
+                      outcome,
+                      Map.empty
+                    )
+                  )
 
                 Sync[F].uncancelable { poll =>
                   // Only `poll(users.updateOutcome(...))` is cancelable. Once the directory may have

@@ -97,8 +97,12 @@ object SessionMiddleware {
   private val RetiredAttribute: AttributeKey[Boolean] =
     new AttributeKey[Boolean]("kui.gateway.retired-session")
 
+  private val MintedAttribute: AttributeKey[Boolean] =
+    new AttributeKey[Boolean]("kui.gateway.minted-session")
+
   private enum Resolution {
     case Active(session: Session)
+    case Minted(session: Session)
     case Absent, Retired
   }
 
@@ -111,17 +115,19 @@ object SessionMiddleware {
       authenticationRequired: Boolean = false,
       trustedProxies: Set[String] = Set.empty,
       creationLimiter: Option[EdgeRateLimiter[F]] = None
-  ): List[Interceptor[F]] =
+  ): List[Interceptor[F]] = {
+    val baseSegments = BasePath.segments(basePath)
     List(
       attachInterceptor[F](
         store,
-        basePath,
+        baseSegments,
         creationLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
         trustedProxies
       ),
-      CsrfInterceptor[F](logger, basePath, authenticationRequired),
-      stampCookieInterceptor[F](basePath, secureCookies)
+      CsrfInterceptor[F](logger, baseSegments, authenticationRequired),
+      stampCookieInterceptor[F](basePath, baseSegments, secureCookies)
     )
+  }
 
   /** Pure `F`-allocated variant owning a bounded [[EdgeRateLimiter]] for anonymous session creation. */
   def makeInterceptors[F[_]: Sync](
@@ -166,39 +172,36 @@ object SessionMiddleware {
   private def ensureSession[F[_]: Sync](
       store: SessionStore[F],
       request: ServerRequest,
-      basePath: String,
+      baseSegments: List[String],
       now: Instant,
-      creationBudget: Option[F[Boolean]]
+      creationBudget: () => F[Boolean]
   ): F[Resolution] =
     cookieValue(request) match {
-      case None => mint[F](store, request, basePath, now, creationBudget).map(resolve)
+      case None => mint[F](store, request, baseSegments, now, creationBudget)
       case Some(raw) =>
         store.get(SessionId.unsafe(raw), now).flatMap {
           case Some(session) => (Resolution.Active(session): Resolution).pure[F]
           case None =>
             store.isRetired(SessionId.unsafe(raw), now).flatMap {
               case true => (Resolution.Retired: Resolution).pure[F]
-              case false => mint[F](store, request, basePath, now, creationBudget).map(resolve)
+              case false => mint[F](store, request, baseSegments, now, creationBudget)
             }
         }
     }
 
-  private def resolve(session: Option[Session]): Resolution =
-    session.fold[Resolution](Resolution.Absent)(Resolution.Active(_))
-
   private def mint[F[_]: Sync](
       store: SessionStore[F],
       request: ServerRequest,
-      basePath: String,
+      baseSegments: List[String],
       now: Instant,
-      creationBudget: Option[F[Boolean]]
-  ): F[Option[Session]] =
-    if needsSession(request, basePath) then
-      creationBudget.getOrElse(true.pure[F]).flatMap {
-        case true => store.create(Principal.Anonymous, now).map(_.some)
-        case false => none[Session].pure[F]
+      creationBudget: () => F[Boolean]
+  ): F[Resolution] =
+    if needsSessionUnder(underBaseSegments(RequestSegments.of(request), baseSegments)) then
+      creationBudget().flatMap {
+        case true => store.create(Principal.Anonymous, now).map(Resolution.Minted(_))
+        case false => (Resolution.Absent: Resolution).pure[F]
       }
-    else none[Session].pure[F]
+    else (Resolution.Absent: Resolution).pure[F]
 
   /** Whether a request with no session of its own should be given one.
     *
@@ -218,11 +221,13 @@ object SessionMiddleware {
     * conjured out of an endpoint's path template.
     */
   def needsSession(pathSegments: List[String], basePath: String): Boolean =
-    underBasePath(pathSegments, basePath).exists(api =>
-      api.startsWith(ApiSegments) && !api.drop(ApiSegments.size).startsWith(List("health"))
-    )
+    needsSessionUnder(underBaseSegments(pathSegments, BasePath.segments(basePath)))
+
+  private def needsSessionUnder(under: Option[List[String]]): Boolean =
+    under.exists(api => api.startsWith(ApiSegments) && !api.drop(ApiSegments.size).startsWith(HealthSegments))
 
   private val ApiSegments: List[String] = BasePath.segments(GatewayEndpoints.ApiPrefix)
+  private val HealthSegments: List[String] = List("health")
 
   /** Swagger UI and the document it renders (`/api/docs`, `/api/docs/docs.yaml`).
     *
@@ -252,7 +257,10 @@ object SessionMiddleware {
     * `private[auth]` so the table can be asserted as a table, path by path, without a server.
     */
   private[auth] def needsAuthentication(pathSegments: List[String], basePath: String): Boolean =
-    underBasePath(pathSegments, basePath).exists(path =>
+    needsAuthenticationUnder(underBaseSegments(pathSegments, BasePath.segments(basePath)))
+
+  private def needsAuthenticationUnder(under: Option[List[String]]): Boolean =
+    under.exists(path =>
       (path.startsWith(ApiSegments) && !PublicApiPaths.contains(path.drop(ApiSegments.size))) ||
         path.startsWith(DocsSegments)
     )
@@ -264,10 +272,12 @@ object SessionMiddleware {
     * served under the base path (`KuiServer` prefixes them all), so a request outside it reaches none of them
     * and needs neither a session nor a sign-in.
     */
-  private def underBasePath(pathSegments: List[String], basePath: String): Option[List[String]] = {
+  private def underBaseSegments(
+      pathSegments: List[String],
+      baseSegments: List[String]
+  ): Option[List[String]] = {
     val routed = RequestSegments.normalize(pathSegments)
-    val base = BasePath.segments(basePath)
-    Option.when(routed.startsWith(base))(routed.drop(base.size))
+    Option.when(routed.startsWith(baseSegments))(routed.drop(baseSegments.size))
   }
 
   /** The `kui_session` cookie's value from the request's `Cookie` header, if present and well-formed.
@@ -304,32 +314,40 @@ object SessionMiddleware {
 
   private def attachInterceptor[F[_]: Sync](
       store: SessionStore[F],
-      basePath: String,
+      baseSegments: List[String],
       creation: EdgeRateLimiter[F],
       trustedProxies: Set[String]
-  ): RequestInterceptor[F] =
+  ): RequestInterceptor[F] = {
+    val canonicalProxies = ClientAddress.canonicalize(trustedProxies)
     RequestInterceptor.transformServerRequest[F] { request =>
       for {
         now <- Clock[F].realTimeInstant
         session <- ensureSession[F](
           store,
           request,
-          basePath,
+          baseSegments,
           now,
-          Some(
+          () =>
+            // Deferred so ClientAddress.bucketOfCanonical runs only when actually minting a new session.
             // A sender already blocked by its own budget must not spend everybody else's allowance.
-            creation.tryAcquire(ClientAddress.bucketOf(request, trustedProxies), 30, 1.minute).flatMap {
-              case false => false.pure[F]
-              case true => creation.tryAcquire("all", 600, 1.minute)
+            Sync[F].defer {
+              creation
+                .tryAcquire(ClientAddress.bucketOfCanonical(request, canonicalProxies), 30, 1.minute)
+                .flatMap {
+                  case false => false.pure[F]
+                  case true => creation.tryAcquire("all", 600, 1.minute)
+                }
             }
-          )
         )
       } yield session match {
         case Resolution.Active(active) => request.attribute(Attribute, active)
+        case Resolution.Minted(minted) =>
+          request.attribute(Attribute, minted).attribute(MintedAttribute, true)
         case Resolution.Retired => request.attribute(RetiredAttribute, true)
         case Resolution.Absent => request
       }
     }
+  }
 
   // -----------------------------------------------------------------------------------------------
   // 2. CSRF: an EndpointInterceptor, because only this extension point hands over a Responder capable
@@ -338,7 +356,7 @@ object SessionMiddleware {
 
   final private class CsrfInterceptor[F[_]: Sync](
       logger: StructuredLogger[F],
-      basePath: String,
+      baseSegments: List[String],
       authenticationRequired: Boolean
   ) extends EndpointInterceptor[F] {
 
@@ -354,10 +372,10 @@ object SessionMiddleware {
         responder: Responder[F, B],
         request: ServerRequest
     ): Option[F[ServerResponse[B]]] = {
-      val segments = RequestSegments.of(request)
+      val under = underBaseSegments(RequestSegments.of(request), baseSegments)
       val session = request.attribute(Attribute)
-      val apiSession = needsSession(segments, basePath)
-      val signInRequired = authenticationRequired && needsAuthentication(segments, basePath)
+      val apiSession = needsSessionUnder(under)
+      val signInRequired = authenticationRequired && needsAuthenticationUnder(under)
 
       if request.attribute(RetiredAttribute).contains(true) && (apiSession || signInRequired) then
         Some(
@@ -507,6 +525,7 @@ object SessionMiddleware {
 
   private def stampCookieInterceptor[F[_]: Sync](
       basePath: String,
+      baseSegments: List[String],
       secureCookies: Boolean
   ): RequestInterceptor[F] =
     RequestInterceptor.transformResultEffect[F](
@@ -514,7 +533,10 @@ object SessionMiddleware {
         def apply[B](request: ServerRequest, result: F[RequestResult[B]]): F[RequestResult[B]] =
           result.map {
             case RequestResult.Response(response, source) =>
-              RequestResult.Response(stamped(request, response, basePath, secureCookies), source)
+              RequestResult.Response(
+                stamped(request, response, basePath, baseSegments, secureCookies),
+                source
+              )
             case failure => failure
           }
       }
@@ -527,20 +549,23 @@ object SessionMiddleware {
       request: ServerRequest,
       response: ServerResponse[B],
       basePath: String,
+      baseSegments: List[String],
       secure: Boolean
   ): ServerResponse[B] = {
-    val withCookie = request.attribute(Attribute) match {
-      case Some(session) if !cookieValue(request).contains(session.id.value) =>
-        stampCookie(response, session, basePath, secure)
-      case _ => response
-    }
-    withCachePolicy(withCookie, isApi(RequestSegments.of(request), basePath))
+    val mintedSession =
+      if request.attribute(MintedAttribute).contains(true) then request.attribute(Attribute)
+      else None
+    val api = isApiUnder(underBaseSegments(RequestSegments.of(request), baseSegments))
+    applyResponseHeaders(response, mintedSession, basePath, secure, api)
   }
 
   /** Whether a path is the gateway's own API (`/api/v1/...`, under the base path), health probes included.
     */
   private[auth] def isApi(pathSegments: List[String], basePath: String): Boolean =
-    underBasePath(pathSegments, basePath).exists(_.startsWith(ApiSegments))
+    isApiUnder(underBaseSegments(pathSegments, BasePath.segments(basePath)))
+
+  private def isApiUnder(under: Option[List[String]]): Boolean =
+    under.exists(_.startsWith(ApiSegments))
 
   /** `Cache-Control: no-store` on every API response, and on any response that carries a session cookie.
     *
@@ -566,45 +591,72 @@ object SessionMiddleware {
     * `private[auth]` so the table can be asserted directly, including the route-declared case no route
     * exercises today.
     */
-  private[auth] def withCachePolicy[B](response: ServerResponse[B], api: Boolean): ServerResponse[B] = {
-    val cached =
-      if alreadyCarriesSessionCookie(response) then
-        response.copy(headers =
-          response.headers.filterNot(_.is(CacheControl)) :+ Header(CacheControl, NoStore)
-        )
-      else if api && !response.headers.exists(_.is(CacheControl)) then
-        response.copy(headers = response.headers :+ Header(CacheControl, NoStore))
-      else response
-
-    if api && !cached.headers.exists(_.is(ContentTypeOptions)) then
-      cached.copy(headers = cached.headers :+ Header(ContentTypeOptions, NoSniff))
-    else cached
-  }
+  private[auth] def withCachePolicy[B](response: ServerResponse[B], api: Boolean): ServerResponse[B] =
+    applyResponseHeaders(response, mintedSession = None, basePath = "", secure = false, api = api)
 
   private val CacheControl: String = "Cache-Control"
   private[auth] val NoStore: String = "no-store"
   private val ContentTypeOptions: String = "X-Content-Type-Options"
   private val NoSniff: String = "nosniff"
+  private val CookiePrefix: String = s"$CookieName="
+  private val NoStoreHeader: Header = Header(CacheControl, NoStore)
+  private val NoSniffHeader: Header = Header(ContentTypeOptions, NoSniff)
 
-  /** Appends the session cookie, unless the route already set one of its own.
+  /** Applies minted session cookie stamping, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`
+    * in a single header inspection pass and at most one header sequence allocation.
     *
-    * The exception is the sign-in routes. Signing in *replaces* the session — a new id and a new CSRF secret,
-    * which is ADR-019's session-fixation defence — so the cookie that has to reach the browser is not the one
-    * this request arrived with, and that is the only one this interceptor knows about. `AuthRoutes` therefore
-    * declares the cookie as an output of those endpoints and this step stands aside, because two `Set-Cookie`
-    * headers for one name is a browser-dependent coin toss over which session the operator ends up in.
+    * Sign-in routes declare their rotated cookie as an endpoint output, so when the response already carries
+    * a `kui_session` cookie this step stands aside rather than emitting a duplicate `Set-Cookie`.
     */
-  private def stampCookie[B](
+  private def applyResponseHeaders[B](
       response: ServerResponse[B],
-      session: Session,
+      mintedSession: Option[Session],
       basePath: String,
-      secure: Boolean
-  ): ServerResponse[B] =
-    if alreadyCarriesSessionCookie(response) then response
-    else
-      response.copy(headers =
-        response.headers :+ Header("Set-Cookie", setCookie(session, basePath, secure).toString)
-      )
+      secure: Boolean,
+      api: Boolean
+  ): ServerResponse[B] = {
+    var hasSessionCookie = false
+    var hasCacheControl = false
+    var hasContentTypeOptions = false
+
+    val iter = response.headers.iterator
+    while iter.hasNext do {
+      val header = iter.next()
+      if !hasSessionCookie && isSessionCookieHeader(header) then hasSessionCookie = true
+      if !hasCacheControl && header.is(CacheControl) then hasCacheControl = true
+      if !hasContentTypeOptions && header.is(ContentTypeOptions) then hasContentTypeOptions = true
+    }
+
+    val needsCookie = mintedSession.isDefined && !hasSessionCookie
+    val carriesSessionCookie = hasSessionCookie || needsCookie
+    val replaceCacheControl = carriesSessionCookie && hasCacheControl
+    val addCacheControl = !hasCacheControl && (carriesSessionCookie || api)
+    val addNoSniff = api && !hasContentTypeOptions
+
+    if !needsCookie && !replaceCacheControl && !addCacheControl && !addNoSniff then response
+    else {
+      val builder = Vector.newBuilder[Header]
+      if replaceCacheControl then {
+        val copyIter = response.headers.iterator
+        while copyIter.hasNext do {
+          val header = copyIter.next()
+          if !header.is(CacheControl) then builder += header
+        }
+      } else builder ++= response.headers
+
+      if needsCookie then
+        mintedSession.foreach(session =>
+          builder += Header("Set-Cookie", setCookie(session, basePath, secure).toString)
+        )
+      if replaceCacheControl || addCacheControl then builder += NoStoreHeader
+      if addNoSniff then builder += NoSniffHeader
+
+      response.copy(headers = builder.result())
+    }
+  }
+
+  private def isSessionCookieHeader(header: Header): Boolean =
+    header.name.equalsIgnoreCase("Set-Cookie") && header.value.startsWith(CookiePrefix)
 
   /** Whether the route already put a session cookie on this response.
     *
@@ -615,7 +667,5 @@ object SessionMiddleware {
   private[auth] def alreadyCarriesSessionCookie[B](
       response: ServerResponse[B]
   ): Boolean =
-    response.headers.exists(header =>
-      header.name.equalsIgnoreCase("Set-Cookie") && header.value.startsWith(s"$CookieName=")
-    )
+    response.headers.exists(isSessionCookieHeader)
 }

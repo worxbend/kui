@@ -1,11 +1,14 @@
 package kui.gateway.application.capability
 
 import java.time.Instant
+import java.util.HashSet as JHashSet
 
+import scala.collection.immutable.Queue as ScalaQueue
 import scala.util.control.{NoStackTrace, NonFatal}
 
-import cats.effect.kernel.{Async, Clock, Ref, Resource}
-import cats.effect.std.{Queue, Semaphore, Supervisor}
+import cats.effect.kernel.{Async, Clock, Deferred, Ref, Resource}
+import cats.effect.std.{Semaphore, Supervisor}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
@@ -153,8 +156,178 @@ object CapabilityRegistry {
     )
   }
 
-  /** One subscriber's bounded mailbox. `None` ends the stream. */
-  final private case class Subscriber[F[_]](queue: Queue[F, Option[CapabilityChange]])
+  private enum TakeStep {
+    case Emit(change: CapabilityChange)
+    case Closed
+    case Retry
+  }
+
+  final private case class MailboxState[F[_]](
+      items: ScalaQueue[CapabilityChange],
+      size: Int,
+      closed: Boolean,
+      waiter: Option[Deferred[F, Unit]]
+  )
+
+  /** Lock-free single-consumer bounded coalescing mailbox (following `DropOldestBuffer` in
+    * `kui.http.sse.Sse`).
+    *
+    * Normal-path enqueue is O(1). On overflow, a single atomic `Ref.modify` collapses queued items + the
+    * incoming change down to at most the latest change per key in causal order; only if the number of
+    * distinct keys exceeds `maxSize` are oldest distinct entries dropped and counted. `close` flips `closed`
+    * without occupying a queue slot, avoiding any EOF-sentinel ordering race or release deadlock.
+    */
+  final private class Subscriber[F[_]: Async](
+      maxSize: Int,
+      state: Ref[F, MailboxState[F]]
+  ) {
+
+    def offer(change: CapabilityChange): F[Int] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, (0, None))
+            else if current.size < maxSize then
+              (
+                current.copy(
+                  items = current.items.enqueue(change),
+                  size = current.size + 1,
+                  waiter = None
+                ),
+                (0, current.waiter)
+              )
+            else {
+              val collapsed = Subscriber.coalesceQueue(current.items, current.size, change, maxSize)
+              (
+                current.copy(
+                  items = collapsed._1,
+                  size = collapsed._2,
+                  waiter = None
+                ),
+                (collapsed._3, current.waiter)
+              )
+            }
+          }
+          .flatMap { case (dropped, waiter) =>
+            waiter.traverse_(_.complete(()).void).as(dropped)
+          }
+      }
+
+    def close: F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, None)
+            else (current.copy(closed = true, waiter = None), current.waiter)
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def take: F[Option[CapabilityChange]] =
+      takeStep.flatMap {
+        case TakeStep.Emit(change) => Async[F].pure(Some(change))
+        case TakeStep.Closed => Async[F].pure(None)
+        case TakeStep.Retry => take
+      }
+
+    private def takeStep: F[TakeStep] =
+      state
+        .modify { current =>
+          current.items.dequeueOption match {
+            case Some((head, rest)) =>
+              (current.copy(items = rest, size = current.size - 1), TakeStep.Emit(head))
+            case None if current.closed =>
+              (current, TakeStep.Closed)
+            case None =>
+              (current, TakeStep.Retry)
+          }
+        }
+        .flatMap {
+          case TakeStep.Retry => awaitWake
+          case done => Async[F].pure(done)
+        }
+
+    private def awaitWake: F[TakeStep] =
+      Async[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { signal =>
+          state
+            .modify { current =>
+              current.items.dequeueOption match {
+                case Some((head, rest)) =>
+                  (current.copy(items = rest, size = current.size - 1), TakeStep.Emit(head))
+                case None if current.closed =>
+                  (current, TakeStep.Closed)
+                case None =>
+                  (current.copy(waiter = Some(signal)), TakeStep.Retry)
+              }
+            }
+            .flatMap {
+              case TakeStep.Retry =>
+                poll(signal.get)
+                  .onCancel(
+                    state.update(current =>
+                      if current.waiter.exists(_ eq signal) then current.copy(waiter = None) else current
+                    )
+                  )
+                  .as(TakeStep.Retry)
+              case done => Async[F].pure(done)
+            }
+        }
+      }
+  }
+
+  private object Subscriber {
+    def make[F[_]: Async](maxSize: Int): F[Subscriber[F]] =
+      Ref
+        .of[F, MailboxState[F]](MailboxState(ScalaQueue.empty, size = 0, closed = false, waiter = None))
+        .map(new Subscriber[F](math.max(1, maxSize), _))
+
+    /** Deduplicates `existing :+ incoming` keeping at most the latest change per key in causal order, then
+      * bounds the result to `maxSize` slots (returning `(queue, size, droppedCount)`).
+      */
+    def coalesceQueue(
+        existing: ScalaQueue[CapabilityChange],
+        existingSize: Int,
+        incoming: CapabilityChange,
+        maxSize: Int
+    ): (ScalaQueue[CapabilityChange], Int, Int) = {
+      val len = existingSize + 1
+      val buf = new Array[CapabilityChange](len)
+      var idx = 0
+      val iter = existing.iterator
+      while iter.hasNext && idx < existingSize do {
+        buf(idx) = iter.next()
+        idx += 1
+      }
+      buf(idx) = incoming
+      val actualLen = idx + 1
+
+      val seen = new JHashSet[CapabilityKey](actualLen * 2)
+      var write = actualLen - 1
+      var read = actualLen - 1
+      while read >= 0 do {
+        val item = buf(read)
+        if seen.add(item.entry.key) then {
+          buf(write) = item
+          write -= 1
+        }
+        read -= 1
+      }
+
+      val firstKept = write + 1
+      val distinctCount = actualLen - firstKept
+      val dropped = math.max(0, distinctCount - maxSize)
+      val start = firstKept + dropped
+      val keptCount = actualLen - start
+      val builder = ScalaQueue.newBuilder[CapabilityChange]
+      var k = start
+      while k < actualLen do {
+        builder += buf(k)
+        k += 1
+      }
+      (builder.result(), keptCount, dropped)
+    }
+  }
 
   private def stateGauge[F[_]: Async](telemetry: Telemetry[F]): F[UpDownCounter[F, Long]] =
     telemetry
@@ -363,7 +536,7 @@ object CapabilityRegistry {
     def changes: Stream[F, CapabilityChange] = Stream.resource(subscribe).flatten
 
     def subscribe: Resource[F, Stream[F, CapabilityChange]] =
-      mailbox.map(subscriber => Stream.fromQueueNoneTerminated(subscriber.queue))
+      mailbox.map(subscriber => Stream.repeatEval(subscriber.take).unNoneTerminate)
 
     private def mailbox: Resource[F, Subscriber[F]] =
       Resource
@@ -383,83 +556,48 @@ object CapabilityRegistry {
             .make(
               for {
                 id <- nextId.getAndUpdate(_ + 1)
-                queue <- Queue.bounded[F, Option[CapabilityChange]](math.max(1, config.subscriberQueueSize))
-                subscriber = Subscriber(queue)
+                subscriber <- Subscriber.make[F](config.subscriberQueueSize)
                 _ <- subscribers.update(_.updated(id, subscriber))
               } yield (id, subscriber)
             )((id, subscriber) =>
-              // `tryOffer` and never `offer`. Release runs when the consumer is already going away, and a
-              // subscriber that fell far enough behind has a full mailbox: a blocking offer there would hang
-              // the very cancellation that is trying to clean it up, so the one subscriber this component is
-              // designed to survive would be the one that could deadlock it.
-              subscribers.update(_ - id) *> subscriber.queue.tryOffer(None).void
+              // `close` is lock-free and never touches queue capacity, so cancelling a backlogged
+              // subscriber can never block or deadlock cleanup.
+              subscribers.update(_ - id) *> subscriber.close
             )
             .map(_._2)
         }
 
-    /** Offers to every subscriber without ever waiting for one.
-      *
-      * `tryOffer` and not `offer`: a full mailbox means that subscriber has stopped reading, and blocking on
-      * it would let one suspended laptop stall the sidebar of everyone else in the building.
+    /** Offers to every subscriber without ever waiting for one, coalescing per-key on overflow inside each
+      * subscriber's lock-free mailbox and logging at most one aggregated drop warning per transition.
       */
     private def publish(change: CapabilityChange): F[Unit] =
-      subscribers.get.flatMap(_.values.toList.traverse_(offer(_, change)))
-
-    /** Makes room in a full mailbox by collapsing it, never by forgetting a key.
-      *
-      * The mailbox used to drop its oldest event, on the reasoning that the subscriber would resynchronise
-      * from the next snapshot it asked for. For this stream there is no next snapshot: a client is sent one
-      * snapshot when it connects and deltas forever after, and it patches one key at a time. Dropping the
-      * oldest event keeps the newest state per *queue*, which is not the same as the newest state per key --
-      * if the dropped event was the only queued change for the topic service, that browser's topic entry was
-      * wrong for as long as the tab stayed open, with the stream still healthy and nothing to tell it.
-      *
-      * So the backlog is coalesced instead: everything queued is taken out, at most the latest change per key
-      * is put back, and the new change goes on the end. Nothing a subscriber has not yet seen about any key
-      * is lost, and replaying what it does receive still reproduces the registry. The only case that still
-      * has to drop is a backlog holding more distinct keys than the mailbox has slots, and that is logged,
-      * because a subscriber that falls that far behind is a bug somewhere else.
-      */
-    private def offer(subscriber: Subscriber[F], change: CapabilityChange): F[Unit] =
-      subscriber.queue.tryOffer(Some(change)).flatMap {
-        case true => Async[F].unit
-        case false => coalesce(subscriber, change)
-      }
-
-    private def coalesce(subscriber: Subscriber[F], change: CapabilityChange): F[Unit] =
-      for {
-        queued <- drain(subscriber, Vector.empty)
-        // `distinctBy` keeps the first of each key, so the vector is reversed, deduplicated and reversed
-        // back: the *latest* change per key survives, in the order the changes happened.
-        collapsed = (queued :+ change).reverse.distinctBy(_.entry.key).reverse
-        offered <- collapsed.traverse(pending => subscriber.queue.tryOffer(Some(pending)))
-        dropped = offered.count(!_)
-        _ <- Async[F].whenA(dropped > 0)(
-          Async[F]
-            .defer(
-              logger.warn(
-                Map(
-                  MetricNames.Attr.Service -> change.entry.key.service.value,
-                  "dropped" -> dropped.toString
-                )
-              )(
-                "a capability subscriber is not keeping up; changes were dropped from its mailbox"
+      subscribers.get.flatMap { current =>
+        if current.isEmpty then Async[F].unit
+        else
+          current.values.toList
+            .foldLeftM((0, 0)) { case ((totalDropped, affected), subscriber) =>
+              subscriber.offer(change).map { dropped =>
+                if dropped > 0 then (totalDropped + dropped, affected + 1)
+                else (totalDropped, affected)
+              }
+            }
+            .flatMap { case (totalDropped, affected) =>
+              Async[F].whenA(totalDropped > 0)(
+                Async[F]
+                  .defer(
+                    logger.warn(
+                      Map(
+                        MetricNames.Attr.Service -> change.entry.key.service.value,
+                        "dropped" -> totalDropped.toString,
+                        "affectedSubscribers" -> affected.toString
+                      )
+                    )(
+                      "a capability subscriber is not keeping up; changes were dropped from its mailbox"
+                    )
+                  )
+                  .recover { case NonFatal(_) => () }
               )
-            )
-            .recover { case NonFatal(_) => () }
-        )
-      } yield ()
-
-    private def drain(
-        subscriber: Subscriber[F],
-        taken: Vector[CapabilityChange]
-    ): F[Vector[CapabilityChange]] =
-      subscriber.queue.tryTake.flatMap {
-        case Some(Some(queued)) => drain(subscriber, taken :+ queued)
-        // The end-of-stream marker is put straight back: a subscriber that is being released must still
-        // see its stream end, and it is the last thing in the queue in any case.
-        case Some(None) => subscriber.queue.tryOffer(None).as(taken)
-        case None => taken.pure[F]
+            }
       }
   }
 

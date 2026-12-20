@@ -393,4 +393,183 @@ final class AdminConversionsSuite extends KuiSuite {
       Some(GroupCoordinator(BrokerId.unsafe(0), "", 9092))
     )
   }
+
+  test("nodeOption and clusterDescription filter null collections, null elements, and negative broker ids") {
+    assertEquals(AdminConversions.nodeOption(null), None)
+    assertEquals(AdminConversions.nodeOption(Node.noNode()), None)
+    assertEquals(AdminConversions.nodeOption(node(-2)), None)
+    assertEquals(AdminConversions.nodeOption(node(0)).map(_.id), Some(BrokerId.unsafe(0)))
+
+    val withNullCollection = AdminConversions.clusterDescription("cluster", null, null, null)
+    assertEquals(withNullCollection.nodes, Nil)
+
+    val rawNodes = new java.util.ArrayList[Node]()
+    val _ = rawNodes.add(node(2))
+    val _ = rawNodes.add(null)
+    val _ = rawNodes.add(Node.noNode())
+    val _ = rawNodes.add(node(-3))
+    val _ = rawNodes.add(node(0))
+
+    val described = AdminConversions.clusterDescription("cluster", Node.noNode(), rawNodes, null)
+    assertEquals(described.controller, None)
+    assertEquals(described.nodes.map(_.id.value), List(0, 2))
+  }
+
+  test("reportedSize rejects all negative sentinels and null optionals") {
+    assertEquals(AdminConversions.reportedSize(null), None)
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.empty()), None)
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.of(-1L)), None)
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.of(-2L)), None)
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.of(Long.MinValue)), None)
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.of(0L)), Some(0L))
+    assertEquals(AdminConversions.reportedSize(java.util.OptionalLong.of(1024L)), Some(1024L))
+  }
+
+  test("topicPartitionOption, replicaInfoOption, and logDir reject invalid or null external Kafka metadata") {
+    assertEquals(AdminConversions.topicPartitionOption(null), None)
+    assertEquals(AdminConversions.topicPartitionOption(new TopicPartition(null, 0)), None)
+    assertEquals(AdminConversions.topicPartitionOption(new TopicPartition("", 0)), None)
+    assertEquals(AdminConversions.topicPartitionOption(new TopicPartition("..", 0)), None)
+    assertEquals(AdminConversions.topicPartitionOption(new TopicPartition("orders", -1)), None)
+    assertEquals(
+      AdminConversions.topicPartitionOption(new TopicPartition("orders", 0)),
+      Some(kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("orders"), kui.kernel.PartitionId.unsafe(0)))
+    )
+
+    val validReplica = new jadmin.ReplicaInfo(128L, 0L, false)
+    assertEquals(AdminConversions.replicaInfoOption(null, validReplica), None)
+    assertEquals(AdminConversions.replicaInfoOption(new TopicPartition("orders", 0), null), None)
+    assertEquals(AdminConversions.replicaInfoOption(new TopicPartition("", 0), validReplica), None)
+    assertEquals(AdminConversions.replicaInfoOption(new TopicPartition("orders", -1), validReplica), None)
+    assert(AdminConversions.replicaInfoOption(new TopicPartition("orders", 0), validReplica).isDefined)
+
+    val mixedReplicas = new java.util.HashMap[TopicPartition, jadmin.ReplicaInfo]()
+    val _ = mixedReplicas.put(new TopicPartition("orders", 0), validReplica)
+    val _ = mixedReplicas.put(new TopicPartition("orders", -1), validReplica)
+    val _ = mixedReplicas.put(new TopicPartition("..", 0), validReplica)
+    val _ = mixedReplicas.put(new TopicPartition("orders", 1), null)
+    val _ = mixedReplicas.put(null, validReplica)
+
+    val dir = AdminConversions.logDir(
+      "/data",
+      new jadmin.LogDirDescription(null, mixedReplicas, -2L, -5L)
+    )
+    assertEquals(dir.totalBytes, None)
+    assertEquals(dir.usableBytes, None)
+    assertEquals(dir.replicas.map(r => (r.topic.value, r.partition.value)), List(("orders", 0)))
+
+    val nullReplicasDescription = new jadmin.LogDirDescription(
+      null,
+      Map.empty[TopicPartition, jadmin.ReplicaInfo].asJava,
+      100L,
+      50L
+    ) {
+      override def replicaInfos(): java.util.Map[TopicPartition, jadmin.ReplicaInfo] = null
+    }
+    val nullReplicasDir = AdminConversions.logDir("/data-null", nullReplicasDescription)
+    assertEquals(nullReplicasDir.replicas, Nil)
+  }
+
+  test("groupDescription guards null members and filters invalid topic partitions in member assignments") {
+    val invalidPartitions = new java.util.HashSet[TopicPartition]()
+    val _ = invalidPartitions.add(new TopicPartition("orders", 0))
+    val _ = invalidPartitions.add(new TopicPartition("orders", -1))
+    val _ = invalidPartitions.add(new TopicPartition("", 1))
+
+    val assignmentWithNullElement = new jadmin.MemberAssignment(Set.empty[TopicPartition].asJava) {
+      override def topicPartitions(): java.util.Set[TopicPartition] = {
+        val set = new java.util.HashSet[TopicPartition]()
+        val _ = set.add(new TopicPartition("orders", 0))
+        val _ = set.add(new TopicPartition("orders", -1))
+        val _ = set.add(new TopicPartition("", 1))
+        val _ = set.add(null)
+        set
+      }
+    }
+    val assignmentWithNullSet = new jadmin.MemberAssignment(Set.empty[TopicPartition].asJava) {
+      override def topicPartitions(): java.util.Set[TopicPartition] = null
+    }
+
+    val memberWithInvalidPartitions = new jadmin.MemberDescription(
+      "m-1",
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      "client-a",
+      "/10.0.0.1",
+      new jadmin.MemberAssignment(invalidPartitions),
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+    val memberWithNullElement = new jadmin.MemberDescription(
+      "m-2",
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      "client-b",
+      "/10.0.0.2",
+      assignmentWithNullElement,
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+    val memberWithNullTopicPartitions = new jadmin.MemberDescription(
+      "m-3",
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      "client-c",
+      "/10.0.0.3",
+      assignmentWithNullSet,
+      java.util.Optional.empty(),
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    )
+
+    val membersList = new java.util.ArrayList[jadmin.MemberDescription]()
+    val _ = membersList.add(memberWithInvalidPartitions)
+    val _ = membersList.add(null)
+    val _ = membersList.add(memberWithNullElement)
+    val _ = membersList.add(memberWithNullTopicPartitions)
+
+    val raw = new jadmin.ConsumerGroupDescription(
+      "orders-group",
+      false,
+      List.empty[jadmin.MemberDescription].asJava,
+      "range",
+      org.apache.kafka.common.GroupType.CLASSIC,
+      org.apache.kafka.common.GroupState.STABLE,
+      node(1),
+      null,
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    ) {
+      override def members(): java.util.Collection[jadmin.MemberDescription] = membersList
+    }
+
+    val converted = AdminConversions.groupDescription(kui.kernel.GroupId.unsafe("orders-group"), raw)
+    assertEquals(converted.members.map(_.memberId), List("m-1", "m-2", "m-3"))
+    val expectedP0 =
+      Set(kui.kernel.TopicPartition(kui.kernel.TopicName.unsafe("orders"), kui.kernel.PartitionId.unsafe(0)))
+    assertEquals(converted.members(0).assignment.partitions, expectedP0)
+    assertEquals(converted.members(1).assignment.partitions, expectedP0)
+    assertEquals(converted.members(2).assignment.partitions, Set.empty[kui.kernel.TopicPartition])
+
+    val withNullMembers = new jadmin.ConsumerGroupDescription(
+      "orders-group",
+      false,
+      List.empty[jadmin.MemberDescription].asJava,
+      "range",
+      org.apache.kafka.common.GroupType.CLASSIC,
+      org.apache.kafka.common.GroupState.EMPTY,
+      null,
+      null,
+      java.util.Optional.empty(),
+      java.util.Optional.empty()
+    ) {
+      override def members(): java.util.Collection[jadmin.MemberDescription] = null
+    }
+    assertEquals(
+      AdminConversions.groupDescription(kui.kernel.GroupId.unsafe("orders-group"), withNullMembers).members,
+      Nil
+    )
+  }
 }

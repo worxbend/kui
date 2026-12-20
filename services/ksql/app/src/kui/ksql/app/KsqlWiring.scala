@@ -11,7 +11,15 @@ import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
-import kui.config.{ClusterConfig, HttpTlsConfig, KsqlSettings, SafeUrl, UpstreamAuthConfig, UrlPolicy}
+import kui.config.{
+  ClusterConfig,
+  HttpTlsConfig,
+  KsqlSettings,
+  SafeUrl,
+  StreamingConfig,
+  UpstreamAuthConfig,
+  UrlPolicy
+}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
@@ -418,11 +426,19 @@ object KsqlWiring {
   ): F[Secret[Array[Byte]]] =
     configured match {
       case Some(secret) =>
-        Async[F]
-          .pure(Secret(secret.value.getBytes(StandardCharsets.UTF_8)))
-          .flatTap(_ =>
-            logger.info("ksqlDB plan tokens are signed with the configured kui.streaming.cursorKey")
+        val bytes = secret.value.getBytes(StandardCharsets.UTF_8)
+        if bytes.length < StreamingConfig.MinCursorKeyBytes then
+          Async[F].raiseError(
+            new IllegalArgumentException(
+              s"kui.streaming.cursorKey must be at least ${StreamingConfig.MinCursorKeyBytes} bytes"
+            )
           )
+        else
+          Async[F]
+            .pure(Secret(bytes))
+            .flatTap(_ =>
+              logger.info("ksqlDB plan tokens are signed with the configured kui.streaming.cursorKey")
+            )
       case None =>
         Async[F]
           .blocking(Secret(randomKey()))

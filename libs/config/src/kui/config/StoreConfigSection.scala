@@ -267,6 +267,19 @@ private[config] object StoreConfigSection {
         ).invalidNel
       else ().validNel
 
-    (isrRule, keyRule).mapN((_, _) => ())
+    val envPropertiesRule = layers.envNamesUnder("kui.store.kafka.properties") match {
+      case Nil => ().validNel
+      case names =>
+        ConfigProblem(
+          "kui.store.kafka.properties",
+          s"cannot be set from the environment (${names.mkString(", ")}); a Kafka property name contains " +
+            "dots that the KUI_* mapping cannot round-trip, so raw properties are read from a YAML file " +
+            "only. A secret inside properties still uses env:NAME, which travels through the environment " +
+            "as a value rather than as a key",
+          ConfigSourceName.Env
+        ).invalidNel
+    }
+
+    (isrRule, keyRule, envPropertiesRule).mapN((_, _, _) => ())
   }
 }

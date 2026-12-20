@@ -24,9 +24,6 @@ import kui.kernel.{BrokerId, GroupId, KafkaClusterId, Offset, PartitionId, Topic
   */
 object AdminConversions {
 
-  /** Brokers that do not report a size use an empty `OptionalLong`; some report `-1` instead. */
-  private val NotReported: Long = -1L
-
   def node(raw: Node): KafkaNode = KafkaNode(
     id = BrokerId.unsafe(raw.id),
     host = Option(raw.host).getOrElse(""),
@@ -36,11 +33,36 @@ object AdminConversions {
     rack = Option(raw.rack).filter(_.nonEmpty)
   )
 
+  /** Converts a Kafka `Node` only when it is non-null and carries a valid non-negative `BrokerId`. */
+  def nodeOption(raw: Node | Null): Option[KafkaNode] =
+    Option(raw).flatMap { rawNode =>
+      BrokerId.from(rawNode.id).toOption.map { id =>
+        KafkaNode(
+          id = id,
+          host = Option(rawNode.host).getOrElse(""),
+          port = rawNode.port,
+          rack = Option(rawNode.rack).filter(_.nonEmpty)
+        )
+      }
+    }
+
+  /** Converts a Kafka `TopicPartition` only when it is non-null and carries a valid `TopicName` and
+    * non-negative `PartitionId`.
+    */
+  def topicPartitionOption(raw: TopicPartition | Null): Option[kui.kernel.TopicPartition] =
+    Option(raw).flatMap { tp =>
+      for {
+        rawTopic <- Option(tp.topic)
+        topic <- TopicName.from(rawTopic).toOption
+        partitionId <- PartitionId.from(tp.partition).toOption
+      } yield kui.kernel.TopicPartition(topic, partitionId)
+    }
+
   /** `null`, and any negative node id (such as Kafka's `-1` sentinel), both mean "there is no controller
     * right now".
     */
   def controller(raw: Node | Null): Option[KafkaNode] =
-    Option(raw).filter(rawNode => BrokerId.from(rawNode.id).isRight).map(node)
+    nodeOption(raw)
 
   def clusterId(raw: String | Null): Option[KafkaClusterId] =
     Option(raw).filterNot(_.isBlank).flatMap(KafkaClusterId.from(_).toOption)
@@ -75,12 +97,14 @@ object AdminConversions {
   def clusterDescription(
       rawClusterId: String | Null,
       rawController: Node | Null,
-      rawNodes: java.util.Collection[Node],
+      rawNodes: java.util.Collection[Node] | Null,
       rawOperations: java.util.Set[AclOperation] | Null
   ): ClusterDescription = ClusterDescription(
     kafkaClusterId = clusterId(rawClusterId),
     controller = controller(rawController),
-    nodes = rawNodes.asScala.iterator.map(node).toList.sortBy(_.id.value),
+    nodes = Option(rawNodes)
+      .fold(List.empty[KafkaNode])(_.asScala.iterator.flatMap(nodeOption).toList)
+      .sortBy(_.id.value),
     authorizedOperations = authorizedOperations(rawOperations)
   )
 
@@ -135,7 +159,10 @@ object AdminConversions {
     * Kafka does not promise an order.
     */
   def config(raw: jadmin.Config): List[ConfigEntry] =
-    raw.entries.asScala.iterator.map(configEntry).toList.sortBy(_.name)
+    Option(raw)
+      .flatMap(cfg => Option(cfg.entries))
+      .fold(List.empty[ConfigEntry])(_.asScala.iterator.flatMap(Option(_)).map(configEntry).toList)
+      .sortBy(_.name)
 
   // ------------------------------------------------------------------ log directories
 
@@ -147,11 +174,28 @@ object AdminConversions {
     isFuture = raw.isFuture
   )
 
-  /** An `OptionalLong` that is empty, and the `-1` some brokers send instead, are both "not reported". A `-1`
-    * rendered as a size is a table cell reading "-1 B".
+  /** Converts a replica entry only when both partition and replica metadata are non-null and valid. */
+  def replicaInfoOption(
+      partition: TopicPartition | Null,
+      raw: jadmin.ReplicaInfo | Null
+  ): Option[ReplicaInfo] =
+    for {
+      tp <- topicPartitionOption(partition)
+      info <- Option(raw)
+    } yield ReplicaInfo(
+      topic = tp.topic,
+      partition = tp.partition,
+      sizeBytes = info.size,
+      offsetLag = info.offsetLag,
+      isFuture = info.isFuture
+    )
+
+  /** An `OptionalLong` that is empty, or carries any negative sentinel (such as Kafka's `-1`), is treated as
+    * "not reported". A negative value rendered as a size produces "-1 B" or causes downstream domain
+    * validation to drop the entire directory.
     */
   def reportedSize(raw: java.util.OptionalLong): Option[Long] =
-    raw.toScala.filter(_ != NotReported)
+    Option(raw).flatMap(_.toScala).filter(_ >= 0L)
 
   /** One directory.
     *
@@ -170,14 +214,25 @@ object AdminConversions {
     },
     totalBytes = reportedSize(raw.totalBytes),
     usableBytes = reportedSize(raw.usableBytes),
-    replicas = raw.replicaInfos.asScala.iterator
-      .map((partition, info) => replicaInfo(partition, info))
-      .toList
+    replicas = Option(raw.replicaInfos)
+      .fold(List.empty[ReplicaInfo])(
+        _.asScala.iterator
+          .flatMap((partition, info) => replicaInfoOption(partition, info))
+          .toList
+      )
       .sortBy(replica => (replica.topic.value, replica.partition.value))
   )
 
   def logDirs(raw: java.util.Map[String, jadmin.LogDirDescription]): List[LogDir] =
-    raw.asScala.iterator.map((path, description) => logDir(path, description)).toList.sortBy(_.path)
+    Option(raw)
+      .fold(List.empty[LogDir])(
+        _.asScala.iterator
+          .flatMap { (path, description) =>
+            Option(path).zip(Option(description)).map((p, d) => logDir(p, d))
+          }
+          .toList
+      )
+      .sortBy(_.path)
   // ------------------------------------------------------------------ consumer groups
 
   /** The only place in KUI that reads a Kafka group-state value.
@@ -265,13 +320,12 @@ object AdminConversions {
       state = toGroupState(Option(raw.groupState)),
       protocol = protocol,
       partitionAssignor = Option(raw.partitionAssignor).getOrElse(""),
-      members = raw.members.asScala.iterator.map(member => groupMember(member, protocol)).toList.sorted,
-      coordinator = Option(raw.coordinator).flatMap { rawNode =>
-        BrokerId
-          .from(rawNode.id)
-          .toOption
-          .map(id => GroupCoordinator(id, Option(rawNode.host).getOrElse(""), rawNode.port))
-      },
+      members = Option(raw.members)
+        .fold(List.empty[GroupMember])(
+          _.asScala.iterator.flatMap(Option(_)).map(member => groupMember(member, protocol)).toList
+        )
+        .sorted,
+      coordinator = nodeOption(raw.coordinator).map(n => GroupCoordinator(n.id, n.host, n.port)),
       // `null` means the cluster has no authorizer: ACLs are off, which is not an empty permission set.
       authorizedOperations =
         Option(raw.authorizedOperations).map(_.asScala.iterator.map(groupOperation).toSet)
@@ -301,9 +355,11 @@ object AdminConversions {
     )
 
   private def memberAssignment(raw: jadmin.MemberAssignment | Null): Set[kui.kernel.TopicPartition] =
-    Option(raw).fold(Set.empty[kui.kernel.TopicPartition])(assignment =>
-      assignment.topicPartitions.asScala.iterator.map(partition).toSet
-    )
+    Option(raw)
+      .flatMap(assignment => Option(assignment.topicPartitions))
+      .fold(Set.empty[kui.kernel.TopicPartition])(
+        _.asScala.iterator.flatMap(topicPartitionOption).toSet
+      )
 
   private[kafka] def partition(raw: TopicPartition): kui.kernel.TopicPartition =
     kui.kernel.TopicPartition(TopicName.unsafe(raw.topic), PartitionId.unsafe(raw.partition))
@@ -334,18 +390,22 @@ object AdminConversions {
   private[kafka] def committedOffsets(
       raw: java.util.Map[TopicPartition, OffsetAndMetadata]
   ): List[CommittedOffset] =
-    raw.asScala.iterator
-      .flatMap { (tp, committed) =>
-        for {
-          value <- Option(committed)
-          offset <- Offset.from(value.offset).toOption
-        } yield CommittedOffset(
-          partition = partition(tp),
-          offset = offset,
-          metadata = Option(value.metadata).filter(_.nonEmpty),
-          committedAt = None
-        )
-      }
-      .toList
+    Option(raw)
+      .fold(List.empty[CommittedOffset])(
+        _.asScala.iterator
+          .flatMap { (tp, committed) =>
+            for {
+              validatedPartition <- topicPartitionOption(tp)
+              value <- Option(committed)
+              offset <- Offset.from(value.offset).toOption
+            } yield CommittedOffset(
+              partition = validatedPartition,
+              offset = offset,
+              metadata = Option(value.metadata).filter(_.nonEmpty),
+              committedAt = None
+            )
+          }
+          .toList
+      )
       .sortBy(_.partition)
 }

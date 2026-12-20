@@ -369,6 +369,16 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
         SerializeFailure.validation(registry, "field 'id' is required"),
         ApplicationError.Invalid("field 'id' is required", Nil),
         SerializeFailureReason.Validation
+      ),
+      (
+        SerializeFailure.encode(registry, "registered schema could not be parsed"),
+        ApplicationError.InvalidState("registered schema could not be parsed"),
+        SerializeFailureReason.Encode
+      ),
+      (
+        SerializeFailure(registry, "registry unavailable", SerializeFailureReason.Registry, None),
+        InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "registry unavailable", Nil),
+        SerializeFailureReason.Registry
       )
     )
 

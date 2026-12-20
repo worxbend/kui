@@ -184,24 +184,40 @@ object StreamProxy {
     * the deterministic gates on parser state crossing chunk boundaries.
     */
   final private[api] class TerminalWatch[F[_]: Async] private (
-      line: Ref[F, TerminalWatch.LineState],
-      seen: Ref[F, Boolean]
+      state: Ref[F, TerminalWatch.WatchState]
   ) {
 
     def observe(chunk: Chunk[Byte]): F[Unit] =
-      line.modify(current => TerminalWatch.scan(current, chunk)).flatMap(found => seen.update(_ || found))
+      if chunk.isEmpty then Async[F].unit
+      else
+        state.get.flatMap { current =>
+          if current.seen then Async[F].unit
+          else
+            state.update { latest =>
+              if latest.seen then latest
+              else {
+                val scanned = TerminalWatch.scan(latest.line, chunk)
+                if (scanned._1 eq latest.line) && !scanned._2 then latest
+                else TerminalWatch.WatchState(scanned._1, scanned._2)
+              }
+            }
+        }
 
-    def sawTerminal: F[Boolean] = seen.get
+    def sawTerminal: F[Boolean] = state.get.map(_.seen)
 
     /** Payload bytes retained solely for terminal detection. Package-visible so the bounded-memory rule can
       * be asserted directly instead of inferred from a timing-sensitive heap measurement.
       */
-    private[api] def retainedPayloadBytes: F[Int] = line.get.map(_.retainedPayloadBytes)
+    private[api] def retainedPayloadBytes: F[Int] = state.get.map(_.line.retainedPayloadBytes)
   }
 
   private val Newline: Byte = '\n'.toByte
 
   private[api] object TerminalWatch {
+
+    final private case class WatchState(line: LineState, seen: Boolean)
+
+    private val InitialState: WatchState = WatchState(LineState.Start, seen = false)
 
     /** Constant-size progress through the only two lines the watcher cares about.
       *
@@ -230,23 +246,34 @@ object StreamProxy {
       val Start: LineState = LineState.Prefix(0)
     }
 
-    /** Scans one transport chunk once and returns the next line state plus whether it completed a terminal
-      * event line. `0x0a` cannot occur inside a multi-byte UTF-8 sequence, so byte-level line detection is
-      * exact even when the transport splits a character across chunks.
+    /** Scans one transport chunk once over its primitive byte array and returns the next line state plus
+      * whether it completed a terminal event line. `0x0a` cannot occur inside a multi-byte UTF-8 sequence, so
+      * byte-level line detection is exact even when the transport splits a character across chunks.
       */
     private def scan(initial: LineState, chunk: Chunk[Byte]): (LineState, Boolean) = {
+      val slice = chunk.toArraySlice
+      val bytes: Array[Byte] = slice.values
       var current = initial
       var terminal = false
-      var index = 0
+      var index = slice.offset
+      val end = slice.offset + slice.length
 
-      while index < chunk.size do {
-        val byte = chunk(index)
-        if byte == Newline then {
-          terminal ||= current.isTerminal
-          current = LineState.Start
-        } else current = advance(current, byte)
-        index += 1
-      }
+      while index < end && !terminal do
+        current match {
+          case LineState.Discard =>
+            while index < end && bytes(index) != Newline do index += 1
+            if index < end then {
+              current = LineState.Start
+              index += 1
+            }
+          case _ =>
+            val byte = bytes(index)
+            if byte == Newline then {
+              terminal = current.isTerminal
+              current = LineState.Start
+            } else current = advance(current, byte)
+            index += 1
+        }
 
       (current, terminal)
     }
@@ -285,6 +312,6 @@ object StreamProxy {
     private val EventPrefix: String = "event:"
 
     def apply[F[_]: Async]: F[TerminalWatch[F]] =
-      (Ref.of[F, LineState](LineState.Start), Ref.of[F, Boolean](false)).mapN(new TerminalWatch[F](_, _))
+      Ref.of[F, WatchState](InitialState).map(new TerminalWatch[F](_))
   }
 }

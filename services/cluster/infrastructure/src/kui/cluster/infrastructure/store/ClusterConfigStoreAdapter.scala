@@ -150,13 +150,23 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
     supervisor
       .supervise(
         store.changes
-          .evalMap(change => notify(change))
+          .evalMap(change =>
+            notify(change).handleErrorWith(failure =>
+              logger
+                .error(s"failed to process cluster store change: ${failure.getClass.getName}")
+                .attempt
+                .void
+            )
+          )
           .compile
           .drain
           .handleErrorWith(failure =>
-            logger.error(
-              s"the cluster profile change feed stopped: ${failure.getClass.getName}"
-            )
+            logger
+              .error(
+                s"the cluster profile change feed stopped: ${failure.getClass.getName}"
+              )
+              .attempt
+              .void
           )
       )
       .void
@@ -175,7 +185,10 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
     if concerns then
       list.flatMap {
         case Left(error) =>
-          logger.error(s"could not rebuild the cluster list after a store change: ${error.code.wire}")
+          logger
+            .error(s"could not rebuild the cluster list after a store change: ${error.code.wire}")
+            .attempt
+            .void
         case Right(profiles) =>
           handlers.get.flatMap(_.values.toList.traverse_(handler => invoke(handler, profiles)))
       }
@@ -185,7 +198,7 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
   /** A handler that throws must not take the change feed down with it. */
   private def invoke(handler: List[ClusterProfile] => F[Unit], profiles: List[ClusterProfile]): F[Unit] =
     handler(profiles).handleErrorWith(failure =>
-      logger.error(s"a cluster profile change handler failed: ${failure.getClass.getName}")
+      logger.error(s"a cluster profile change handler failed: ${failure.getClass.getName}").attempt.void
     )
 
   private def decoded(record: StoreRecord): F[Option[ClusterProfile]] =
@@ -194,6 +207,8 @@ final class ClusterConfigStoreAdapter[F[_]: Async] private (
       case Left(why) =>
         logger
           .error(s"skipping the stored cluster '${record.key.render}': $why")
+          .attempt
+          .void
           .as(None)
     }
 

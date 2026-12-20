@@ -1,7 +1,8 @@
 package kui.cluster.infrastructure
 
 import cats.data.NonEmptyList
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Outcome}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.Attribute
@@ -53,9 +54,10 @@ final class ClusterAdminAdapter[F[_]: Async](
       // description — which is why it is folded into `ControllerMode.Unknown` rather than a second thing
       // that can fail the call. The two calls are independent, so they run concurrently rather than paying
       // two sequential broker round trips on every 30-second refresh.
-      Async[F].both(admin.describeCluster(connection), admin.describeQuorum(connection)).map {
-        case (described, quorum) =>
-          described.flatMap(raw => KafkaToDomain.description(raw, KafkaToDomain.controllerMode(quorum)))
+      describeWithQuorum(profile, connection, includeQuorum = true).map {
+        _.flatMap { case (raw, quorum) =>
+          KafkaToDomain.description(raw, KafkaToDomain.controllerMode(quorum))
+        }
       }
     }
 
@@ -71,15 +73,72 @@ final class ClusterAdminAdapter[F[_]: Async](
       cats.Monad[F]
   ): F[Either[KuiError, (dom.ClusterDescription, Either[KuiError, Option[dom.QuorumInfo]])]] =
     traced(profile, Operations.DescribeCluster) { connection =>
-      val quorum: F[Either[KuiError, Option[adm.QuorumInfo]]] =
-        if includeQuorum then admin.describeQuorum(connection)
-        else Option.empty[adm.QuorumInfo].asRight[KuiError].pure[F]
+      describeWithQuorum(profile, connection, includeQuorum).map {
+        _.flatMap { case (found, raw) =>
+          KafkaToDomain
+            .description(found, KafkaToDomain.controllerMode(raw))
+            .map(description => (description, raw.flatMap(_.traverse(KafkaToDomain.quorum))))
+        }
+      }
+    }
 
-      Async[F].both(admin.describeCluster(connection), quorum).map { case (described, raw) =>
-        for {
-          found <- described
-          description <- KafkaToDomain.description(found, KafkaToDomain.controllerMode(raw))
-        } yield (description, raw.flatMap(_.traverse(KafkaToDomain.quorum)))
+  /** Runs `describeCluster` concurrently with an error-isolated optional `describeQuorum`, cancelling the
+    * quorum fiber immediately whenever `describeCluster` returns `Left`, raises, or the parent fiber is
+    * cancelled so a failing describe never waits out a slow quorum timeout.
+    */
+  private def describeWithQuorum(
+      profile: ClusterProfile,
+      connection: kui.kernel.cluster.ClusterConnection,
+      includeQuorum: Boolean
+  ): F[Either[KuiError, (adm.ClusterDescription, Either[KuiError, Option[adm.QuorumInfo]])]] =
+    if !includeQuorum then
+      admin
+        .describeCluster(connection)
+        .map(_.map(found => (found, Option.empty[adm.QuorumInfo].asRight[KuiError])))
+    else {
+      val safeQuorum: F[Either[KuiError, Option[adm.QuorumInfo]]] =
+        admin.describeQuorum(connection).attempt.map(flatten(profile))
+
+      Async[F].uncancelable { poll =>
+        Async[F].start(safeQuorum).flatMap { quorumFiber =>
+          poll(admin.describeCluster(connection))
+            .onCancel(quorumFiber.cancel)
+            .onError(_ => quorumFiber.cancel)
+            .flatMap {
+              case Left(error) =>
+                quorumFiber.cancel.as(Left(error))
+              case Right(found) =>
+                poll(quorumFiber.join)
+                  .onCancel(quorumFiber.cancel)
+                  .flatMap {
+                    case Outcome.Succeeded(fa) => fa.map(quorum => Right((found, quorum)))
+                    case Outcome.Errored(failure) =>
+                      Async[F].pure(
+                        Right(
+                          (
+                            found,
+                            Left(
+                              InfrastructureError
+                                .Unreachable(s"kafka:${profile.id.value}", failure.getClass.getName)
+                            )
+                          )
+                        )
+                      )
+                    case Outcome.Canceled() =>
+                      Async[F].pure(
+                        Right(
+                          (
+                            found,
+                            Left(
+                              InfrastructureError
+                                .Unreachable(s"kafka:${profile.id.value}", "CancellationException")
+                            )
+                          )
+                        )
+                      )
+                  }
+            }
+        }
       }
     }
 
@@ -175,6 +234,8 @@ final class ClusterAdminAdapter[F[_]: Async](
                     s"the capability probe for cluster ${profile.id.value} did not complete: " +
                       failure.getClass.getName
                   )
+                  .attempt
+                  .void
                   .as((dom.ClusterFeatures.unprobed(now), "unprobed"))
               }
             }
@@ -264,11 +325,14 @@ final class ClusterAdminAdapter[F[_]: Async](
         s"cluster ${profile.id.value} could not answer $operation: ${error.code.wire}${causeOf(error)}"
     }
 
-    logger.warn(warning) >> {
+    logger.warn(warning).attempt.void >> {
       if ReconnectPolicy.shouldInvalidate(error) then
-        logger.warn(
-          s"kafka admin client invalidated for cluster ${profile.id.value} after ${error.code.wire}"
-        ) >> clients.invalidate(profile.id)
+        logger
+          .warn(
+            s"kafka admin client invalidated for cluster ${profile.id.value} after ${error.code.wire}"
+          )
+          .attempt
+          .void >> clients.invalidate(profile.id).attempt.void
       else Async[F].unit
     }
   }

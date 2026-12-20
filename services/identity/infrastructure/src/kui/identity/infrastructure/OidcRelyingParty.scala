@@ -6,19 +6,15 @@ import java.security.{MessageDigest, SecureRandom}
 import java.time.Instant
 import java.util.{Base64, Locale}
 
-import scala.annotation.tailrec
-
-import cats.effect.kernel.{Async, Clock, Deferred, Outcome, Ref, Resource, Sync}
+import cats.effect.kernel.{Async, Clock, Resource, Sync}
 import cats.effect.std.Supervisor
-import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import com.nimbusds.jose.jwk.JWKSet
 import com.nimbusds.jwt.JWTClaimsSet
 import io.circe.parser
 import org.typelevel.log4cats.StructuredLogger
-import sttp.capabilities.StreamMaxLengthExceededException
-import sttp.client4.{asStringAlways, basicRequest, Backend, Request}
-import sttp.model.{MediaType, Uri}
+import sttp.client4.Backend
+import sttp.model.Uri
 
 import kui.config.OidcConfig
 import kui.identity.application.{OidcProviderPort, PendingLogin}
@@ -115,45 +111,12 @@ object OidcRelyingParty {
   ): Resource[F, OidcProviderPort[F]] =
     resourceWithClock[F](config, backend, Clock[F], logger)
 
-  final private case class DiscoveryState[F[_]](
-      cached: Option[Discovered],
-      inFlight: Option[Deferred[F, Either[KuiError, Discovered]]],
-      closed: Boolean = false
-  )
-
-  sealed private trait DiscoveryStep[F[_]]
-
-  private object DiscoveryStep {
-    final case class Closed[F[_]]() extends DiscoveryStep[F]
-    final case class Serve[F[_]](cached: Discovered) extends DiscoveryStep[F]
-    final case class Await[F[_]](running: Deferred[F, Either[KuiError, Discovered]]) extends DiscoveryStep[F]
-    final case class Fetch[F[_]](gate: Deferred[F, Either[KuiError, Discovered]]) extends DiscoveryStep[F]
-  }
-
   final private case class CachedJwks(keySet: JWKSet, fetchedAt: Instant)
 
-  final private case class JwksState[F[_]](
+  final private case class JwksCache(
       cached: Option[CachedJwks],
-      inFlight: Option[Deferred[F, Either[KuiError, JWKSet]]],
-      lastForceRefreshAt: Option[Instant],
-      closed: Boolean = false
+      lastForceRefreshAt: Option[Instant]
   )
-
-  sealed private trait JwksStep[F[_]]
-
-  private object JwksStep {
-    final case class Closed[F[_]]() extends JwksStep[F]
-    final case class Serve[F[_]](keySet: JWKSet) extends JwksStep[F]
-    final case class Await[F[_]](running: Deferred[F, Either[KuiError, JWKSet]]) extends JwksStep[F]
-    final case class Fetch[F[_]](gate: Deferred[F, Either[KuiError, JWKSet]]) extends JwksStep[F]
-  }
-
-  private enum KeyOrigin {
-    case Cached
-    case Fresh
-  }
-
-  final private case class ResolvedKeys(keySet: JWKSet, origin: KeyOrigin)
 
   private[infrastructure] def resourceWithClock[F[_]: Async](
       config: OidcConfig,
@@ -169,24 +132,31 @@ object OidcRelyingParty {
       clock: Clock[F],
       makeSupervisor: Resource[F, Supervisor[F]],
       logger: StructuredLogger[F]
-  ): Resource[F, OidcProviderPort[F]] =
+  ): Resource[F, OidcProviderPort[F]] = {
+    val unreachableError: KuiError =
+      InfrastructureError.Unreachable(config.label, "the provider could not be reached")
+    val http = new OidcHttpClient[F](config.label, backend, CallTimeout, logger)
+
     for {
       _ <- Resource.eval(warnIfUsernameIsEmail[F](config, logger))
       random <- Resource.eval(Sync[F].delay(new SecureRandom()))
-      discovery <- Resource.eval(Ref.of[F, DiscoveryState[F]](DiscoveryState(None, None)))
-      jwks <- Resource.eval(Ref.of[F, JwksState[F]](JwksState(None, None, None)))
       supervisor <- makeSupervisor
-      _ <- Resource.onFinalize {
-        val closedError =
-          InfrastructureError.Unreachable(config.label, "the provider could not be reached")
-        discovery
-          .modify(current => (current.copy(inFlight = None, closed = true), current.inFlight))
-          .flatMap(_.traverse_(_.complete(Left(closedError)).void)) >>
-          jwks
-            .modify(current => (current.copy(inFlight = None, closed = true), current.inFlight))
-            .flatMap(_.traverse_(_.complete(Left(closedError)).void))
-      }
-    } yield new Impl[F](config, backend, random, discovery, jwks, supervisor, clock, logger)
+      discovery <- OidcSingleFlight.resource[F, Option[Discovered], Discovered](
+        initial = None,
+        supervisor = supervisor,
+        operationLabel = "discovery fetch",
+        unreachableError = unreachableError,
+        logger = logger
+      )
+      jwks <- OidcSingleFlight.resource[F, JwksCache, JWKSet](
+        initial = JwksCache(None, None),
+        supervisor = supervisor,
+        operationLabel = "JWKS fetch",
+        unreachableError = unreachableError,
+        logger = logger
+      )
+    } yield new Impl[F](config, http, random, discovery, jwks, clock, logger)
+  }
 
   /** One line at start-up when the username is the `email` claim, because that is the one choice of claim
     * whose value a person can often change at the provider.
@@ -207,11 +177,10 @@ object OidcRelyingParty {
 
   final private class Impl[F[_]: Async](
       config: OidcConfig,
-      backend: Backend[F],
+      http: OidcHttpClient[F],
       random: SecureRandom,
-      discovery: Ref[F, DiscoveryState[F]],
-      jwks: Ref[F, JwksState[F]],
-      supervisor: Supervisor[F],
+      discovery: OidcSingleFlight[F, Option[Discovered], Discovered],
+      jwks: OidcSingleFlight[F, JwksCache, JWKSet],
       clock: Clock[F],
       logger: StructuredLogger[F]
   ) extends OidcProviderPort[F] {
@@ -255,68 +224,17 @@ object OidcRelyingParty {
       * must not be unreachable for the rest of the day because this process remembered a `None`.
       */
     private def discovered: F[Either[KuiError, Discovered]] =
-      Async[F].uncancelable { poll =>
-        Deferred[F, Either[KuiError, Discovered]].flatMap { candidate =>
-          discovery
-            .modify[DiscoveryStep[F]] { current =>
-              if current.closed then (current, DiscoveryStep.Closed[F]())
-              else
-                current.cached match {
-                  case Some(cached) => (current, DiscoveryStep.Serve[F](cached))
-                  case None =>
-                    current.inFlight match {
-                      case Some(running) => (current, DiscoveryStep.Await[F](running))
-                      case None =>
-                        (current.copy(inFlight = Some(candidate)), DiscoveryStep.Fetch[F](candidate))
-                    }
-                }
-            }
-            .flatMap {
-              case DiscoveryStep.Closed() => unreachable.asLeft[Discovered].pure[F]
-              case DiscoveryStep.Serve(cached) => cached.asRight[KuiError].pure[F]
-              case DiscoveryStep.Await(running) => poll(running.get)
-              case DiscoveryStep.Fetch(mine) =>
-                startDiscovery(mine) >> poll(mine.get)
-            }
-        }
-      }
-
-    private def startDiscovery(gate: Deferred[F, Either[KuiError, Discovered]]): F[Unit] =
-      discovery.get.flatMap { current =>
-        if current.closed || !current.inFlight.exists(_ eq gate) then gate.complete(unreachable.asLeft).void
-        else
-          supervisor
-            .supervise(runDiscovery(gate))
-            .void
-            .handleErrorWith(error =>
-              logUnexpectedError("identity: failed to start OIDC discovery fetch", error) >>
-                completeDiscovery(gate, unreachable.asLeft)
-            )
-      }
-
-    private def runDiscovery(gate: Deferred[F, Either[KuiError, Discovered]]): F[Unit] =
-      fetchDiscovery.guaranteeCase {
-        case Outcome.Succeeded(result) => result.flatMap(completeDiscovery(gate, _))
-        case Outcome.Errored(error) =>
-          logUnexpectedError("identity: OIDC discovery fetch failed unexpectedly", error) >>
-            completeDiscovery(gate, unreachable.asLeft)
-        case Outcome.Canceled() => completeDiscovery(gate, unreachable.asLeft)
-      }.void
-
-    private def completeDiscovery(
-        gate: Deferred[F, Either[KuiError, Discovered]],
-        result: Either[KuiError, Discovered]
-    ): F[Unit] =
       discovery
-        .update { current =>
-          if current.closed || !current.inFlight.exists(_ eq gate) then current
-          else
-            result match {
-              case Right(value) => current.copy(cached = Some(value), inFlight = None)
-              case Left(_) => current.copy(inFlight = None)
-            }
+        .resolve { (cached, _) =>
+          cached match {
+            case Some(document) => OidcSingleFlight.Plan.Serve(document)
+            case None => OidcSingleFlight.Plan.Coalesce()
+          }
+        }(fetchDiscovery) {
+          case Right(value) => Sync[F].pure((_: Option[Discovered]) => Some(value))
+          case Left(_) => Sync[F].pure(identity[Option[Discovered]])
         }
-        .guarantee(gate.complete(result).void)
+        .map(_.map(_.value))
 
     /** Reads the discovery document and refuses one that names a different issuer than the one configured.
       *
@@ -341,57 +259,59 @@ object OidcRelyingParty {
       Uri.parse(config.issuer).toOption.flatMap(_.scheme).exists(_.equalsIgnoreCase("http"))
 
     private def parseDiscovery: F[Either[KuiError, Discovered]] =
-      get(
-        s"${config.issuer.stripSuffix("/")}$DiscoveryPath",
-        OidcRelyingParty.MaxDiscoveryResponseBytes,
-        "discovery document"
-      ).map(_.flatMap { body =>
-        parser
-          .parse(body)
-          .leftMap(_ => malformed("the discovery document is not JSON"))
-          .flatMap { json =>
-            val cursor = json.hcursor
-            (
-              cursor.get[String]("issuer").toOption,
-              cursor.get[String]("authorization_endpoint").toOption,
-              cursor.get[String]("token_endpoint").toOption,
-              cursor.get[String]("jwks_uri").toOption
-            ) match {
-              case (Some(issuer), Some(authorization), Some(token), Some(jwks)) =>
-                for {
-                  _ <- OidcRelyingParty
-                    .validateDiscoveryEndpoint(
-                      "authorization_endpoint",
-                      authorization,
-                      allowHttp = allowHttpEndpoints,
-                      allowFragment = false
-                    )
-                    .leftMap(malformed)
-                  _ <- OidcRelyingParty
-                    .validateDiscoveryEndpoint(
-                      "token_endpoint",
-                      token,
-                      allowHttp = allowHttpEndpoints,
-                      allowFragment = false
-                    )
-                    .leftMap(malformed)
-                  _ <- OidcRelyingParty
-                    .validateDiscoveryEndpoint(
-                      "jwks_uri",
-                      jwks,
-                      allowHttp = allowHttpEndpoints,
-                      allowFragment = false
-                    )
-                    .leftMap(malformed)
-                } yield Discovered(issuer, authorization, token, jwks)
-              case _ =>
-                malformed(
-                  "the discovery document is missing one of issuer, authorization_endpoint, " +
-                    "token_endpoint or jwks_uri"
-                ).asLeft[Discovered]
+      http
+        .get(
+          s"${config.issuer.stripSuffix("/")}$DiscoveryPath",
+          OidcRelyingParty.MaxDiscoveryResponseBytes,
+          "discovery document"
+        )
+        .map(_.flatMap { body =>
+          parser
+            .parse(body)
+            .leftMap(_ => malformed("the discovery document is not JSON"))
+            .flatMap { json =>
+              val cursor = json.hcursor
+              (
+                cursor.get[String]("issuer").toOption,
+                cursor.get[String]("authorization_endpoint").toOption,
+                cursor.get[String]("token_endpoint").toOption,
+                cursor.get[String]("jwks_uri").toOption
+              ) match {
+                case (Some(issuer), Some(authorization), Some(token), Some(jwks)) =>
+                  for {
+                    _ <- OidcRelyingParty
+                      .validateDiscoveryEndpoint(
+                        "authorization_endpoint",
+                        authorization,
+                        allowHttp = allowHttpEndpoints,
+                        allowFragment = false
+                      )
+                      .leftMap(malformed)
+                    _ <- OidcRelyingParty
+                      .validateDiscoveryEndpoint(
+                        "token_endpoint",
+                        token,
+                        allowHttp = allowHttpEndpoints,
+                        allowFragment = false
+                      )
+                      .leftMap(malformed)
+                    _ <- OidcRelyingParty
+                      .validateDiscoveryEndpoint(
+                        "jwks_uri",
+                        jwks,
+                        allowHttp = allowHttpEndpoints,
+                        allowFragment = false
+                      )
+                      .leftMap(malformed)
+                  } yield Discovered(issuer, authorization, token, jwks)
+                case _ =>
+                  malformed(
+                    "the discovery document is missing one of issuer, authorization_endpoint, " +
+                      "token_endpoint or jwks_uri"
+                  ).asLeft[Discovered]
+              }
             }
-          }
-      })
+        })
 
     // ---------------------------------------------------------------------------------------------
     // The authorization request
@@ -444,26 +364,23 @@ object OidcRelyingParty {
         "code_verifier" -> pending.codeVerifier.value
       )
 
-      Uri.parse(provider.tokenEndpoint) match {
-        case Left(_) => malformed("the provider's token endpoint is not a URL").asLeft[String].pure[F]
-        case Right(uri) =>
-          sendBounded(
-            request = basicRequest
-              .post(uri)
-              .body(form)
-              .contentType(MediaType.ApplicationXWwwFormUrlencoded),
-            maxBytes = OidcRelyingParty.MaxTokenResponseBytes,
-            what = "token response",
-            failureLog = "identity: the OIDC token exchange failed",
-            timeoutLog = "identity: the OIDC token exchange timed out"
-          ).map(_.flatMap { body =>
-            parser
-              .parse(body)
-              .toOption
-              .flatMap(_.hcursor.get[String]("id_token").toOption)
-              .toRight(malformed("the provider's token response carried no id_token"))
-          })
-      }
+      http
+        .postForm(
+          url = provider.tokenEndpoint,
+          form = form,
+          maxBytes = OidcRelyingParty.MaxTokenResponseBytes,
+          what = "token response",
+          invalidUrlMessage = "the provider's token endpoint is not a URL",
+          failureLog = "identity: the OIDC token exchange failed",
+          timeoutLog = "identity: the OIDC token exchange timed out"
+        )
+        .map(_.flatMap { body =>
+          parser
+            .parse(body)
+            .toOption
+            .flatMap(_.hcursor.get[String]("id_token").toOption)
+            .toRight(malformed("the provider's token response carried no id_token"))
+        })
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -479,152 +396,71 @@ object OidcRelyingParty {
       cachedKeys(provider, now).flatMap {
         case Left(error) => error.asLeft[Identity].pure[F]
         case Right(resolved) =>
-          validator.verifySignature(resolved.keySet, idToken) match {
+          validator.verifySignature(resolved.value, idToken) match {
             case Right(claims) => validator.identityOf(claims, nonce, now).pure[F]
-            case Left(error) if resolved.origin == KeyOrigin.Cached =>
-              // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache once
-              // (subject to cooldown) to fetch freshly published keys and retry verification a single time.
-              forceRefreshKeys(provider, now).map {
-                case Left(refreshError) => refreshError.asLeft[Identity]
-                case Right(ResolvedKeys(freshKeys, KeyOrigin.Cached)) if freshKeys eq resolved.keySet =>
-                  error.asLeft[Identity]
-                case Right(ResolvedKeys(freshKeys, _)) =>
-                  validator
-                    .verifySignature(freshKeys, idToken)
-                    .flatMap(claims => validator.identityOf(claims, nonce, now))
+            case Left(error) =>
+              resolved match {
+                case OidcSingleFlight.Resolution.Cached(cachedSet) =>
+                  // Key rotation recovery: if verification failed against a cached JWKS, bypass the cache
+                  // once (subject to cooldown) to fetch freshly published keys and retry verification once.
+                  forceRefreshKeys(provider, now).map {
+                    case Left(refreshError) => refreshError.asLeft[Identity]
+                    case Right(OidcSingleFlight.Resolution.Cached(freshKeys)) if freshKeys eq cachedSet =>
+                      error.asLeft[Identity]
+                    case Right(fresh) =>
+                      validator
+                        .verifySignature(fresh.value, idToken)
+                        .flatMap(claims => validator.identityOf(claims, nonce, now))
+                  }
+                case OidcSingleFlight.Resolution.Fresh(_) => error.asLeft[Identity].pure[F]
               }
-            case Left(error) => error.asLeft[Identity].pure[F]
           }
       }
 
-    private def cachedKeys(provider: Discovered, now: Instant): F[Either[KuiError, ResolvedKeys]] =
-      resolveJwks(provider)(planCachedStep(_, _, now))
-
-    private def forceRefreshKeys(provider: Discovered, now: Instant): F[Either[KuiError, ResolvedKeys]] =
-      resolveJwks(provider)(planForceRefreshStep(_, _, now))
-
-    private def resolveJwks(provider: Discovered)(
-        plan: (JwksState[F], Deferred[F, Either[KuiError, JWKSet]]) => (JwksState[F], JwksStep[F])
-    ): F[Either[KuiError, ResolvedKeys]] =
-      Async[F].uncancelable { poll =>
-        Deferred[F, Either[KuiError, JWKSet]].flatMap { candidate =>
-          jwks
-            .modify[JwksStep[F]](current => plan(current, candidate))
-            .flatMap {
-              case JwksStep.Closed() => unreachable.asLeft[ResolvedKeys].pure[F]
-              case JwksStep.Serve(keySet) =>
-                ResolvedKeys(keySet, KeyOrigin.Cached).asRight[KuiError].pure[F]
-              case JwksStep.Await(running) =>
-                poll(running.get).map(_.map(ResolvedKeys(_, KeyOrigin.Fresh)))
-              case JwksStep.Fetch(mine) =>
-                startJwksFetch(provider, mine) >>
-                  poll(mine.get).map(_.map(ResolvedKeys(_, KeyOrigin.Fresh)))
-            }
-        }
-      }
-
-    private def planCachedStep(
-        current: JwksState[F],
-        candidate: Deferred[F, Either[KuiError, JWKSet]],
+    private def cachedKeys(
+        provider: Discovered,
         now: Instant
-    ): (JwksState[F], JwksStep[F]) =
-      if current.closed then (current, JwksStep.Closed[F]())
-      else
-        warmJwks(current, now) match {
+    ): F[Either[KuiError, OidcSingleFlight.Resolution[JWKSet]]] =
+      jwks.resolve { (cache, _) =>
+        warmJwks(cache, now) match {
           // Warm reads never block on an in-flight refresh.
-          case Some(cached) => (current, JwksStep.Serve[F](cached.keySet))
-          case None => awaitOrFetch(current, candidate, forceRefreshAt = None)
+          case Some(cached) => OidcSingleFlight.Plan.Serve(cached.keySet)
+          case None => OidcSingleFlight.Plan.Coalesce()
         }
+      }(fetchKeys(provider))(updateJwksCache)
 
-    private def planForceRefreshStep(
-        current: JwksState[F],
-        candidate: Deferred[F, Either[KuiError, JWKSet]],
+    private def forceRefreshKeys(
+        provider: Discovered,
         now: Instant
-    ): (JwksState[F], JwksStep[F]) =
-      if current.closed then (current, JwksStep.Closed[F]())
-      else
-        warmJwks(current, now) match {
-          case Some(cached)
-              if current.inFlight.isEmpty && isForceRefreshCoolingDown(current.lastForceRefreshAt, now) =>
-            (current, JwksStep.Serve[F](cached.keySet))
-          case Some(_) => awaitOrFetch(current, candidate, forceRefreshAt = Some(now))
-          case None => awaitOrFetch(current, candidate, forceRefreshAt = None)
+    ): F[Either[KuiError, OidcSingleFlight.Resolution[JWKSet]]] =
+      jwks.resolve { (cache, hasInFlight) =>
+        warmJwks(cache, now) match {
+          case Some(cached) if !hasInFlight && isForceRefreshCoolingDown(cache.lastForceRefreshAt, now) =>
+            OidcSingleFlight.Plan.Serve(cached.keySet)
+          case Some(_) =>
+            OidcSingleFlight.Plan.Coalesce(onStart = _.copy(lastForceRefreshAt = Some(now)))
+          case None =>
+            OidcSingleFlight.Plan.Coalesce()
         }
+      }(fetchKeys(provider))(updateJwksCache)
 
-    private def warmJwks(current: JwksState[F], now: Instant): Option[CachedJwks] =
-      current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
-
-    private def awaitOrFetch(
-        current: JwksState[F],
-        candidate: Deferred[F, Either[KuiError, JWKSet]],
-        forceRefreshAt: Option[Instant]
-    ): (JwksState[F], JwksStep[F]) =
-      current.inFlight match {
-        case Some(running) => (current, JwksStep.Await[F](running))
-        case None =>
-          val next = forceRefreshAt match {
-            case Some(at) => current.copy(inFlight = Some(candidate), lastForceRefreshAt = Some(at))
-            case None => current.copy(inFlight = Some(candidate))
-          }
-          (next, JwksStep.Fetch[F](candidate))
-      }
-
-    private def startJwksFetch(
-        provider: Discovered,
-        gate: Deferred[F, Either[KuiError, JWKSet]]
-    ): F[Unit] =
-      jwks.get.flatMap { current =>
-        if current.closed || !current.inFlight.exists(_ eq gate) then gate.complete(unreachable.asLeft).void
-        else
-          supervisor
-            .supervise(runJwksFetch(provider, gate))
-            .void
-            .handleErrorWith(error =>
-              logUnexpectedError("identity: failed to start OIDC JWKS fetch", error) >>
-                completeJwks(gate, unreachable.asLeft)
-            )
-      }
-
-    private def runJwksFetch(
-        provider: Discovered,
-        gate: Deferred[F, Either[KuiError, JWKSet]]
-    ): F[Unit] =
-      fetchKeys(provider).guaranteeCase {
-        case Outcome.Succeeded(result) => result.flatMap(completeJwks(gate, _))
-        case Outcome.Errored(error) =>
-          logUnexpectedError("identity: OIDC JWKS fetch failed unexpectedly", error) >>
-            completeJwks(gate, unreachable.asLeft)
-        case Outcome.Canceled() => completeJwks(gate, unreachable.asLeft)
-      }.void
-
-    private def completeJwks(
-        gate: Deferred[F, Either[KuiError, JWKSet]],
-        result: Either[KuiError, JWKSet]
-    ): F[Unit] = {
-      val updateState = result match {
+    private def updateJwksCache(result: Either[KuiError, JWKSet]): F[JwksCache => JwksCache] =
+      result match {
         case Right(fresh) =>
-          clock.realTimeInstant.flatMap { fetchedAt =>
-            jwks.update { current =>
-              if current.closed || !current.inFlight.exists(_ eq gate) then current
-              else current.copy(cached = Some(CachedJwks(fresh, fetchedAt)), inFlight = None)
-            }
+          clock.realTimeInstant.map { fetchedAt => (cache: JwksCache) =>
+            cache.copy(cached = Some(CachedJwks(fresh, fetchedAt)))
           }
         case Left(_) =>
-          clock.realTimeInstant.attempt.flatMap { nowOpt =>
-            jwks.update { current =>
-              if current.closed || !current.inFlight.exists(_ eq gate) then current
-              else {
-                val retained = nowOpt.toOption.fold(current.cached)(now =>
-                  current.cached.filter(cached => !isExpired(cached.fetchedAt, now))
-                )
-                current.copy(cached = retained, inFlight = None)
-              }
-            }
+          clock.realTimeInstant.attempt.map { nowOpt => (cache: JwksCache) =>
+            val retained = nowOpt.toOption.fold(cache.cached)(now =>
+              cache.cached.filter(cached => !isExpired(cached.fetchedAt, now))
+            )
+            cache.copy(cached = retained)
           }
       }
 
-      updateState.guarantee(gate.complete(result).void)
-    }
+    private def warmJwks(cache: JwksCache, now: Instant): Option[CachedJwks] =
+      cache.cached.filter(cached => !isExpired(cached.fetchedAt, now))
 
     private def isExpired(fetchedAt: Instant, now: Instant): Boolean =
       !now.isBefore(fetchedAt.plusMillis(OidcRelyingParty.JwksCacheTtl.toMillis))
@@ -637,70 +473,13 @@ object OidcRelyingParty {
       )
 
     private def fetchKeys(provider: Discovered): F[Either[KuiError, JWKSet]] =
-      get(provider.jwksUri, OidcRelyingParty.MaxJwksResponseBytes, "key set").map(_.flatMap { body =>
-        Either
-          .catchNonFatal(JWKSet.parse(body))
-          .leftMap(_ => malformed("the provider's key set could not be read"))
-      })
-
-    // ---------------------------------------------------------------------------------------------
-
-    private def get(url: String, maxBytes: Long, what: String): F[Either[KuiError, String]] =
-      Uri.parse(url) match {
-        case Left(_) =>
-          malformed("the provider published an address KUI cannot parse").asLeft[String].pure[F]
-        case Right(uri) =>
-          sendBounded(
-            request = basicRequest.get(uri),
-            maxBytes = maxBytes,
-            what = what,
-            failureLog = s"identity: $url could not be read",
-            timeoutLog = s"identity: reading the OIDC $what timed out"
-          )
-      }
-
-    private def sendBounded(
-        request: Request[Either[String, String]],
-        maxBytes: Long,
-        what: String,
-        failureLog: String,
-        timeoutLog: String
-    ): F[Either[KuiError, String]] =
-      request
-        .readTimeout(CallTimeout)
-        .maxResponseBodyLength(maxBytes)
-        .response(asStringAlways)
-        .send(backend)
-        .map { response =>
-          if OidcRelyingParty.exceedsLimit(response.body, maxBytes) then
-            malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
-          else if !response.code.isSuccess then
-            // The provider's error body is deliberately not read into the answer: it routinely
-            // echoes the request, client id included, and this string reaches a browser.
-            InfrastructureError.Upstream(config.label, response.code.code).asLeft[String]
-          else response.body.asRight[KuiError]
-        }
-        .handleErrorWith {
-          case error if OidcRelyingParty.isResponseLimitCause(error) =>
-            logger
-              .warn(Map("limit.bytes" -> maxBytes.toString))(
-                s"identity: the OIDC $what exceeded the configured size limit"
-              )
-              .as(malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String])
-          case error =>
-            logger
-              .error(error)(failureLog)
-              .as(unreachable.asLeft[String])
-        }
-        .timeoutTo(
-          CallTimeout,
-          logger
-            .warn(Map("timeout" -> CallTimeout.toString))(timeoutLog)
-            .as(unreachable.asLeft[String])
-        )
-
-    private def logUnexpectedError(message: String, error: Throwable): F[Unit] =
-      logger.error(error)(message).handleError(_ => ())
+      http
+        .get(provider.jwksUri, OidcRelyingParty.MaxJwksResponseBytes, "key set")
+        .map(_.flatMap { body =>
+          Either
+            .catchNonFatal(JWKSet.parse(body))
+            .leftMap(_ => malformed("the provider's key set could not be read"))
+        })
 
     private def randomValue: F[String] =
       Sync[F].delay {
@@ -711,9 +490,6 @@ object OidcRelyingParty {
 
     private def malformed(what: String): KuiError =
       InfrastructureError.Unreachable(config.label, what)
-
-    private def unreachable: KuiError =
-      InfrastructureError.Unreachable(config.label, "the provider could not be reached")
   }
 
   /** What every failed ID-token check answers with.
@@ -817,27 +593,6 @@ object OidcRelyingParty {
           s"the discovery document's $field must not contain a fragment"
         )
       } yield uri
-
-  private def exceedsLimit(body: String, maxBytes: Long): Boolean =
-    if body.length.toLong > maxBytes then true
-    else if body.length.toLong * 3L <= maxBytes then false
-    else body.getBytes(StandardCharsets.UTF_8).length.toLong > maxBytes
-
-  private def isResponseLimitCause(error: Throwable): Boolean = {
-    @tailrec
-    def loop(current: Throwable, remaining: Int): Boolean =
-      current match {
-        case _: StreamMaxLengthExceededException => true
-        case _ if remaining <= 0 => false
-        case _ =>
-          Option(current.getCause) match {
-            case Some(cause) if cause ne current => loop(cause, remaining - 1)
-            case _ => false
-          }
-      }
-
-    loop(error, 16)
-  }
 }
 
 /** The port a deployment with no provider configured gets.

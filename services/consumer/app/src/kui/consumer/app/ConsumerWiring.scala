@@ -13,12 +13,13 @@ import cats.syntax.all.*
 import fs2.Stream
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
+import sttp.model.Uri
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cache.CacheMetrics
-import kui.cluster.client.ClusterProfiles
-import kui.config.{ClusterConfig, ConsumersConfig}
+import kui.cluster.client.{ClusterProfiles, ClusterProfilesConfig, HttpClusterProfiles}
+import kui.config.{ClusterConfig, ConsumersConfig, HttpTlsConfig, KuiConfig, UrlPolicy}
 import kui.consumer.api.{ConsumerApi, ConsumerCapabilities}
 import kui.consumer.application.*
 import kui.consumer.domain.{ConsumerGroup, GroupAdminPort, GroupListingPage, OffsetWindow, ResetScope}
@@ -26,12 +27,13 @@ import kui.consumer.infrastructure.{ClusterProfileSourceAdapter, ConfiguredProfi
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.upstream.HttpTls
 import kui.kafka.admin.{GroupAdmin, KafkaGroupAdmin, OffsetLookup}
 import kui.kafka.{AdminClientPool, AdminMetrics}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
-import kui.kernel.{ClusterId, GroupId, Offset, Secret, TopicPartition}
+import kui.kernel.{ClusterId, GroupId, Offset, Secret, ServiceId, TopicPartition, UserName}
 import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuditSink
 import kui.security.PrincipalCodec
@@ -80,6 +82,96 @@ object ConsumerWiring {
     */
   val AssignmentCacheSize: Long = 2000L
   val AssignmentCacheTtl: FiniteDuration = 30.minutes
+
+  /** Standalone production entry point: resolves `KUI_ALLOW_PRIVATE_UPSTREAMS` lazily inside `F` and
+    * delegates to the explicit-[[UrlPolicy]] overload.
+    */
+  def standalone[F[_]: {Async, Parallel, Files}](
+      config: KuiConfig,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, ConsumerServer[F]] =
+    Resource
+      .eval(Async[F].delay(UrlPolicy.fromEnv(sys.env)))
+      .flatMap(policy => standalone[F](config, telemetry, principals, logger, policy))
+
+  /** Standalone composition root: when `kui.clusterProfiles.url` (or `kui.gateway.services.cluster.url`) is
+    * configured, acquires [[HttpClusterProfiles]] over [[HttpTls]] and delegates to [[fromProfiles]] so
+    * runtime cluster additions, removals, credential rotations, and `readOnly` toggles propagate live;
+    * otherwise logs a startup notice and falls back to static [[make]].
+    */
+  def standalone[F[_]: {Async, Parallel, Files}](
+      config: KuiConfig,
+      telemetry: Telemetry[F],
+      principals: PrincipalCodec[F],
+      logger: StructuredLogger[F],
+      policy: UrlPolicy
+  ): Resource[F, ConsumerServer[F]] = {
+    val configured = config.clusterProfiles
+    val targetUrl =
+      configured.map(_.url).orElse(config.gateway.services.get(ServiceId.unsafe("cluster")).map(_.url))
+
+    targetUrl match {
+      case Some(target) =>
+        val settings = configured.fold(ClusterProfilesConfig.default)(value =>
+          ClusterProfilesConfig(
+            value.pollInterval,
+            value.requestTimeout,
+            value.reconnectBackoff,
+            value.maxReconnectBackoff
+          )
+        )
+        for {
+          uri <- Resource.eval(
+            Async[F].fromEither(
+              Uri
+                .parse(target.value)
+                .leftMap(problem => new IllegalArgumentException(s"invalid cluster profiles URL: $problem"))
+            )
+          )
+          _ <- Resource.eval(
+            logger.info("consumer: using live cluster profiles from the cluster service")
+          )
+          backend <- HttpTls.resource[F](HttpTlsConfig.Default, policy)
+          profiles <- HttpClusterProfiles.resource[F](
+            uri,
+            backend,
+            principals,
+            UserName.unsafe(ConsumerApi.ServiceName),
+            settings,
+            telemetry,
+            logger
+          )
+          server <- fromProfiles[F](
+            profiles,
+            config.rbac,
+            config.consumers.refreshInterval,
+            config.streaming.cursorKey,
+            telemetry,
+            principals,
+            logger
+          )
+        } yield server
+
+      case None =>
+        Resource.eval(
+          logger.info(
+            "consumer: neither kui.clusterProfiles.url nor kui.gateway.services.cluster.url is configured; " +
+              "falling back to static kui.clusters[]"
+          )
+        ) *>
+          make[F](
+            config.clusters,
+            config.rbac,
+            config.consumers.refreshInterval,
+            config.streaming.cursorKey,
+            telemetry,
+            principals,
+            logger
+          )
+    }
+  }
 
   /** Builds everything except the listener.
     *

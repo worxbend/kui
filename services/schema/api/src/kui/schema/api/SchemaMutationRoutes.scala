@@ -5,9 +5,14 @@ import cats.syntax.all.*
 import sttp.tapir.server.ServerEndpoint
 
 import kui.http.principal.SecuredRoutes
+import kui.kernel.ClusterId
+import kui.kernel.error.KuiError
 import kui.schema.application.*
 import kui.schema.contract.SchemaMutationEndpoints
 import kui.schema.contract.dto.*
+import kui.schema.domain.SchemaReference
+import kui.security.Principal
+import kui.security.rbac.{Action, Resource, ResourceAccess}
 
 /** The four bodied routes: two that set a compatibility level, one that registers a schema, and one that only
   * asks a question.
@@ -52,6 +57,8 @@ object SchemaMutationRoutes {
       checkCompatibility(check, secured)
     )
 
+  private val CheckCompatibilityOperation: String = "schema.compatibility.check"
+
   /** The registration. The principal reaches the use case, unlike the check's, because it is an audited
     * mutation and both its structured audit record and its operational log line name who asked for it.
     */
@@ -62,12 +69,25 @@ object SchemaMutationRoutes {
     secured.withBody(SchemaMutationEndpoints.registerVersion)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, subject, request) =>
-      SchemaMapping.subject(subject) match {
+      (for {
+        validSubject <- SchemaMapping.subject(subject)
+        proposed <- SchemaMapping.validateToRegister(request)
+      } yield (validSubject, proposed)) match {
         case Left(error) => error.asLeft[RegisteredVersionDto].pure[F]
-        case Right(validSubject) =>
-          register
-            .register(principal, cluster, validSubject, SchemaMapping.toRegister(request))
-            .map(_.map(SchemaMapping.registered))
+        case Right((validSubject, proposed)) =>
+          authorizeReferences(
+            secured,
+            principal,
+            cluster,
+            SchemaMutationEndpoints.RegisterVersionOperation,
+            proposed.references
+          ).flatMap {
+            case Left(refusal) => refusal.asLeft[RegisteredVersionDto].pure[F]
+            case Right(_) =>
+              register
+                .register(principal, cluster, validSubject, proposed)
+                .map(_.map(SchemaMapping.registered))
+          }
       }
     }
 
@@ -110,16 +130,46 @@ object SchemaMutationRoutes {
   ): ServerEndpoint[Any, F] =
     secured.withBody(SchemaMutationEndpoints.checkCompatibility)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
-    ) { _ => (cluster, subject, rawVersion, request) =>
+    ) { principal => (cluster, subject, rawVersion, request) =>
       (for {
         validSubject <- SchemaMapping.subject(subject)
         version <- SchemaMapping.version(rawVersion)
-      } yield (validSubject, version)) match {
+        proposed <- SchemaMapping.validateProposed(request)
+      } yield (validSubject, version, proposed)) match {
         case Left(error) => error.asLeft[CompatibilityCheckDto].pure[F]
-        case Right((validSubject, version)) =>
-          check
-            .check(cluster, validSubject, version, SchemaMapping.proposed(request))
-            .map(_.map(SchemaMapping.verdict))
+        case Right((validSubject, version, proposed)) =>
+          authorizeReferences(
+            secured,
+            principal,
+            cluster,
+            CheckCompatibilityOperation,
+            proposed.references
+          ).flatMap {
+            case Left(refusal) => refusal.asLeft[CompatibilityCheckDto].pure[F]
+            case Right(_) =>
+              check
+                .check(cluster, validSubject, version, proposed)
+                .map(_.map(SchemaMapping.verdict))
+          }
       }
     }
+
+  private def authorizeReferences[F[_]: Async](
+      secured: SchemaApi.Securing[F],
+      principal: Principal,
+      cluster: ClusterId,
+      operation: String,
+      references: List[SchemaReference]
+  ): F[Either[KuiError, Unit]] =
+    if references.isEmpty then ().asRight[KuiError].pure[F]
+    else
+      secured.authorizeResources(
+        principal,
+        cluster,
+        operation,
+        references
+          .map(_.subject)
+          .distinct
+          .map(ref => ResourceAccess.named(Resource.Schema, ref.value, Action.SchemaView))
+      )
 }

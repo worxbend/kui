@@ -11,7 +11,7 @@ import kui.cluster.domain.*
 import kui.kernel.cluster.{ClusterSecurity, SaslMechanism, SaslProtocol}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.kernel.{ClusterId, Secret}
-import kui.testkit.fakes.{FakeClock, FakeStructuredLogger}
+import kui.testkit.fakes.{FailingStructuredLogger, FakeClock, FakeStructuredLogger}
 
 /** Which clusters this KUI knows about, and which of two sources wins when they disagree.
   *
@@ -287,6 +287,90 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
       assertEquals(refs.map(_.displayName), List("Alpha", "Production", "Staging"))
       assert(!refs.mkString.contains(ClusterProfileFixtures.Canary))
     }
+  }
+
+  test("cancellingReloadOrFailingLoggerDuringLogChangeStillPublishesCommittedSnapshot") {
+    val scenario = for {
+      store <- FakeClusterConfigStore.make[IO](List(prod))
+      clock <- FakeClock[IO]()
+      failingLogger = new FailingStructuredLogger[IO](new RuntimeException("log appender full"))
+      failingResult <- ClusterRegistry.make[IO](Nil, store, clockPort(clock), failingLogger).use { reg =>
+        for {
+          _ <- store.setProfiles(List(prod, staging))
+          reloaded <- reg.reload
+          latest <- reg.snapshot
+          emitted <- reg.changes.head.compile.lastOrError
+        } yield (reloaded, latest, emitted)
+      }
+
+      // Now test cancellation right inside `logChange` after `state.modify` + `signal.update`.
+      store2 <- FakeClusterConfigStore.make[IO](List(prod))
+      blockLog <- Ref.of[IO, Boolean](false)
+      logEntered <- Deferred[IO, Unit]
+      blockingLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+        def trace(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] =
+          blockLog.get.flatMap { shouldBlock =>
+            if shouldBlock && message.contains("the resolved cluster set changed") then
+              logEntered.complete(()) *> IO.never
+            else IO.unit
+          }
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+      cancelResult <- ClusterRegistry.make[IO](Nil, store2, clockPort(clock), blockingLogger).use { reg =>
+        for {
+          observed <- Ref.of[IO, List[RegistrySnapshot]](Nil)
+          firstSeen <- Deferred[IO, Unit]
+          secondSeen <- Deferred[IO, RegistrySnapshot]
+          watcher <- reg.changes
+            .evalTap { snap =>
+              observed.update(_ :+ snap) >>
+                firstSeen.tryGet.flatMap {
+                  case None => firstSeen.complete(()).void
+                  case Some(_) => secondSeen.complete(snap).void
+                }
+            }
+            .compile
+            .drain
+            .start
+          _ <- firstSeen.get
+          _ <- blockLog.set(true)
+          _ <- store2.setProfiles(List(prod, staging))
+          reloadFiber <- reg.reload.start
+          _ <- logEntered.get
+          _ <- reloadFiber.cancel
+          emitted <- secondSeen.get
+          current <- reg.snapshot
+          _ <- watcher.cancel
+        } yield (current, emitted)
+      }
+    } yield {
+      assertEquals(failingResult._1.profiles.keySet, Set(prod.id, staging.id))
+      assertEquals(failingResult._2, failingResult._1)
+      assertEquals(failingResult._3, failingResult._1)
+
+      assertEquals(cancelResult._1.profiles.keySet, Set(prod.id, staging.id))
+      assertEquals(cancelResult._2, cancelResult._1)
+    }
+
+    TestControl.executeEmbed(scenario)
   }
 
   /** A security setting that is visibly different from the fixture's default, so that

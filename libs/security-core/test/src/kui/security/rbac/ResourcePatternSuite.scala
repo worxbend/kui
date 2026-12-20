@@ -34,14 +34,56 @@ final class ResourcePatternSuite extends FunSuite {
   }
 
   test("ResourcePattern.backtrackingWarnings flags nested quantifiers and stays quiet on safe patterns") {
-    List("(a+)+", "(a*)*", "(orders.+)+", "(a+){2,}").foreach { risky =>
+    List(
+      "(a+)+",
+      "(a*)*",
+      "(orders.+)+",
+      "(a+){2,}",
+      "(a|a)*",
+      "(?:a|a)*",
+      "(a|a|b)+",
+      "(a|aa)*",
+      "(a|.)*",
+      "((a+))+",
+      "((a)+)+",
+      "((a|a))+",
+      "(a+b?)+",
+      "(a+a)+",
+      "([a-z]+_?)+",
+      "(a{1,5})+",
+      "(a{2,})+",
+      "(a+){1,5}",
+      "(a+){3}",
+      "(a+?)+",
+      "(a\\\\+)+"
+    ).foreach { risky =>
       val warnings = ResourcePattern.backtrackingWarnings(risky)
       assert(warnings.nonEmpty, s"expected backtracking warning for '$risky'")
       assert(warnings.head.contains(risky), warnings.head)
       assert(warnings.head.contains("nests one quantifier inside another"), warnings.head)
     }
 
-    List(".*", "orders-.*", "[a-z0-9-]+", "payments", "(orders|payments)-[0-9]+").foreach { safe =>
+    List(
+      ".*",
+      "orders-.*",
+      "[a-z0-9-]+",
+      "payments",
+      "(orders|payments)-[0-9]+",
+      "(orders|payments)+",
+      "(foo\\+)+",
+      "(a\\*)+",
+      "([a-z+])+",
+      "([a-z*+{])+",
+      "([]a+])+",
+      "(a+)?",
+      "(a+){0,1}",
+      "(a+){1}",
+      "([a-z]{3})+",
+      "(a\\|a)+",
+      "([a|a])+",
+      "(\\.|a)*",
+      "(foo\\Q+\\E)+"
+    ).foreach { safe =>
       assertEquals(ResourcePattern.backtrackingWarnings(safe), Nil, clue = safe)
     }
   }

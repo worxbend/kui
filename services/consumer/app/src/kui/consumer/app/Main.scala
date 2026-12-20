@@ -27,15 +27,7 @@ object Main extends IOApp {
       args,
       (config, telemetry, principals, logger) =>
         ConsumerWiring
-          .make[IO](
-            config.clusters,
-            config.rbac,
-            config.consumers.refreshInterval,
-            config.streaming.cursorKey,
-            telemetry,
-            principals,
-            logger
-          )
+          .standalone[IO](config, telemetry, principals, logger)
           .map(service => ServiceMain.Serving(service.routes, service.interceptors))
     )
 }

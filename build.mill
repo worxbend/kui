@@ -382,6 +382,10 @@ object libs extends Module {
 
       object test extends KuiCoverageTests with KuiCrossTests {
         def moduleDeps = super.moduleDeps ++ Seq(testkit.jvm)
+
+        def mvnDeps = super.mvnDeps() ++ Seq(
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
+        )
       }
     }
 
@@ -570,6 +574,23 @@ object libs extends Module {
         // that is not on the classpath — fails the suite instead of failing in production.
         mvn"net.logstash.logback:logstash-logback-encoder:${Versions.logstash}"
       )
+
+      /** Repository documentation files read by `MetricNamesSuite` outside `libs/observability`.
+        *
+        * Stamped into `forkEnv` as `path@sig` pairs so edits to `docs/operations/observability.md`
+        * invalidate Mill's cached test task (`libs.observability.test.testCached`), matching
+        * `build-tests.test.buildWiringInputs`.
+        */
+      def observabilityDocInputs: T[Seq[PathRef]] = Task.Sources(
+        mill.api.BuildCtx.workspaceRoot / "docs" / "operations" / "observability.md"
+      )
+
+      override def forkEnv: T[Map[String, String]] = Task {
+        val stamped = observabilityDocInputs()
+          .map(ref => s"${ref.path.relativeTo(mill.api.BuildCtx.workspaceRoot)}@${ref.sig}")
+          .mkString(" ")
+        super.forkEnv() + ("KUI_OBSERVABILITY_DOC_INPUTS" -> stamped)
+      }
     }
   }
 

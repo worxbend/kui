@@ -6,13 +6,14 @@ import scala.concurrent.duration.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
+import cats.syntax.all.*
 
 import kui.cluster.domain.{ClusterProfile, ProfileVersion, StoreHealth as DomainHealth}
 import kui.cluster.infrastructure.TestProfiles
 import kui.config.store.{StoreChange, StoreHealth as ConfigHealth, StoreRecord}
 import kui.kernel.ClusterId
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** Store tail to registry reload, and the four ways it can be subtly wrong: reloading on its own writes,
   * walking a version backwards after a reconnect, losing an emission to one failure, and dying quietly.
@@ -409,6 +410,117 @@ final class ProfileChangeListenerSuite extends KuiIOSuite {
         }
       }
     } yield ()
+
+    TestControl.executeEmbed(scenario)
+  }
+
+  test("aPausedSubscriberBeyondQueueCapacityNeverBlocksReconcileAndReceivesCleanEofOnRelease") {
+    val totalEvents = 300
+
+    val scenario = for {
+      store <- StubConfigStore()
+      logger <- FakeStructuredLogger[IO]
+      reconciledVersions <- Ref.of[IO, List[Long]](Nil)
+      firstReceived <- Deferred[IO, Unit]
+      resumeSubscriber <- Deferred[IO, Unit]
+      received <- Ref.of[IO, Vector[ProfileChanged]](Vector.empty)
+      _ <- ClusterConfigStoreAdapter.resource[IO](store, logger).use { adapter =>
+        for {
+          allocated <- ProfileChangeListener
+            .resource[IO](
+              adapter,
+              profiles =>
+                reconciledVersions.update(existing =>
+                  profiles.find(_.id.value == "prod").fold(existing)(p => existing :+ p.version.value)
+                ),
+              logger
+            )
+            .allocated
+          listener = allocated._1
+          release = allocated._2
+          // Subscribe and pause on the very first event so the hub's 256-entry buffer overflows.
+          subscriber <- listener.changes
+            .evalTap { event =>
+              received.update(_ :+ event) >>
+                firstReceived.tryGet.flatMap {
+                  case None => firstReceived.complete(()) >> resumeSubscriber.get
+                  case Some(_) => IO.unit
+                }
+            }
+            .compile
+            .drain
+            .start
+          _ <- IO.cede
+          // Push version 1 first to confirm the subscriber is registered and paused.
+          _ <- store.hold(recordFor(profile("prod", 1L), 1L))
+          _ <- store.push(StoreChange.Upserted(recordFor(profile("prod", 1L), 1L)))
+          _ <- firstReceived.get
+          // Push 299 more versions sequentially, waiting for each reconcile so every single event
+          // is published into the hub while the subscriber remains completely paused.
+          _ <- (2 to totalEvents).toList.traverse_ { v =>
+            val rec = recordFor(profile("prod", v.toLong), v.toLong)
+            store.hold(rec) *>
+              store.push(StoreChange.Upserted(rec)) *>
+              eventually(listener.known)(_.get(ClusterId.unsafe("prod")).exists(_.value == v.toLong)).void
+          }
+          knownAtEnd <- listener.known
+          // Release the listener while the subscriber is still paused, then unpause the subscriber
+          // and confirm it drains the retained bounded tail cleanly to EOF.
+          _ <- release
+          _ <- resumeSubscriber.complete(())
+          _ <- subscriber.joinWithNever
+          observed <- received.get
+          reconciled <- reconciledVersions.get
+        } yield {
+          assertEquals(knownAtEnd.get(ClusterId.unsafe("prod")).map(_.value), Some(totalEvents.toLong))
+          assertEquals(reconciled.lastOption, Some(totalEvents.toLong))
+          assertEquals(observed.head.version.value, 1L)
+          assertEquals(observed.last.version.value, totalEvents.toLong)
+          // First element (v1) + at most 256 buffered drop-oldest events.
+          assert(observed.size <= 257, s"expected bounded delivery <= 257, got ${observed.size}")
+        }
+      }
+    } yield ()
+
+    TestControl.executeEmbed(scenario)
+  }
+
+  test("aFailingLoggerDoesNotStopReconciliationOrEventPublication") {
+    val scenario = for {
+      store <- StubConfigStore()
+      failingLogger = new FailingStructuredLogger[IO](new RuntimeException("log appender exploded"))
+      attempts <- Ref.of[IO, Int](0)
+      reconciled <- Ref.of[IO, List[Long]](Nil)
+      reconcile = (profiles: List[ClusterProfile]) =>
+        attempts.updateAndGet(_ + 1).flatMap { n =>
+          if n == 1 then IO.raiseError(new RuntimeException("transient reconcile failure"))
+          else reconciled.update(_ ++ profiles.map(_.version.value))
+        }
+      seen <- Ref.of[IO, List[ProfileChanged]](Nil)
+      _ <- ClusterConfigStoreAdapter.resource[IO](store, failingLogger).use { adapter =>
+        ProfileChangeListener.resource[IO](adapter, reconcile, failingLogger).use { listener =>
+          for {
+            watching <- listener.changes.evalTap(ev => seen.update(_ :+ ev)).compile.drain.start
+            _ <- IO.cede
+            first = recordFor(profile("prod", 1L), 1L)
+            _ <- store.hold(first)
+            _ <- store.push(StoreChange.Upserted(first))
+            _ <- eventually(listener.known)(_.get(ClusterId.unsafe("prod")).exists(_.value == 1L))
+            second = recordFor(profile("prod", 2L), 2L)
+            _ <- store.hold(second)
+            _ <- store.push(StoreChange.Upserted(second))
+            _ <- eventually(listener.known)(_.get(ClusterId.unsafe("prod")).exists(_.value == 2L))
+            _ <- eventually(seen.get)(_.exists(_.version.value == 2L))
+            _ <- watching.cancel
+          } yield ()
+        }
+      }
+      versions <- reconciled.get
+      events <- seen.get
+    } yield {
+      assertEquals(versions, List(1L, 2L))
+      assertEquals(events.map(_.version.value), List(1L, 2L))
+    }
 
     TestControl.executeEmbed(scenario)
   }

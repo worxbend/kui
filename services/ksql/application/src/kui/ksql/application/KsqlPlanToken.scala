@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -69,7 +70,17 @@ object KsqlPlanToken {
   private val Digest: String = "SHA-256"
   private val Version: String = "v1"
   private val Separator: Char = '.'
+  private val SeparatorPattern: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
+  private val FieldPattern: String = Pattern.quote(Field.toString)
+
+  /** Upper bound on an incoming token string before splitting, Base64-decoding, or computing HMAC-SHA256. */
+  val MaxTokenLength: Int = 4096
+
+  /** Minimum HMAC-SHA256 signing key length in bytes (256 bits, matching
+    * `StreamingConfig.MinCursorKeyBytes`).
+    */
+  val MinKeyBytes: Int = 32
 
   /** The operation name inside the payload, which is what keeps this token and `TopicPlanToken`'s apart while
     * they share one key. A topic-deletion token replayed here does not parse to this string and is refused.
@@ -83,12 +94,28 @@ object KsqlPlanToken {
 
   def make[F[_]: Sync](key: Secret[Array[Byte]]): KsqlPlanToken[F] = new Impl[F](key)
 
+  /** Validates that `key` meets [[MinKeyBytes]] before constructing a token service. */
+  def checked[F[_]: Sync](key: Secret[Array[Byte]]): F[KsqlPlanToken[F]] =
+    if key.value.length < MinKeyBytes then
+      Sync[F].raiseError(
+        new IllegalArgumentException(s"ksql plan token signing key must be at least $MinKeyBytes bytes")
+      )
+    else Sync[F].pure(new Impl[F](key))
+
   final private class Impl[F[_]: Sync](key: Secret[Array[Byte]]) extends KsqlPlanToken[F] {
 
+    private val keySpec: Option[SecretKeySpec] =
+      Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
+
     def mint(cluster: ClusterId, statement: String, expiresAt: Instant): F[String] =
-      Sync[F].delay {
-        val payloadBytes = render(cluster, statement, expiresAt).getBytes(StandardCharsets.UTF_8)
-        s"${encode(payloadBytes)}$Separator${encode(signBytes(payloadBytes))}"
+      keySpec match {
+        case None =>
+          Sync[F].raiseError(new IllegalArgumentException("ksql plan token signing key must not be empty"))
+        case Some(spec) =>
+          Sync[F].delay {
+            val payloadBytes = render(cluster, statement, expiresAt).getBytes(StandardCharsets.UTF_8)
+            s"${encode(payloadBytes)}$Separator${encode(signBytes(spec, payloadBytes))}"
+          }
       }
 
     def verify(
@@ -97,41 +124,47 @@ object KsqlPlanToken {
         token: String,
         now: Instant
     ): F[Either[KuiError, Unit]] =
-      Sync[F].delay {
-        token.split(java.util.regex.Pattern.quote(Separator.toString), -1) match {
-          case Array(payloadPart, signaturePart) =>
-            decode(payloadPart).zip(decode(signaturePart)) match {
-              case Some((bytes, mac)) =>
-                // Constant-time over raw decoded payload bytes, before UTF-8 decoding or any parsing.
-                if !MessageDigest.isEqual(signBytes(bytes), mac) then Left(invalid)
-                else {
-                  val payload = new String(bytes, StandardCharsets.UTF_8)
-                  parse(payload) match {
-                    case Some((subject, operation, fingerprint, expiresAt))
-                        if subject == cluster.value &&
-                          operation == Operation &&
-                          // Constant-time again: the fingerprint is derived from the caller's own
-                          // statement, so a comparison that stopped at the first differing character
-                          // would leak how much of a signed statement a guess had matched.
-                          MessageDigest.isEqual(
-                            fingerprint.getBytes(StandardCharsets.UTF_8),
-                            fingerprintOf(statement).getBytes(StandardCharsets.UTF_8)
-                          ) &&
-                          !now.isAfter(expiresAt) =>
-                      Right(())
-                    case _ => Left(invalid)
+      if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
+      else
+        keySpec match {
+          case None => Sync[F].pure(Left(invalid))
+          case Some(spec) =>
+            Sync[F].delay {
+              token.split(SeparatorPattern, -1) match {
+                case Array(payloadPart, signaturePart) =>
+                  decode(payloadPart).zip(decode(signaturePart)) match {
+                    case Some((bytes, mac)) =>
+                      // Constant-time over raw decoded payload bytes, before UTF-8 decoding or any parsing.
+                      if !MessageDigest.isEqual(signBytes(spec, bytes), mac) then Left(invalid)
+                      else {
+                        val payload = new String(bytes, StandardCharsets.UTF_8)
+                        parse(payload) match {
+                          case Some((subject, operation, fingerprint, expiresAt))
+                              if subject == cluster.value &&
+                                operation == Operation &&
+                                // Constant-time again: the fingerprint is derived from the caller's own
+                                // statement, so a comparison that stopped at the first differing character
+                                // would leak how much of a signed statement a guess had matched.
+                                MessageDigest.isEqual(
+                                  fingerprint.getBytes(StandardCharsets.UTF_8),
+                                  fingerprintOf(statement).getBytes(StandardCharsets.UTF_8)
+                                ) &&
+                                !now.isAfter(expiresAt) =>
+                            Right(())
+                          case _ => Left(invalid)
+                        }
+                      }
+                    case None => Left(invalid)
                   }
-                }
-              case None => Left(invalid)
+
+                case _ => Left(invalid)
+              }
             }
-
-          case _ => Left(invalid)
         }
-      }
 
-    private def signBytes(bytes: Array[Byte]): Array[Byte] = {
+    private def signBytes(spec: SecretKeySpec, bytes: Array[Byte]): Array[Byte] = {
       val mac = Mac.getInstance(Algorithm)
-      mac.init(new SecretKeySpec(key.value, Algorithm))
+      mac.init(spec)
       mac.doFinal(bytes)
     }
   }
@@ -169,7 +202,7 @@ object KsqlPlanToken {
     * using the `Char` overload keeps the `-1` limit, which is what preserves an empty field.
     */
   private def parse(payload: String): Option[(String, String, String, Instant)] =
-    payload.split(java.util.regex.Pattern.quote(Field.toString), -1).toList match {
+    payload.split(FieldPattern, -1).toList match {
       case version :: cluster :: operation :: fingerprint :: expiry :: Nil if version == Version =>
         expiry.toLongOption.map(millis => (cluster, operation, fingerprint, Instant.ofEpochMilli(millis)))
       case _ => None

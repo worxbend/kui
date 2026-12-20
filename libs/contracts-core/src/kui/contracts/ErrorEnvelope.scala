@@ -7,8 +7,8 @@ import io.circe.syntax.*
 import io.circe.{Codec, Decoder, Encoder, HCursor, Json}
 import sttp.tapir.Schema
 
-import kui.kernel.CorrelationId
 import kui.kernel.error.{ErrorCode, FieldError, KuiError}
+import kui.kernel.{CorrelationId, ValidationError}
 
 /** One field of a request and what it must satisfy, on the wire.
   *
@@ -77,7 +77,11 @@ object ErrorEnvelope {
     */
   private val instantDecoder: Decoder[Instant] =
     Decoder[String].emap(raw =>
-      scala.util.Try(Instant.parse(raw)).toEither.left.map(_ => s"'$raw' is not an RFC 3339 instant")
+      scala.util
+        .Try(Instant.parse(raw))
+        .toEither
+        .left
+        .map(_ => s"'${ValidationError.preview(raw)}' is not an RFC 3339 instant")
     )
 
   private val instantEncoder: Encoder[Instant] = Encoder[String].contramap(formatTimestamp)

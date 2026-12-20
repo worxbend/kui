@@ -9,13 +9,12 @@ import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.Meter
-import sttp.client4.Backend
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.Interceptor
 
 import kui.cache.CacheMetrics
 import kui.cluster.client.ClusterProfiles
-import kui.config.{ClusterConfig, HttpTlsConfig, KuiConfig, MetricsConfig, MetricsSourceSettings, UrlPolicy}
+import kui.config.{ClusterConfig, KuiConfig, MetricsConfig, MetricsSourceSettings, UrlPolicy}
 import kui.contracts.capability.ServiceCapabilities
 import kui.http.health.ReadinessCheck
 import kui.http.principal.{PrincipalVerification, RbacGuard}
@@ -112,6 +111,11 @@ object MetricsWiring {
     * service over.
     */
   val MaxConcurrentPerExporter: PositiveInt = PositiveInt.unsafe(1)
+
+  /** Small queue capacity for a per-exporter finite pool where at most [[MaxConcurrentPerExporter]] scrape is
+    * admitted at once.
+    */
+  val MaxQueuedPerExporter: Int = 2
 
   /** How many times a scrape is repeated when an address refuses a connection.
     *
@@ -329,7 +333,6 @@ object MetricsWiring {
     if readable.isEmpty then Resource.pure[F, Map[ClusterId, MetricsBuffer[F]]](Map.empty)
     else
       for {
-        transport <- HttpTls.finiteResource[F](HttpTlsConfig.Default, policy)
         // One instant for every window, taken before any of them collects, so that two clusters
         // configured together report the same coverage rather than one of them looking a scrape younger.
         startedAt <- Resource.eval(Async[F].realTimeInstant)
@@ -339,7 +342,6 @@ object MetricsWiring {
             settings,
             metrics,
             startedAt,
-            transport,
             policy,
             telemetry,
             cacheMetrics,
@@ -354,13 +356,27 @@ object MetricsWiring {
       settings: MetricsSourceSettings,
       metrics: MetricsConfig,
       startedAt: Instant,
-      transport: Backend[F],
       policy: UrlPolicy,
       telemetry: Telemetry[F],
       cacheMetrics: CacheMetrics[F],
       logger: StructuredLogger[F]
   ): Resource[F, MetricsBuffer[F]] =
     for {
+      transport <- HttpTls.finiteResource[F](
+        settings.tls,
+        policy,
+        maxConcurrent = MaxConcurrentPerExporter.value,
+        maxQueued = MaxQueuedPerExporter
+      )
+      credentials <- UpstreamCredentials.resilientResource[F](
+        config = settings.auth,
+        upstreamName = s"${PrometheusBrokerScrape.UpstreamName}-token-${cluster.value}",
+        telemetry = telemetry,
+        serviceName = MetricsApi.Id,
+        logger = logger,
+        settings = UpstreamCredentials.Settings(requestTimeout = settings.callTimeout),
+        policy = policy
+      )
       upstream <- UpstreamClient.resource[F](
         upstreamConfig(cluster, settings, policy),
         transport,
@@ -388,7 +404,8 @@ object MetricsWiring {
       scrape = new PrometheusBrokerScrape[F](
         upstream.backend,
         settings.url,
-        settings.maxResponseBytes.toLong
+        settings.maxResponseBytes.toLong,
+        credentials
       )
       _ <- BrokerScrapeLoop.resource[F](cluster, scrape, buffer, metrics.scrapeInterval, logger)
     } yield buffer

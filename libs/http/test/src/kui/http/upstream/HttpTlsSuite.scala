@@ -3,12 +3,19 @@ package kui.http.upstream
 import java.net.InetAddress
 import java.security.KeyStore
 import java.util.Base64
-import javax.net.ssl.{SSLHandshakeException, TrustManagerFactory, X509KeyManager, X509TrustManager}
+import javax.net.ssl.{
+  SSLException,
+  SSLHandshakeException,
+  TrustManagerFactory,
+  X509KeyManager,
+  X509TrustManager
+}
 
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
+import munit.Assertions
 import sttp.client4.{asStringAlways, basicRequest}
 import sttp.model.Uri
 
@@ -17,6 +24,7 @@ import kui.kernel.Secret
 import kui.testkit.KuiIOSuite
 
 final class HttpTlsSuite extends KuiIOSuite {
+  private given Assertions = this
 
   test("default TLS delegates trust and client identity to JVM defaults") {
     HttpTls.prepared[IO](HttpTlsConfig.Default).map { prepared =>
@@ -88,7 +96,10 @@ final class HttpTlsSuite extends KuiIOSuite {
           }
         }
         afterClose <- request.send(backend).attempt
-      } yield assert(afterClose.isLeft, "the connection pool survived its Resource")
+      } yield TransportAssertions.assertLeftCause[HttpTls.TransportClosed](
+        afterClose,
+        "the connection pool survived its Resource"
+      )
     }
   }
 
@@ -186,7 +197,7 @@ final class HttpTlsSuite extends KuiIOSuite {
           ).map(format -> _)
         }
       } yield {
-        assert(defaultResult.isLeft, "the generated CA unexpectedly exists in JVM trust")
+        assertHandshakeFailure(defaultResult, "the generated CA unexpectedly exists in JVM trust")
         configured.foreach { case (format, result) =>
           assertEquals(result, Right("200:ok"), clue = format.wireName)
         }
@@ -218,7 +229,21 @@ final class HttpTlsSuite extends KuiIOSuite {
         None
       )
 
-      get(running.url, trustOnly).map(result => assert(result.isLeft, "mTLS accepted no client key"))
+      get(running.url, trustOnly).map {
+        case Right(response) => fail(s"mTLS accepted no client key: $response")
+        case Left(error) =>
+          // TLS 1.2 fails during the handshake with an SSLException; TLS 1.3 can fail post-handshake
+          // when the server sends a certificate_required alert and closes the socket.
+          val isTlsOrPeerClose = Failover.hasCause(error) {
+            case _: SSLException | _: java.net.SocketException => true
+            case _ => false
+          }
+          assert(
+            isTlsOrPeerClose,
+            "expected TLS alert or peer socket close for missing client certificate, got:\n" +
+              TransportAssertions.renderCauseChain(error)
+          )
+      }
     }
   }
 
@@ -330,7 +355,10 @@ final class HttpTlsSuite extends KuiIOSuite {
         afterClose <- basicRequest.get(target).send(releasedBackend).attempt
       } yield {
         assertEquals(count, 1)
-        assert(afterClose.isLeft, "finiteResource connection pool survived its Resource")
+        TransportAssertions.assertLeftCause[HttpTls.TransportClosed](
+          afterClose,
+          "finiteResource connection pool survived its Resource"
+        )
       }
     }
   }

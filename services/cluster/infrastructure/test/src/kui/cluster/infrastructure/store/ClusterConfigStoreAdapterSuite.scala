@@ -8,11 +8,18 @@ import io.circe.Json
 
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileOrigin, ProfileVersion, StoreHealth}
 import kui.cluster.infrastructure.TestProfiles
-import kui.config.store.{StoreChange, StoreHealth as ConfigHealth, StoreKey, StoreRecord}
+import kui.config.store.{
+  ConfigStore,
+  StoreChange,
+  StoreHealth as ConfigHealth,
+  StoreKey,
+  StoreRecord,
+  StoreSection
+}
 import kui.kernel.ClusterId
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The cluster context's window onto the metadata store.
   *
@@ -371,6 +378,55 @@ final class ClusterConfigStoreAdapterSuite extends KuiIOSuite {
           count <- seen.get
         } yield assertEquals(count, 2)
       }
+    )
+  }
+
+  test("aThrowingStoreListOrFailingLoggerDoesNotTerminateTheChangeFeed") {
+    TestControl.executeEmbed(
+      for {
+        stub <- StubConfigStore()
+        failList <- Ref.of[IO, Boolean](true)
+        flakyStore = new ConfigStore[IO] {
+          def get(key: StoreKey): IO[Option[StoreRecord]] = stub.get(key)
+          def list(section: StoreSection): IO[List[StoreRecord]] =
+            failList.get.flatMap { shouldFail =>
+              if shouldFail then IO.raiseError(new RuntimeException("transient store list error"))
+              else stub.list(section)
+            }
+          def put(
+              key: StoreKey,
+              payload: Json,
+              baseVersion: Option[Long],
+              updatedBy: String
+          ): IO[Either[KuiError, StoreRecord]] = stub.put(key, payload, baseVersion, updatedBy)
+          def delete(key: StoreKey, baseVersion: Long, updatedBy: String): IO[Either[KuiError, Unit]] =
+            stub.delete(key, baseVersion, updatedBy)
+          def changes: fs2.Stream[IO, StoreChange] = stub.changes
+          def health: IO[ConfigHealth] = stub.health
+        }
+        failingLogger = new FailingStructuredLogger[IO](new RuntimeException("log sink down"))
+        seen <- Ref.of[IO, List[List[String]]](Nil)
+        _ <- ClusterConfigStoreAdapter.resource[IO](flakyStore, failingLogger).use { a =>
+          val prod = recordFor(TestProfiles.profile(id = "prod"), 1L)
+          val broken = recordFor(TestProfiles.profile(id = "broken"), 1L).copy(payload = Json.obj())
+          val staging = recordFor(TestProfiles.profile(id = "staging"), 1L)
+          for {
+            _ <- a.onChange(_ => IO.raiseError(new RuntimeException("bad handler")))
+            _ <- a.onChange(profiles => seen.update(_ :+ profiles.map(_.id.value)))
+            _ <- stub.hold(prod)
+            // First event hits a throwing `store.list` + failing logger: must not kill `follow`.
+            _ <- stub.push(StoreChange.Upserted(prod))
+            _ <- IO.sleep(100.millis)
+            _ <- failList.set(false)
+            // Second event includes a malformed record (failing logger in `decoded`) and a valid one.
+            _ <- stub.hold(broken)
+            _ <- stub.hold(staging)
+            _ <- stub.push(StoreChange.Upserted(staging))
+            _ <- eventually(seen.get)(_.nonEmpty)
+          } yield ()
+        }
+        emissions <- seen.get
+      } yield assertEquals(emissions, List(List("prod", "staging")))
     )
   }
 

@@ -4,7 +4,7 @@ import java.time.Instant
 
 import io.circe.syntax.*
 import io.circe.{Codec, DecodingFailure, HCursor, Json}
-import sttp.tapir.Schema
+import sttp.tapir.{Schema, Validator}
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
@@ -91,6 +91,8 @@ object TrackMatchDto {
 
   given Schema[TrackMatchDto] = Schema
     .derived[TrackMatchDto]
+    .modify(_.source)(_.validate(Validator.enumeration(Source.all, Some(_))))
+    .modify(_.operator)(_.validate(Validator.enumeration(Operator.all, Some(_))))
     .description("What to look for and where: value, key or a named header, compared three ways")
 
   given CanEqual[TrackMatchDto, TrackMatchDto] = CanEqual.derived
@@ -143,6 +145,7 @@ object TrackQueryDto {
 
   given Schema[TrackQueryDto] = Schema
     .derived[TrackQueryDto]
+    .modify(_.topics)(_.copy(isOptional = false))
     .description("Find one value across several topics inside a closed time window")
 
   given CanEqual[TrackQueryDto, TrackQueryDto] = CanEqual.derived

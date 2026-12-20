@@ -533,15 +533,10 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
     }
   }
 
-  test("a reference pinned to a number that is not a version never reaches the registry as one") {
-    // Registry versions start at 1, so `0` and `-1` are not versions a reference can name — `-1` is the
-    // registry's own spelling of "latest", which is a different request. `SchemaMapping.toRegister` drops
-    // them through `SchemaVersion.from(...).toOption`, and what this case pins is that no *number* is
-    // invented for them: a reference forwarded as version 0 is a dependency nobody can look up.
-    //
-    // Dropping is the behaviour this build has and not obviously the right one — a registration that
-    // silently loses a dependency is a registration the operator did not ask for — but inventing a
-    // version is the one answer that is certainly wrong, and it is what this asserts.
+  test("a reference pinned to a non-positive version is refused with 400 KUI-VALIDATION") {
+    // Registry versions start at 1, so `0` and `-1` are not versions a reference can name. Refusing
+    // malformed references prevents silently dropping dependencies and registering a different schema than
+    // the caller requested.
     val mixed = request.copy(references =
       List(
         SchemaReferenceDto("com.acme.Address", Subject.unsafe("address-value"), 3),
@@ -555,12 +550,9 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
         response <- post(backend, versionsPath(cluster), mixed)
         proposals <- registry.proposals.get
       } yield {
-        assertEquals(response.code.code, 200, response.body)
-        assertEquals(proposals.flatMap(_.references).map(_.name), List("com.acme.Address"))
-        assert(
-          proposals.flatMap(_.references).forall(_.version.value >= 1),
-          "a reference reached the registry pinned to a version the registry cannot have"
-        )
+        assertEquals(response.code.code, 400, response.body)
+        assertEquals(body(response).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(proposals, Nil, "malformed references must never reach the registry")
       }
     }
   }
@@ -858,5 +850,113 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
       }
 
     badInputs *> incompatible *> unknownSubject *> rbacCheck
+  }
+
+  test(
+    "registerVersion and checkCompatibility reject blank reference names, invalid subjects, and non-positive versions"
+  ) {
+    val badRefs = List(
+      SchemaReferenceDto("   ", Subject.unsafe("address-value"), 1),
+      SchemaReferenceDto("bad\nname", Subject.unsafe("address-value"), 1),
+      SchemaReferenceDto("com.acme.Bad", Subject.unsafe("../secret"), 1),
+      SchemaReferenceDto("com.acme.Bad", Subject.unsafe("a/b"), 1),
+      SchemaReferenceDto("com.acme.Zero", Subject.unsafe("address-value"), 0)
+    )
+
+    server().use { (backend, registry, _) =>
+      for {
+        _ <- badRefs.traverse_ { badRef =>
+          val regReq = request.copy(references = List(badRef))
+          val checkReq = CompatibilityCheckRequest(
+            schemaType = "AVRO",
+            definition = request.definition,
+            references = List(badRef)
+          )
+          for {
+            regRes <- post(backend, versionsPath(cluster), regReq)
+            checkRes <- checkPost(backend, compatibilityPath(cluster), checkReq)
+          } yield {
+            assertEquals(regRes.code.code, 400, s"register $badRef: ${regRes.body}")
+            assertEquals(body(regRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+            assertEquals(checkRes.code.code, 400, s"check $badRef: ${checkRes.body}")
+            assertEquals(body(checkRes).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+          }
+        }
+        proposals <- registry.proposals.get
+        checked <- registry.checked.get
+      } yield {
+        assertEquals(proposals, Nil)
+        assertEquals(checked, Nil)
+      }
+    }
+  }
+
+  test("registerVersion and checkCompatibility enforce SCHEMA:VIEW on every referenced subject") {
+    val sandboxRole = RoleName.unsafe("orders-and-address")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = sandboxRole,
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^orders-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaCreate, Action.SchemaView)
+            ),
+            RbacPolicy.permission(
+              kui.security.rbac.Resource.Schema,
+              Some(ResourcePattern.compile("^address-.*").getOrElse(fail("pattern did not compile"))),
+              Set(Action.SchemaView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+
+    val allowedRef = SchemaReferenceDto("address.proto", Subject.unsafe("address-value"), 2)
+    val forbiddenRef = SchemaReferenceDto("pii.proto", Subject.unsafe("payments-pii-value"), 1)
+
+    server(policy = policy).use { (backend, registry, _) =>
+      for {
+        regDenied <- post(
+          backend,
+          versionsPath(cluster),
+          request.copy(references = List(allowedRef, forbiddenRef)),
+          roles = Set(sandboxRole)
+        )
+        checkDenied <- checkPost(
+          backend,
+          compatibilityPath(cluster),
+          CompatibilityCheckRequest("PROTOBUF", request.definition, List(forbiddenRef)),
+          roles = Set(sandboxRole)
+        )
+        proposalsAfterDeny <- registry.proposals.get
+        checkedAfterDeny <- registry.checked.get
+        regAllowed <- post(
+          backend,
+          versionsPath(cluster),
+          request.copy(references = List(allowedRef)),
+          roles = Set(sandboxRole)
+        )
+        checkAllowed <- checkPost(
+          backend,
+          compatibilityPath(cluster),
+          CompatibilityCheckRequest("PROTOBUF", request.definition, List(allowedRef)),
+          roles = Set(sandboxRole)
+        )
+      } yield {
+        assertEquals(regDenied.code.code, 403, regDenied.body)
+        assertEquals(body(regDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(checkDenied.code.code, 403, checkDenied.body)
+        assertEquals(body(checkDenied).hcursor.get[String]("code"), Right("KUI-FORBIDDEN"))
+        assertEquals(proposalsAfterDeny, Nil)
+        assertEquals(checkedAfterDeny, Nil)
+        assertEquals(regAllowed.code.code, 200, regAllowed.body)
+        assertEquals(checkAllowed.code.code, 200, checkAllowed.body)
+      }
+    }
   }
 }

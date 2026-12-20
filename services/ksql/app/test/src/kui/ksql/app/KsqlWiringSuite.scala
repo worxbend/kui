@@ -95,13 +95,34 @@ final class KsqlWiringSuite extends CatsEffectSuite {
     assertEquals(config.maxRetries, 1)
   }
 
+  private val validCursorKey: Secret[String] =
+    Secret("test-cursor-key-of-at-least-32-bytes!")
+
   test("a configured cursor key is used, and the line says so") {
+    val configured = "a-configured-secret-of-32-bytes!"
     FakeStructuredLogger[IO].flatMap { logger =>
-      KsqlWiring.signingKey[IO](Some(Secret("a-configured-secret")), logger).flatMap { key =>
+      KsqlWiring.signingKey[IO](Some(Secret(configured)), logger).flatMap { key =>
         logger.entries.map { entries =>
-          assertEquals(new String(key.value, "UTF-8"), "a-configured-secret")
+          assertEquals(new String(key.value, "UTF-8"), configured)
           assert(clue(entries.map(_.message)).exists(_.contains("configured kui.streaming.cursorKey")))
         }
+      }
+    }
+  }
+
+  test("a configured cursor key shorter than MinCursorKeyBytes is rejected without leaking the secret") {
+    val canary = "too-short-secret-canary"
+    FakeStructuredLogger[IO].flatMap { logger =>
+      for {
+        empty <- KsqlWiring.signingKey[IO](Some(Secret("")), logger).attempt
+        short <- KsqlWiring.signingKey[IO](Some(Secret(canary)), logger).attempt
+      } yield {
+        assert(empty.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = empty)
+        assert(short.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = short)
+        assert(
+          !short.left.exists(err => Option(err.getMessage).exists(_.contains(canary))),
+          clue = short
+        )
       }
     }
   }
@@ -210,7 +231,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
               clusters = List(loopbackCluster(cluster, loopbackSettings(ksqlServer, 5.seconds))),
               policy = UrlPolicy.Dev,
               rbac = RbacPolicy.Disabled,
-              cursorKey = Some(Secret("test-cursor-key")),
+              cursorKey = Some(validCursorKey),
               telemetry = telemetry,
               principals = loopbackCodec,
               logger = logger
@@ -313,7 +334,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
           clusters = List(configOf(None)),
           policy = UrlPolicy.Dev,
           rbac = policy,
-          cursorKey = Some(Secret("test-cursor-key")),
+          cursorKey = Some(validCursorKey),
           telemetry = Telemetry.noop[IO],
           principals = codec,
           logger = logger
@@ -433,7 +454,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
               clusters = clusters,
               policy = UrlPolicy.Dev,
               rbac = RbacPolicy.Disabled,
-              cursorKey = Some(Secret("test-cursor-key")),
+              cursorKey = Some(validCursorKey),
               telemetry = Telemetry.noop[IO],
               principals = loopbackCodec,
               logger = logger
@@ -598,7 +619,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
           clusters = List(configOf(None).copy(readOnly = true)),
           policy = UrlPolicy.Dev,
           rbac = RbacPolicy.Disabled,
-          cursorKey = Some(Secret("test-cursor-key")),
+          cursorKey = Some(validCursorKey),
           telemetry = Telemetry.noop[IO],
           principals = loopbackCodec,
           logger = logger,
@@ -711,7 +732,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
             clusters = List(loopbackCluster(oauthId, oauthSettings)),
             policy = UrlPolicy.Dev,
             rbac = RbacPolicy.Disabled,
-            cursorKey = Some(Secret("test-cursor-key")),
+            cursorKey = Some(validCursorKey),
             telemetry = Telemetry.noop[IO],
             principals = loopbackCodec,
             logger = logger
@@ -768,7 +789,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
             clusters = List(loopbackCluster(oauthId, oauthSettings)),
             policy = UrlPolicy.Dev,
             rbac = RbacPolicy.Disabled,
-            cursorKey = Some(Secret("test-cursor-key")),
+            cursorKey = Some(validCursorKey),
             telemetry = Telemetry.noop[IO],
             principals = loopbackCodec,
             logger = logger

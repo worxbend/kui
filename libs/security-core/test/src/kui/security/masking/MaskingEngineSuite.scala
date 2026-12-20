@@ -463,6 +463,15 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
       curr.asArray.flatMap(_.headOption).getOrElse(fail("missing nested array"))
     }
     assertEquals(leafArray, Json.fromString("****"))
+
+    assertEquals(
+      MaskingEngine.renderNoSpaces(maskedObject),
+      ("{\"nested\":" * depth) + """{"secret":"****"}""" + ("}" * depth)
+    )
+    assertEquals(
+      MaskingEngine.renderNoSpaces(maskedArray),
+      ("[" * depth) + "\"****\"" + ("]" * depth)
+    )
   }
 
   test("a rule that keeps a negative number of characters masks everything and lengthens nothing") {
@@ -488,6 +497,26 @@ final class MaskingEngineSuite extends ScalaCheckSuite {
     forAll(documents, Arbitrary.arbitrary[String]) { (document, name) =>
       val rules = List(onField(stars, name), onField(MaskingKind.Remove, name))
       MaskingEngine.maskJson(rules, topic, Target.Value, document).noSpaces.nonEmpty
+    }
+  }
+
+  property("renderNoSpaces matches Circe Json.noSpaces byte-for-byte on arbitrary JSON trees") {
+    forAll(documents) { document =>
+      MaskingEngine.renderNoSpaces(document) == document.noSpaces
+    }
+  }
+
+  test("renderNoSpaces matches Circe Json.noSpaces on empty containers, escapes, unicode, and numbers") {
+    val edgeCases = List(
+      """{}""",
+      """[]""",
+      """{"emptyObj":{},"emptyArr":[],"nil":null,"t":true,"f":false}""",
+      """{"escaped":"a\"b\\c\nd\re\tf\u0000\u001b","emoji":"🔒🎉","num":1.25e+10,"neg":-0.0,"big":9007199254740991}""",
+      """[{"k\"1":[1,2,{"a\nb":"c"}]}]"""
+    )
+    edgeCases.foreach { raw =>
+      val parsed = json(raw)
+      assertEquals(MaskingEngine.renderNoSpaces(parsed), parsed.noSpaces, clue = raw)
     }
   }
 

@@ -52,7 +52,7 @@ object LoggingKsqlStatementSink {
         val principal = LoggingAuditSink.sanitize(AuditPrincipal.render(entry.principal))
         val details =
           Map(
-            StatementDetail -> entry.statement,
+            StatementDetail -> KsqlStatementRedactor.redact(entry.statement),
             ShapeDetail -> entry.shape.wire,
             DestructiveDetail -> entry.destructive.toString
           ) ++ entry.detail

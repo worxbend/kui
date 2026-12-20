@@ -123,8 +123,10 @@ object ProduceResultDto {
     (dto: ProduceResultDto) => Json.obj("records" -> dto.records.asJson)
   )
 
-  given Schema[ProduceResultDto] =
-    Schema.derived[ProduceResultDto].description("Where every record this request wrote landed")
+  given Schema[ProduceResultDto] = Schema
+    .derived[ProduceResultDto]
+    .modify(_.records)(_.copy(isOptional = false))
+    .description("Where every record this request wrote landed")
 
   given CanEqual[ProduceResultDto, ProduceResultDto] = CanEqual.derived
 }
@@ -197,8 +199,10 @@ object ResendRequestDto {
       )
   )
 
-  given Schema[ResendRequestDto] =
-    Schema.derived[ResendRequestDto].description("Copy offset ranges into another topic, byte for byte")
+  given Schema[ResendRequestDto] = Schema
+    .derived[ResendRequestDto]
+    .modify(_.ranges)(_.copy(isOptional = false))
+    .description("Copy offset ranges into another topic, byte for byte")
 
   given CanEqual[ResendRequestDto, ResendRequestDto] = CanEqual.derived
 }
@@ -338,6 +342,7 @@ object PurgeResultDto {
 
   given Schema[PurgeResultDto] = Schema
     .derived[PurgeResultDto]
+    .modify(_.purged)(_.copy(isOptional = false))
     .description("What a purge deleted, and which partitions refused it")
 
   given CanEqual[PurgeResultDto, PurgeResultDto] = CanEqual.derived

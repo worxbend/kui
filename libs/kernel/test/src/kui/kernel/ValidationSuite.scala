@@ -120,4 +120,16 @@ final class ValidationSuite extends FunSuite {
     assertEquals(rangeErr.got, "99\ninjected")
     assertEquals(rangeErr.message, "port must be between 1 and 65535, got '99\\ninjected'")
   }
+
+  test("ValidationError.preview bounds oversized inputs and escapes control characters") {
+    assertEquals(ValidationError.preview("plain-value"), "plain-value")
+    val exact128 = "x" * 128
+    assertEquals(ValidationError.preview(exact128), exact128)
+
+    val oversized = "z" * 4096
+    assertEquals(ValidationError.preview(oversized), s"${"z" * 128}... (4096 chars)")
+
+    val control = "bad\r\n\t\u001b[31mred\u2028\u2029"
+    assertEquals(ValidationError.preview(control), "bad\\r\\n\\t\\u001b[31mred\\u2028\\u2029")
+  }
 }

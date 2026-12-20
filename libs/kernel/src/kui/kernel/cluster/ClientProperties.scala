@@ -84,37 +84,64 @@ object ClientProperties {
     "passphrase",
     "*_password",
     "*_passphrase",
+    "api.key",
+    "apikey",
+    "api_key",
     "*.api.key",
     "*.apikey",
+    "*.api_key",
+    "*_api_key",
+    "*_apikey",
+    "*private.key",
+    "*private_key",
     "*authorization"
   )
 
+  private enum KeyMatcher {
+    case Exact(value: String)
+    case Prefix(prefix: String)
+    case Suffix(suffix: String)
+    case Contains(needle: String)
+
+    def matches(key: String): Boolean = this match {
+      case Exact(value) => key == value
+      case Prefix(prefix) => key.startsWith(prefix)
+      case Suffix(suffix) => key.endsWith(suffix)
+      case Contains(needle) => key.contains(needle)
+    }
+  }
+
+  private def compileRule(rule: String): KeyMatcher = {
+    val startsWildcard = rule.startsWith("*")
+    val endsWildcard = rule.endsWith("*")
+
+    if startsWildcard && endsWildcard && rule.length > 2 then
+      KeyMatcher.Contains(rule.substring(1, rule.length - 1))
+    else if startsWildcard then KeyMatcher.Suffix(rule.drop(1))
+    else if endsWildcard then KeyMatcher.Prefix(rule.dropRight(1))
+    else KeyMatcher.Exact(rule)
+  }
+
+  private val compiledSensitiveKeyMatchers: Vector[KeyMatcher] =
+    sensitiveKeyRules.iterator.map(compileRule).toVector
+
   /** `true` for a key that names a secret (ignoring surrounding whitespace and case): anything ending in
     * `sasl.jaas.config` (so a client prefix such as `producer.override.sasl.jaas.config` is covered, not only
-    * the bare key), bare or suffixed `password`/`passphrase`, `basic.auth.user.info`, `api.key`/`apikey`,
-    * `authorization`, the PEM private key `ssl.keystore.key` and its certificate chain, and anything
-    * containing `secret`, `credential` or `token`.
+    * the bare key), bare or suffixed `password`/`passphrase`, `basic.auth.user.info`, `api.key`/`apikey`/
+    * `api_key`, inline `private.key`/`private_key`, `authorization`, the PEM private key `ssl.keystore.key`
+    * and its certificate chain, and anything containing `secret`, `credential` or `token`.
     *
-    * Deliberately *not* true for `ssl.truststore.location`: a path is what an operator needs to see in the
-    * error message that says the file is missing.
+    * Deliberately *not* true for path properties such as `ssl.truststore.location` or
+    * `sasl.oauthbearer.assertion.private.key.file`: a path is what an operator needs to see in the error
+    * message that says the file is missing.
     */
   def isSensitiveKey(key: String): Boolean = {
     val lowered = key.trim.toLowerCase(java.util.Locale.ROOT)
-    sensitiveKeyRules.exists(matchesRule(_, lowered))
+    compiledSensitiveKeyMatchers.exists(_.matches(lowered))
   }
 
   private def redactedEntry(key: String, value: PropertyValue): String =
     if isSensitiveKey(key) then PropertyValue.RedactedMarker else value.redacted
-
-  private def matchesRule(rule: String, key: String): Boolean = {
-    val startsWildcard = rule.startsWith("*")
-    val endsWildcard = rule.endsWith("*")
-
-    if startsWildcard && endsWildcard && rule.length > 2 then key.contains(rule.substring(1, rule.length - 1))
-    else if startsWildcard then key.endsWith(rule.drop(1))
-    else if endsWildcard then key.startsWith(rule.dropRight(1))
-    else key == rule
-  }
 
   extension (p: ClientProperties) {
 

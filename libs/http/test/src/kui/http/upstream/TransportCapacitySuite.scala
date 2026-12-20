@@ -1,5 +1,7 @@
 package kui.http.upstream
 
+import java.util.concurrent.TimeoutException
+
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.std.Queue
@@ -8,6 +10,7 @@ import cats.syntax.all.*
 import com.comcast.ip4s.{Ipv4Address, Port, SocketAddress}
 import fs2.Chunk
 import fs2.io.net.Network
+import munit.Assertions
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.{asStreamAlways, asStreamAlwaysUnsafe, asStreamUnsafe, asStringAlways, basicRequest}
 import sttp.model.Uri
@@ -16,6 +19,7 @@ import kui.config.{HttpTlsConfig, UrlPolicy}
 import kui.testkit.KuiIOSuite
 
 final class TransportCapacitySuite extends KuiIOSuite {
+  private given Assertions = this
   test("ten live streamed responses do not starve a finite request on the same authority and path") {
     fixture.use { server =>
       HttpTls.resource[IO](HttpTlsConfig.Default, UrlPolicy.Dev).use { backend =>
@@ -62,7 +66,12 @@ final class TransportCapacitySuite extends KuiIOSuite {
             .send(backend)
             .attempt
             .timeout(2.seconds)
-          _ <- IO(assert(queued.isLeft))
+          _ <- IO(
+            TransportAssertions.assertLeftCause[TimeoutException](
+              queued,
+              "eleventh acquisition must time out"
+            )
+          )
           _ <- close.timeout(3.seconds)
           _ <- peers.parTraverse_(_.disconnected.get.timeout(3.seconds))
           _ <- active.parTraverse_(_.join.timeout(3.seconds))
@@ -84,7 +93,12 @@ final class TransportCapacitySuite extends KuiIOSuite {
           other <- request.send(backend).start
           _ <- awaitValue(diagnostics.streamingSlots, -2L)
           refused <- request.send(backend).attempt.timeout(2.seconds)
-          _ <- IO(assert(refused.isLeft, "bounded admission must reject excess waiting calls"))
+          _ <- IO(
+            TransportAssertions.assertLeftCause[HttpTls.CapacityExceeded](
+              refused,
+              "bounded admission must reject excess waiting calls"
+            )
+          )
           _ <- queued.cancel.timeout(2.seconds)
           _ <- queued.join.map(result => assert(result.isCanceled))
           _ <- awaitValue(diagnostics.streamingSlots, -1L)
@@ -92,7 +106,12 @@ final class TransportCapacitySuite extends KuiIOSuite {
           _ <- awaitValue(diagnostics.streamingSlots, 0L)
           _ <- awaitValue(diagnostics.ownedRequests, 1)
           timed <- request.readTimeout(100.millis).send(backend).attempt.timeout(2.seconds)
-          _ <- IO(assert(timed.isLeft))
+          _ <- IO(
+            TransportAssertions.assertLeftCause[TimeoutException](
+              timed,
+              "queued streaming waiter must time out"
+            )
+          )
           _ <- awaitValue(diagnostics.streamingSlots, 0L)
           _ <- awaitValue(diagnostics.ownedRequests, 1)
           _ <- peer.finish.complete(())
@@ -157,7 +176,7 @@ final class TransportCapacitySuite extends KuiIOSuite {
             .timeout(2.seconds)
           _ <- peer.finish.complete(())
           result <- safe.joinWithNever.timeout(2.seconds)
-          _ <- IO(assert(result.isRight))
+          _ <- IO(assertEquals(result.map(_.code.code), Right(200)))
           _ <- awaitValue(diagnostics.streamingSlots, 1L)
         } yield assertEquals(finite.body, "ok")
       }
@@ -188,14 +207,28 @@ final class TransportCapacitySuite extends KuiIOSuite {
           _ <- List(streamPeer, finitePeer).parTraverse_(_.disconnected.get.timeout(2.seconds))
           results <- List(active.joinWithNever, queued.joinWithNever).sequence.timeout(2.seconds)
           streamResult <- queuedStream.joinWithNever.timeout(2.seconds)
-          _ <- IO(assert(results.forall(_.isLeft) && streamResult.isLeft))
+          _ <- IO {
+            results.foreach(
+              TransportAssertions.assertLeftCause[HttpTls.TransportClosed](
+                _,
+                "in-flight and queued finite calls must fail with TransportClosed on shutdown"
+              )
+            )
+            TransportAssertions.assertLeftCause[HttpTls.TransportClosed](
+              streamResult,
+              "queued streaming call must fail with TransportClosed on shutdown"
+            )
+          }
           _ <- diagnostics.ownedRequests.map(count => assertEquals(count, 0))
           _ <- diagnostics.finiteSlots.map(count => assertEquals(count, 1L))
           _ <- diagnostics.streamingSlots.map(count => assertEquals(count, 1L))
           refused <- basicRequest.get(server.uri).send(backend).attempt.timeout(2.seconds)
           requests <- server.requests.get
         } yield {
-          assert(refused.isLeft)
+          TransportAssertions.assertLeftCause[HttpTls.TransportClosed](
+            refused,
+            "post-shutdown call must fail with TransportClosed"
+          )
           assertEquals(requests.size, 2)
         }).guarantee(close)
       } yield ()
@@ -223,7 +256,12 @@ final class TransportCapacitySuite extends KuiIOSuite {
             .send(backend)
             .attempt
             .timeout(2.seconds)
-          _ <- IO(assert(overflow.isLeft))
+          _ <- IO(
+            TransportAssertions.assertLeftCause[HttpTls.CapacityExceeded](
+              overflow,
+              "zero-queue overflow must fail with CapacityExceeded"
+            )
+          )
           _ <- peer.finish.complete(())
           _ <- active.body.compile.drain
           _ <- awaitValue(diagnostics.streamingSlots, 1L)

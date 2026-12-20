@@ -8,7 +8,7 @@ import sttp.client4.*
 import sttp.model.{StatusCode, Uri}
 
 import kui.config.{MetricsSourceSettings, SafeUrl}
-import kui.http.upstream.{UpstreamClient, UpstreamFailure}
+import kui.http.upstream.{UpstreamClient, UpstreamCredentials, UpstreamFailure}
 import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 import kui.metrics.domain.BrokerSample
 
@@ -50,8 +50,15 @@ trait BrokerScrape[F[_]] {
 final class PrometheusBrokerScrape[F[_]: Async](
     backend: Backend[F],
     url: SafeUrl,
-    maxResponseBytes: Long = MetricsSourceSettings.DefaultMaxResponseBytes.toLong
+    maxResponseBytes: Long,
+    credentials: UpstreamCredentials[F]
 ) extends BrokerScrape[F] {
+
+  def this(
+      backend: Backend[F],
+      url: SafeUrl,
+      maxResponseBytes: Long = MetricsSourceSettings.DefaultMaxResponseBytes.toLong
+  ) = this(backend, url, maxResponseBytes, UpstreamCredentials.anonymous[F])
 
   import PrometheusBrokerScrape.*
 
@@ -60,25 +67,34 @@ final class PrometheusBrokerScrape[F[_]: Async](
   private val root: Uri =
     Uri.parse(url.value).getOrElse(uri"http://metrics-exporter.invalid").withWholePath("")
 
-  def sample(at: Instant): F[Either[KuiError, BrokerSample]] =
-    basicRequest
+  def sample(at: Instant): F[Either[KuiError, BrokerSample]] = {
+    val request = basicRequest
       .get(root)
       .header("Accept", AcceptHeader)
+      .followRedirects(false)
       // HttpClientFs2Backend enforces this while receiving the body, including chunked responses whose
       // length was not declared, before `asStringAlways` can materialise an unbounded string.
       .maxResponseBodyLength(responseLimit)
       .response(asStringAlways)
-      .send(backend)
-      .map { response =>
-        // Keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
-        if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then
-          Left(responseTooLarge(responseLimit))
-        else if !response.code.isSuccess then Left(statusFailure(response.code))
-        else
-          PrometheusExposition
-            .brokerSampleAt(at, response.body)
-            .left
-            .map(why => malformed(why))
+
+    credentials
+      .authenticate(request)
+      .flatMap {
+        case Left(failure) => credentialFailure(failure).asLeft[BrokerSample].pure[F]
+        case Right(authenticated) =>
+          authenticated
+            .send(backend)
+            .map { response =>
+              // Keep a defensive UTF-8 byte check for BackendStub and non-streaming transports.
+              if UpstreamClient.exceedsUtf8ByteLimit(response.body, responseLimit) then
+                Left(responseTooLarge(responseLimit))
+              else if !response.code.isSuccess then Left(statusFailure(response.code))
+              else
+                PrometheusExposition
+                  .brokerSampleAt(at, response.body)
+                  .left
+                  .map(why => malformed(why))
+            }
       }
       .recover {
         case failure: UpstreamFailure if UpstreamClient.isResponseLimitFailure(failure) =>
@@ -91,6 +107,7 @@ final class PrometheusBrokerScrape[F[_]: Async](
         case failure: Exception =>
           Left(InfrastructureError.Unreachable(UpstreamName, UpstreamClient.safeFailureCause(failure)))
       }
+  }
 }
 
 object PrometheusBrokerScrape {
@@ -109,6 +126,25 @@ object PrometheusBrokerScrape {
     if status == StatusCode.Unauthorized || status == StatusCode.Forbidden then
       InfrastructureError.AuthFailed(UpstreamName)
     else InfrastructureError.Upstream(UpstreamName, status.code)
+
+  private def credentialFailure(failure: UpstreamCredentials.Failure): KuiError =
+    failure match {
+      case UpstreamCredentials.Failure.Transport =>
+        InfrastructureError.Unreachable(UpstreamName, "credential transport failure")
+      case UpstreamCredentials.Failure.TimedOut(after) =>
+        InfrastructureError.Timeout("metrics exporter authentication", after.toMillis)
+      case UpstreamCredentials.Failure.Rejected(status) if status == 401 || status == 403 =>
+        InfrastructureError.AuthFailed(UpstreamName)
+      case UpstreamCredentials.Failure.Rejected(status) if status == 429 || status >= 500 =>
+        InfrastructureError.Upstream(UpstreamName, status)
+      case _: UpstreamCredentials.Failure.Rejected | _: UpstreamCredentials.Failure.Malformed |
+          _: UpstreamCredentials.Failure.ResponseTooLarge =>
+        InfrastructureError.Remote(
+          ErrorCode.UpstreamUnavailable,
+          "metrics exporter authentication returned a response KUI could not safely use",
+          Nil
+        )
+    }
 
   /** An address that answered and is not an exporter KUI can read. Separate from `Unreachable` because the
     * action is different: the host is up and the URL or the exporter's whitelist is what has to change.

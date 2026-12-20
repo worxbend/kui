@@ -90,8 +90,8 @@ private[application] object SchemaMutationGuard {
           "service.name" -> SchemaService.Id.value,
           "cluster.id" -> cluster.value,
           "operation" -> kind.operation,
-          "resource" -> resource,
-          "principal" -> principal.name.value
+          "resource" -> SchemaLogSanitizer.sanitize(resource),
+          "principal" -> SchemaLogSanitizer.sanitize(principal.name.value)
         )
 
         def write(

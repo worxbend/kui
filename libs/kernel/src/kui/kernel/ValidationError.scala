@@ -60,6 +60,13 @@ object ValidationError {
   private val MaxRenderedGotLength: Int = 128
   private val HexDigits: String = "0123456789abcdef"
 
+  /** A bounded, single-line preview of a rejected input value, safe to embed in validation or decoding
+    * failure messages. Printable values up to 128 characters are returned verbatim; longer values are
+    * truncated without splitting surrogate pairs, and ISO control characters and Unicode line separators are
+    * escaped.
+    */
+  def preview(got: String): String = renderGot(got)
+
   private[kernel] def renderGot(got: String): String =
     if got.length <= MaxRenderedGotLength && !needsEscaping(got, 0) then got
     else {

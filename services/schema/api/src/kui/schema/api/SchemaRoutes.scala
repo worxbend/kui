@@ -8,6 +8,7 @@ import kui.contracts.paging.PageDto
 import kui.schema.application.*
 import kui.schema.contract.SchemaEndpoints
 import kui.schema.contract.dto.*
+import kui.security.rbac.{Action, Resource, ResourceAccess}
 
 /** The five read endpoints, bound to use cases.
   *
@@ -88,12 +89,37 @@ object SchemaRoutes {
       }
     }
 
+  private val GlobalCompatibilityOperation: String = "schema.compatibility.global"
+
+  private val GlobalCompatibilityAccess: List[ResourceAccess] = List(
+    ResourceAccess
+      .anyNamed(Resource.Schema, Action.SchemaView)
+      .copy(fallback =
+        Some(
+          ResourceAccess
+            .unnamed(Resource.Schema, Action.SchemaModifyGlobalCompatibility)
+            .copy(fallback =
+              Some(
+                ResourceAccess
+                  .anyNamed(Resource.Schema, Action.SchemaModifyGlobalCompatibility)
+                  .copy(fallback = Some(ResourceAccess.unnamed(Resource.Schema, Action.SchemaView)))
+              )
+            )
+        )
+      )
+  )
+
   private def globalCompatibility[F[_]: Async](
       compatibility: CompatibilityReadUseCase[F],
       secured: SchemaApi.Securing[F]
   ): ServerEndpoint[Any, F] =
-    secured(SchemaEndpoints.globalCompatibility) { _ => cluster =>
-      compatibility.global(cluster).map(_.map(SchemaMapping.global))
+    secured(SchemaEndpoints.globalCompatibility) { principal => cluster =>
+      secured
+        .authorizeResources(principal, cluster, GlobalCompatibilityOperation, GlobalCompatibilityAccess)
+        .flatMap {
+          case Left(refusal) => refusal.asLeft[CompatibilityDto].pure[F]
+          case Right(_) => compatibility.global(cluster).map(_.map(SchemaMapping.global))
+        }
     }
 
   private def subjectCompatibility[F[_]: Async](

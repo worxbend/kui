@@ -17,7 +17,7 @@ import kui.contracts.ErrorEnvelope
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, ServiceId}
 import kui.observability.Correlation
-import kui.security.rbac.ResourceAccess
+import kui.security.rbac.{Action, Resource, ResourceAccess}
 import kui.security.{Principal, PrincipalCodec, RequestDigest, RequestDigests, SignedPrincipal}
 
 /** Binding a `/internal/v1` endpoint to the code behind it, with the gateway's signature checked first.
@@ -203,6 +203,17 @@ final class SecuredRoutes[F[_]: Async](
       resources: List[ResourceAccess]
   ): F[Either[KuiError, Unit]] =
     guard.authorizeResources(principal, cluster, operation, resources)
+
+  /** Returns the row-level visibility predicate for `(principal, cluster, resource, action)` from this route
+    * set's [[RbacGuard]] (ADR-021).
+    */
+  def visibilityFilter(
+      principal: Principal,
+      cluster: ClusterId,
+      resource: Resource,
+      action: Action
+  ): String => Boolean =
+    guard.visibilityFilter(principal, cluster, resource, action)
 
   private def withBodyGuarded[I, O](endpoint: Endpoint[SignedPrincipal, I, ErrorEnvelope, O, Any])(
       bodyOf: I => Array[Byte]

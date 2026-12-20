@@ -502,4 +502,61 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test("the guard-less overload enforces CONNECT:VIEW visibility from SecuredRoutes's RbacGuard") {
+    import cats.effect.Ref
+    import sttp.client4.impl.cats.implicits.*
+    import sttp.client4.testing.BackendStub
+    import sttp.tapir.server.stub4.TapirStubInterpreter
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.connect")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- ConnectApi.interceptors[IO](kui.observability.Telemetry.noop[IO], rejections, logger)
+      paymentsAsked <- Ref.of[IO, List[(kui.kernel.ConnectorName, ConnectorOperation)]](Nil)
+      paymentsReads <- Ref.of[IO, Int](0)
+      paymentsWorker = new CountingWorker(
+        Right(ConnectorFacts.complete(List(connector()))),
+        paymentsAsked,
+        paymentsReads
+      )
+      analyticsAsked <- Ref.of[IO, List[(kui.kernel.ConnectorName, ConnectorOperation)]](Nil)
+      analyticsReads <- Ref.of[IO, Int](0)
+      analyticsWorker = new CountingWorker(
+        Right(ConnectorFacts.complete(List(analyticsConnector))),
+        analyticsAsked,
+        analyticsReads
+      )
+      sources = new Source(
+        Map((cluster, payments) -> paymentsWorker, (cluster, analytics) -> analyticsWorker),
+        List(payments, analytics)
+      )
+      useCases = ConnectUseCases.make[IO](
+        sources,
+        MutationGuard.make[IO](sources, ConnectorOperationSink.noop[IO], logger)
+      )
+      permissions = RbacGuard.fromPolicy[IO](
+        policy("analytics", Action.ConnectView),
+        id => ClusterFlags(id == readOnly),
+        logger
+      )
+      secured = ConnectApi.Securing[IO](codec, rejections, logger, permissions)
+      // Built through the 2-arg overload without passing `permissions` a second time.
+      routes = ConnectRoutes[IO](useCases, secured)
+      backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      rig = Rig(backend, paymentsWorker, routes, analyticsWorker)
+      response <- get(rig, connectorsPath(cluster), Set(operator))
+      pReads <- paymentsReads.get
+      aReads <- analyticsReads.get
+    } yield {
+      assertEquals(response.code.code, 200, response.body)
+      assertEquals(listedConnects(response), List("analytics"), response.body)
+      assert(!response.body.contains("elastic-sink"), response.body)
+      assertEquals(pReads, 0, "payments worker must not be called when SecuredRoutes's guard hides it")
+      assertEquals(aReads, 1)
+    }
+  }
 }

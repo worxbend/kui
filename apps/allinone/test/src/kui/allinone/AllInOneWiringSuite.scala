@@ -809,4 +809,98 @@ final class AllInOneWiringSuite extends KuiIOSuite {
         }
     }
   }
+
+  test("positional services overload preserves cluster.urlPolicy instead of overwriting from sys.env") {
+    val produceReq = ProduceRequestDto(
+      partition = None,
+      key = None,
+      value = Some("""{"id":1}"""),
+      headers = Nil,
+      keySerde = None,
+      valueSerde = Some(SerdeName.SchemaRegistry.value),
+      count = 1
+    )
+
+    def probeRequest(port: Int): ClusterWriteRequest =
+      ClusterWriteRequest(
+        name = "Positional Probe",
+        readOnly = false,
+        bootstrapServers = s"127.0.0.1:$port",
+        security = ClusterSecurityWrite("PLAINTEXT", None, None, None, None, None, verifyHostname = true),
+        properties = Map.empty,
+        admin = AdminTuningWrite(timeoutMs = 300L, batchSize = 50, parallelism = 2)
+      )
+
+    (loopbackRegistryServer, loopbackTcpListener).tupled.use {
+      case ((registryPort, registryHits), (tcpPort, tcpHits)) =>
+        val clusterWithLoopbackRegistry = unmeasuredCluster.copy(
+          bootstrapServers = BootstrapServers.unsafe("127.0.0.1:1"),
+          admin = AdminTuning.default.copy(requestTimeout = 100.millis, apiTimeout = 200.millis),
+          schemaRegistry = Some(
+            SchemaRegistrySettings(
+              urls = NonEmptyList.one(SafeUrl.unsafe(s"http://127.0.0.1:$registryPort")),
+              auth = RegistryAuthConfig.Anonymous,
+              callTimeout = 1.second
+            )
+          )
+        )
+
+        def runPositional(policy: UrlPolicy): IO[(Boolean, Int, Int)] =
+          FakeStructuredLogger[IO].flatMap { logger =>
+            val hitsBeforeRegistry = registryHits.get()
+            val hitsBeforeTcp = tcpHits.get()
+            val clusterCfg = ClusterServiceConfig.Default.copy(
+              server = ephemeral,
+              clusters = List(clusterWithLoopbackRegistry),
+              urlPolicy = policy
+            )
+            AllInOneWiring
+              .services[IO](
+                cluster = clusterCfg,
+                clusters = List(clusterWithLoopbackRegistry),
+                topics = TopicsConfig.Default,
+                consumers = ConsumersConfig.Default,
+                streaming = StreamingConfig.Default,
+                auth = AuthConfig.Default,
+                rbac = RbacPolicy.Disabled,
+                store = StoreConfig.Default,
+                metrics = MetricsConfig.Default,
+                alerts = AlertsConfig.Default,
+                telemetry = Telemetry.noop[IO],
+                principals = AllInOneFixture.principals,
+                logger = logger
+              )
+              .use { clients =>
+                val clusterClient = clients.get(ClusterApi.Id).getOrElse(fail("missing cluster client"))
+                val messageClient = clients.get(MessageApi.Id).getOrElse(fail("missing message client"))
+                for {
+                  _ <- clusterClient.call(ClusterWriteEndpoints.probe, ("csrf", probeRequest(tcpPort)))(
+                    AllInOneFixture.context
+                  )
+                  _ <- messageClient.call(
+                    MessageMutationEndpoints.produce,
+                    ("csrf", clusterWithLoopbackRegistry.id, TopicName.unsafe("orders"), produceReq)
+                  )(AllInOneFixture.context)
+                  entries <- logger.entries
+                } yield (
+                  entries.exists(_.message == "connectivity probe refused by URL policy"),
+                  tcpHits.get() - hitsBeforeTcp,
+                  registryHits.get() - hitsBeforeRegistry
+                )
+              }
+          }
+
+        for {
+          strictOutcome <- runPositional(UrlPolicy.Strict)
+          devOutcome <- runPositional(UrlPolicy.Dev)
+        } yield {
+          assert(strictOutcome._1, "positional services must preserve cluster.urlPolicy = UrlPolicy.Strict")
+          assertEquals(strictOutcome._2, 0)
+          assertEquals(strictOutcome._3, 0)
+          assert(!devOutcome._1, "positional services must preserve cluster.urlPolicy = UrlPolicy.Dev")
+          assert(devOutcome._2 > 0)
+          assert(devOutcome._3 > 0)
+        }
+    }
+  }
 }

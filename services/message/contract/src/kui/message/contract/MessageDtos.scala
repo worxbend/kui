@@ -115,6 +115,7 @@ object MessageDto {
 
   given Schema[MessageDto] = Schema
     .derived[MessageDto]
+    .modify(_.deserializeErrors)(_.copy(isOptional = false))
     .description("One Kafka record, decoded, with every serde failure that happened while decoding it")
 
   given CanEqual[MessageDto, MessageDto] = CanEqual.derived

@@ -48,11 +48,14 @@ object RetryPolicy {
     */
   def backoff(attempt: Int, base: FiniteDuration, random: Double = math.random()): FiniteDuration = {
     val exponent = math.min(math.max(attempt, 0), MaxDoublings)
-    val ceilingNanos = math.min(
-      (base.toNanos.toDouble * math.pow(2.0, exponent.toDouble)).toLong,
-      MaxBackoff.toNanos
-    )
-    val fraction = math.max(0.0, math.min(1.0, random))
+    val baseNanos = math.max(0L, base.toNanos)
+    val ceilingNanos = math
+      .min(
+        baseNanos.toDouble * math.pow(2.0, exponent.toDouble),
+        MaxBackoff.toNanos.toDouble
+      )
+      .toLong
+    val fraction = if random.isNaN then 0.0 else math.max(0.0, math.min(1.0, random))
 
     FiniteDuration((ceilingNanos.toDouble * fraction).toLong, java.util.concurrent.TimeUnit.NANOSECONDS)
   }

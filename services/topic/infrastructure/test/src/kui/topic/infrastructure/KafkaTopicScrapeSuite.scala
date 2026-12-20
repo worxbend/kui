@@ -1487,6 +1487,32 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
     )
     val conn = multiBrokerConnection(parallelism = 2)
 
+    val wave1Futures =
+      new java.util.concurrent.ConcurrentLinkedQueue[
+        KafkaFutureImpl[java.util.Map[String, LogDirDescription]]
+      ]()
+    val entered = new java.util.concurrent.atomic.AtomicInteger(0)
+    // Hold wave 1's two concurrent describeLogDirs futures until both fibers have borrowed generation 1
+    // from the pool, preventing a fiber scheduling race where broker 1 invalidates generation 1 before
+    // broker 2 even enters pool.run.
+    val pooledClient = multiBrokerClient(
+      topics,
+      _ => {
+        val future = new KafkaFutureImpl[java.util.Map[String, LogDirDescription]]()
+        val _ = wave1Futures.add(future)
+        if entered.incrementAndGet() >= 2 then {
+          Iterator
+            .continually(Option(wave1Futures.poll()))
+            .takeWhile(_.isDefined)
+            .flatten
+            .foreach { pending =>
+              val _ = pending.completeExceptionally(timeout)
+            }
+        }
+        future
+      }
+    )
+
     for {
       pool <- RecordingAdminPool(client)
       logger <- FakeStructuredLogger[IO]
@@ -1498,7 +1524,7 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
         .eval(Ref.of[IO, Int](0))
         .flatMap { created =>
           val factory: AdminClientPool.Factory[IO] =
-            (_, _, _) => Resource.eval(created.update(_ + 1).as(client))
+            (_, _, _) => Resource.eval(created.update(_ + 1).as(pooledClient))
           AdminClientPool.resourceWith[IO](AdminMetrics.noop[IO], factory, Some(logger)).map((_, created))
         }
         .use { case (realPool, created) =>
@@ -1584,6 +1610,28 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(logDirCalls, 8)
       assertEquals(sizes.get("topic-b01"), Some(None))
       (2 to 8).foreach(id => assertEquals(sizes.get(f"topic-b$id%02d"), Some(Some(id.toLong * 100L))))
+    }
+  }
+
+  test("KafkaAdminSupport.awaitOptionalFuture handles absent, completed, and cancelled futures") {
+    val pending = new KafkaFutureImpl[String]()
+    val acquired = new CompletableFuture[Unit]()
+
+    for {
+      missing <- KafkaAdminSupport.awaitOptionalFuture[IO, String](None)
+      present <- KafkaAdminSupport.awaitOptionalFuture[IO, String](Some(KafkaFuture.completedFuture("ok")))
+      fiber <- KafkaAdminSupport
+        .awaitOptionalFuture[IO, String] {
+          val _ = acquired.complete(())
+          Some(pending)
+        }
+        .start
+      _ <- IO.fromCompletableFuture(IO.pure(acquired))
+      _ <- fiber.cancel
+    } yield {
+      assertEquals(missing, None)
+      assertEquals(present, Some("ok"))
+      assert(pending.isCancelled, "cancelling awaitOptionalFuture must cancel the underlying KafkaFuture")
     }
   }
 }

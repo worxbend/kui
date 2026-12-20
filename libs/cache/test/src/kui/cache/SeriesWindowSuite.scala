@@ -264,4 +264,70 @@ final class SeriesWindowSuite extends KuiSuite {
       (if !window.needsEviction(now) then evicted eq window else evicted.size < window.size)
     }
   }
+
+  test("subMillisecondAndJustOverStepPeriodsMatchSpansAndCeilBucketCount") {
+    val start = FakeClock.Epoch
+    val prevBucket = start.plusSeconds(60L)
+    val now = start.plusSeconds(120L)
+    val window = windowFrom(start.minusSeconds(3600L))
+      .record(prevBucket, 11)
+      .record(now, 42)
+
+    List(1.nanosecond, 500.microseconds).foreach { subMilli =>
+      assertEquals(window.spans(subMilli, now), true)
+      assertEquals(window.bucketsOver(subMilli, now), Some(Vector(SeriesBucket(now, Some(42)))))
+      assertEquals(window.valuesOver(subMilli, now), Some(Vector(42)))
+    }
+
+    List(step + 1.nanosecond, step + 500.microseconds).foreach { overStep =>
+      assertEquals(window.spans(overStep, now), true)
+      assertEquals(
+        window.bucketsOver(overStep, now),
+        Some(Vector(SeriesBucket(prevBucket, Some(11)), SeriesBucket(now, Some(42))))
+      )
+      assertEquals(window.valuesOver(overStep, now), Some(Vector(11, 42)))
+    }
+  }
+
+  property("nanosecondResolutionPeriodsNeverReturnEmptyOrOutOfRangeBucketsWhenSpanned") {
+    val cases = for {
+      stepMillis <- Gen.chooseNum(1L, 60_000L)
+      cap <- Gen.chooseNum(1, 20)
+      ageBuckets <- Gen.chooseNum(1, 30)
+      nowMillis <- Gen.chooseNum(stepMillis, stepMillis * ageBuckets.toLong * 2L)
+      subNanos <- Gen.oneOf(
+        Gen.chooseNum(1L, 999_999L),
+        Gen.const(stepMillis * 1_000_000L + 1L),
+        Gen.chooseNum(1L, stepMillis * cap.toLong * 1_000_000L)
+      )
+    } yield (stepMillis, cap, ageBuckets, nowMillis, subNanos)
+
+    Prop.forAll(cases) { case (stepMillis, cap, ageBuckets, nowMillis, periodNanos) =>
+      val start = FakeClock.Epoch
+      val stepDuration = FiniteDuration(stepMillis, MILLISECONDS)
+      val maxAgeDuration = FiniteDuration(stepMillis * ageBuckets.toLong, MILLISECONDS)
+      val now = start.plusMillis(nowMillis)
+      val lastBucket = Instant.ofEpochMilli(Math.floorDiv(now.toEpochMilli, stepMillis) * stepMillis)
+      val window = SeriesWindow
+        .empty[Int](stepDuration, maxAgeDuration, cap, start)
+        .record(lastBucket, 99)
+
+      val period = FiniteDuration(periodNanos, NANOSECONDS)
+      val expectedCount = (((periodNanos - 1L) / (stepMillis * 1_000_000L)) + 1L).toInt
+
+      if window.spans(period, now) then {
+        val buckets = window.bucketsOver(period, now)
+        val values = window.valuesOver(period, now)
+        buckets.exists { vec =>
+          vec.size == expectedCount &&
+          vec.nonEmpty &&
+          vec.size <= cap &&
+          vec.last == SeriesBucket(lastBucket, Some(99)) &&
+          vec.head.start == lastBucket.minusMillis((expectedCount - 1).toLong * stepMillis)
+        } && values == buckets.map(_.flatMap(_.value))
+      } else {
+        window.bucketsOver(period, now).isEmpty && window.valuesOver(period, now).isEmpty
+      }
+    }
+  }
 }

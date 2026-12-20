@@ -599,4 +599,165 @@ final class ConsumerWiringSuite extends CatsEffectSuite {
         )
     }
   }
+
+  test("standalone uses live HttpClusterProfiles when kui.clusterProfiles.url is configured") {
+    import kui.config.{KuiConfig, ProfileClientConfig, SafeUrl, UrlPolicy}
+    import kui.kernel.ClusterId
+    import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+
+    val staticOnly = ClusterConfig(
+      id = ClusterId.unsafe("static-only"),
+      name = "Static Only",
+      bootstrapServers = BootstrapServers.unsafe("broker.invalid:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default
+    )
+    val remoteProfileConfig = ProfileClientConfig(
+      url = SafeUrl.unsafe("http://127.0.0.1:1"),
+      pollInterval = 30.seconds,
+      requestTimeout = 1.second,
+      reconnectBackoff = 5.seconds,
+      maxReconnectBackoff = 30.seconds,
+      startupTimeout = 2.seconds
+    )
+    val config = KuiConfig.Default.copy(
+      clusters = List(staticOnly),
+      topics = KuiConfig.Default.topics.copy(clusterProfiles = Some(remoteProfileConfig))
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      observed <- ConsumerWiring
+        .standalone[IO](
+          config,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          UrlPolicy.Strict
+        )
+        .use { server =>
+          server.capabilities.map(caps => (server.routes.size, caps.clusters.keySet))
+        }
+      entries <- logger.entries
+    } yield {
+      assertEquals(observed._1, ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3)
+      // Live profile path does not fall back to static `kui.clusters[]`.
+      assertEquals(observed._2, Set.empty[ClusterId])
+      assert(
+        entries.exists(_.message.contains("using live cluster profiles")),
+        entries.map(_.message).mkString("\n")
+      )
+    }
+  }
+
+  test("standalone uses gateway.services.cluster.url when kui.clusterProfiles is absent") {
+    import kui.config.{KuiConfig, SafeUrl, UpstreamServiceConfig, UrlPolicy}
+    import kui.kernel.{ClusterId, ServiceId}
+    import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+
+    val staticOnly = ClusterConfig(
+      id = ClusterId.unsafe("static-only"),
+      name = "Static Only",
+      bootstrapServers = BootstrapServers.unsafe("broker.invalid:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default
+    )
+    val clusterService = UpstreamServiceConfig(
+      url = SafeUrl.unsafe("http://127.0.0.1:1"),
+      timeout = UpstreamServiceConfig.DefaultTimeout,
+      maxConcurrent = UpstreamServiceConfig.DefaultMaxConcurrent
+    )
+    val config = KuiConfig.Default.copy(
+      clusters = List(staticOnly),
+      gateway = KuiConfig.Default.gateway.copy(
+        services = Map(ServiceId.unsafe("cluster") -> clusterService)
+      )
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      observed <- ConsumerWiring
+        .standalone[IO](
+          config,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          UrlPolicy.Strict
+        )
+        .use { server =>
+          server.capabilities.map(caps => (server.routes.size, caps.clusters.keySet))
+        }
+      entries <- logger.entries
+    } yield {
+      assertEquals(observed._1, ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3)
+      assertEquals(observed._2, Set.empty[ClusterId])
+      assert(
+        entries.exists(_.message.contains("using live cluster profiles")),
+        entries.map(_.message).mkString("\n")
+      )
+    }
+  }
+
+  test(
+    "standalone falls back to static ConsumerWiring.make when no remote cluster profile URL is configured"
+  ) {
+    import kui.config.{KuiConfig, UrlPolicy}
+    import kui.kernel.ClusterId
+    import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+
+    val staticId = ClusterId.unsafe("static-local")
+    val staticCluster = ClusterConfig(
+      id = staticId,
+      name = "Static Local",
+      bootstrapServers = BootstrapServers.unsafe("broker.invalid:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default
+    )
+    val config = KuiConfig.Default.copy(clusters = List(staticCluster))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      observed <- ConsumerWiring
+        .standalone[IO](
+          config,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger,
+          UrlPolicy.Strict
+        )
+        .use { server =>
+          server.capabilities.map(caps => (server.routes.size, caps.clusters.keySet))
+        }
+      entries <- logger.entries
+    } yield {
+      assertEquals(observed._1, ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3)
+      assertEquals(observed._2, Set(staticId))
+      assert(
+        entries.exists(_.message.contains("falling back to static kui.clusters[]")),
+        entries.map(_.message).mkString("\n")
+      )
+    }
+  }
+
+  test("standalone 4-arg overload resolves UrlPolicy from env and wires cleanly") {
+    import kui.config.KuiConfig
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      routeCount <- ConsumerWiring
+        .standalone[IO](
+          KuiConfig.Default,
+          Telemetry.noop[IO],
+          PrincipalCodec.inProcess[IO],
+          logger
+        )
+        .use(server => IO.pure(server.routes.size))
+    } yield assertEquals(routeCount, ConsumerEndpoints.all.size + ConsumerMutationEndpoints.all.size + 3)
+  }
 }

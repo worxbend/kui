@@ -216,4 +216,50 @@ final class ClientPropertiesSuite extends KuiSuite {
       }
     }
   }
+
+  test(
+    "bare and underscore API keys and inline private keys are classified as Sensitive while file paths stay plain"
+  ) {
+    val secret = "inline-secret-material-canary"
+    val sensitiveKeys = List(
+      "api.key",
+      "apikey",
+      "api_key",
+      " API_KEY ",
+      "confluent.api_key",
+      "vendor_api_key",
+      "vendor_apikey",
+      "private.key",
+      "private_key",
+      "sasl.oauthbearer.assertion.private.key",
+      "producer.override.sasl.oauthbearer.assertion.private.key",
+      "signing_private_key"
+    )
+    val plainPathKeys = List(
+      "sasl.oauthbearer.assertion.private.key.file",
+      "ssl.truststore.location",
+      "ssl.keystore.location",
+      "vendor.private.key.path"
+    )
+
+    sensitiveKeys.foreach { key =>
+      assert(ClientProperties.isSensitiveKey(key), s"expected '$key' to be sensitive")
+      val fromRaw = ClientProperties.fromRaw(Map(key -> secret))
+      val fromMap = ClientProperties.fromMap(Map(key -> PropertyValue.Plain(secret)))
+      List(fromRaw, fromMap).foreach { props =>
+        assertEquals(props.get(key), Some(PropertyValue.Sensitive(Secret(secret))), key)
+        assertEquals(props.redactedValues(key), PropertyValue.RedactedMarker, key)
+        assert(!props.render.contains(secret), props.render)
+        assertEquals(props.unsafeValues(key), secret, key)
+      }
+    }
+
+    plainPathKeys.foreach { key =>
+      assert(!ClientProperties.isSensitiveKey(key), s"expected path property '$key' to stay plain")
+      val pathValue = "/etc/kafka/certs/key.pem"
+      val props = ClientProperties.fromRaw(Map(key -> pathValue))
+      assertEquals(props.get(key), Some(PropertyValue.Plain(pathValue)), key)
+      assertEquals(props.redactedValues(key), pathValue, key)
+    }
+  }
 }

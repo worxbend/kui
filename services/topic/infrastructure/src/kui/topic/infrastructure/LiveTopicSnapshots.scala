@@ -111,7 +111,18 @@ object LiveTopicSnapshots {
                   )
                   .handleError(_ => ())
               )
-              logWarn >> onScrapeTimeout(cluster)
+              val runHook = onScrapeTimeout(cluster).handleErrorWith(err =>
+                logger
+                  .warn(
+                    Map(
+                      "cache" -> Name,
+                      "cluster.id" -> cluster.value,
+                      "error.type" -> err.getClass.getSimpleName
+                    )
+                  )(s"timeout recovery hook failed for cluster '${cluster.value}'")
+                  .handleError(_ => ())
+              )
+              logWarn >> runHook
             }
             SnapshotCell
               .resource[F, TopicSnapshot](Name, cluster, interval, metrics, Some(logger))(

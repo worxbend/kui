@@ -1,6 +1,6 @@
 package kui.message.api
 
-import cats.effect.kernel.{Async, Clock}
+import cats.effect.kernel.{Async, Clock, Sync}
 import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
@@ -8,6 +8,7 @@ import org.typelevel.otel4s.metrics.Counter
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.server.ServerEndpoint
 
+import kui.contracts.sse.SseEventName
 import kui.http.principal.RbacGuard
 import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.browse.PollBudget
@@ -15,7 +16,7 @@ import kui.kernel.error.{DomainError, FieldError, KuiError}
 import kui.message.application.{BrowseEvent, BrowseUseCase}
 import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
 import kui.message.domain.{BrowseLimits, BrowseRequest, FilterRef}
-import kui.observability.{Correlation, Telemetry}
+import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.PrincipalCodec
 
 /** The browse endpoint, bound to the browse use case.
@@ -129,7 +130,7 @@ object MessageRoutes {
               .map { correlationId =>
                 // The logging form, so the correlation id the `error` event carries leads to one log entry
                 // with the cause in it. The cause still never reaches the wire (ADR-034).
-                val source = events(browse, request, budget, correlationId)
+                val source = events(browse, request, budget, correlationId, logger)
 
                 Sse
                   .encode(wrap(Sse.withErrorEvent(source, correlationId, logger, StreamName)))
@@ -145,16 +146,38 @@ object MessageRoutes {
       browse: BrowseUseCase[F],
       request: BrowseRequest,
       budget: PollBudget,
-      correlationId: kui.kernel.CorrelationId
+      correlationId: kui.kernel.CorrelationId,
+      logger: StructuredLogger[F]
   ): Stream[F, SseEvent] =
     browse
       .browse(request, budget)
       .evalMap {
         case BrowseEvent.Failed(error) =>
-          Clock[F].realTimeInstant.map(now => Some(MessageMapping.failed(error, correlationId, now)))
+          logTypedFailure(error, correlationId, logger) *>
+            Clock[F].realTimeInstant.map(now => Some(MessageMapping.failed(error, correlationId, now)))
         case other => MessageMapping.event(other).pure[F]
       }
       .unNone
+
+  private def logTypedFailure[F[_]: Async](
+      error: KuiError,
+      correlationId: kui.kernel.CorrelationId,
+      logger: StructuredLogger[F]
+  ): F[Unit] = {
+    val context = Map(
+      "error.code" -> error.code.wire,
+      ContextKeys.CorrelationId -> correlationId.value,
+      MetricNames.Attr.Stream -> StreamName
+    )
+    val message =
+      s"the $StreamName stream failed with ${error.code.wire} and was ended with an ${SseEventName.Error} event"
+    Sync[F]
+      .defer {
+        if error.code.httpStatus >= 500 then logger.error(context)(message)
+        else logger.warn(context)(message)
+      }
+      .handleError(_ => ())
+  }
 
   /** The query parameters, validated by the domain.
     *
@@ -184,7 +207,27 @@ object MessageRoutes {
           .asLeft[BrowseRequest]
           .pure[F]
       case Some(cursor) =>
-        browse.resume(params.cluster, params.topic, cursor, params.stringFilter, limits, params.filterSource)
+        filterOf(params) match {
+          case Left(error) => error.asLeft[BrowseRequest].pure[F]
+          case Right(requestedFilter) =>
+            browse
+              .resume(params.cluster, params.topic, cursor, params.stringFilter, limits, params.filterSource)
+              .map {
+                case Left(error) => Left(error)
+                case Right(resumed) =>
+                  requestedFilter match {
+                    case Some(requested) if !resumed.filter.exists(_.id == requested.id) =>
+                      Left(
+                        DomainError.InvariantViolation(
+                          "filterId does not match the filter bound to this cursor; start a new browse " +
+                            "instead of changing the filter mid-pagination",
+                          List(FieldError.of(MessageEndpoints.FilterIdParam, "matching the cursor's filter"))
+                        )
+                      )
+                    case _ => Right(resumed)
+                  }
+              }
+        }
     }
 
   private def requestOf(
@@ -193,25 +236,43 @@ object MessageRoutes {
   ): Either[KuiError, BrowseRequest] =
     for {
       filter <- filterOf(params)
-      request <- BrowseRequest.of(
-        cluster = params.cluster,
-        topic = params.topic,
-        // No seek given means "the newest records", which is what a person opening a topic wants to see
-        // first. It is decided here rather than in the codec so that the choice is visible to a reader of
-        // the endpoint instead of buried in a parser.
-        seek = params.seek.getOrElse(kui.kernel.browse.SeekMode.Latest),
-        direction = params.direction,
-        partitions = params.partitions.map(_.toSortedSet.toSet),
-        limit = params.limit,
-        isolation = params.isolation,
-        keySerde = params.keySerde,
-        valueSerde = params.valueSerde,
-        stringFilter = params.stringFilter,
-        filter = filter,
-        live = params.live.getOrElse(false),
-        limits = limits
-      )
+      request <- BrowseRequest
+        .of(
+          cluster = params.cluster,
+          topic = params.topic,
+          // No seek given means "the newest records", which is what a person opening a topic wants to see
+          // first. It is decided here rather than in the codec so that the choice is visible to a reader of
+          // the endpoint instead of buried in a parser.
+          seek = params.seek.getOrElse(kui.kernel.browse.SeekMode.Latest),
+          direction = params.direction,
+          partitions = params.partitions.map(_.toSortedSet.toSet),
+          limit = params.limit,
+          isolation = params.isolation,
+          keySerde = params.keySerde,
+          valueSerde = params.valueSerde,
+          stringFilter = params.stringFilter,
+          filter = filter,
+          live = params.live.getOrElse(false),
+          limits = limits
+        )
+        .leftMap(normalizeWireFields)
     } yield request
+
+  private[api] def normalizeWireFields(error: KuiError): KuiError =
+    error match {
+      case DomainError.InvariantViolation(rule, fields) =>
+        DomainError.InvariantViolation(
+          rule,
+          fields.map {
+            case FieldError(Some("seek"), restrictions) =>
+              FieldError(Some(MessageEndpoints.SeekParam), restrictions)
+            case FieldError(Some("partitions"), restrictions) =>
+              FieldError(Some(MessageEndpoints.PartitionParam), restrictions)
+            case other => other
+          }
+        )
+      case other => other
+    }
 
   /** The smart filter this browse names, if it names one.
     *

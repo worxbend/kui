@@ -2136,7 +2136,7 @@ export interface components {
          * @description One Kafka record, decoded, with every serde failure that happened while decoding it
          */
         readonly MessageDto: {
-            readonly deserializeErrors?: readonly components["schemas"]["DecodeErrorDto"][];
+            readonly deserializeErrors: readonly components["schemas"]["DecodeErrorDto"][];
             readonly headers: components["schemas"]["Map_String"];
             /** Format: int32 */
             readonly headersSize: number;
@@ -2295,6 +2295,11 @@ export interface components {
         /** PasswordChangeRequired */
         readonly PasswordChangeRequired: {
             readonly challenge: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "password_change_required";
         };
         /** PermissionDto */
         readonly PermissionDto: {
@@ -2392,7 +2397,7 @@ export interface components {
          * @description Where every record this request wrote landed
          */
         readonly ProduceResultDto: {
-            readonly records?: readonly components["schemas"]["ProducedRecordDto"][];
+            readonly records: readonly components["schemas"]["ProducedRecordDto"][];
         };
         /**
          * PropertyValue
@@ -2497,7 +2502,7 @@ export interface components {
          */
         readonly PurgeResultDto: {
             readonly failed?: readonly components["schemas"]["PurgeFailureDto"][];
-            readonly purged?: readonly components["schemas"]["PurgedPartitionDto"][];
+            readonly purged: readonly components["schemas"]["PurgedPartitionDto"][];
         };
         /**
          * PurgeWarningDto
@@ -2628,7 +2633,7 @@ export interface components {
          * @description Copy offset ranges into another topic, byte for byte
          */
         readonly ResendRequestDto: {
-            readonly ranges?: readonly components["schemas"]["OffsetRangeDto"][];
+            readonly ranges: readonly components["schemas"]["OffsetRangeDto"][];
             /** @description a Kafka topic name: 1-249 characters from [a-zA-Z0-9._-], not '.' or '..' */
             readonly toTopic: string;
         };
@@ -2788,6 +2793,11 @@ export interface components {
         /** SignedIn */
         readonly SignedIn: {
             readonly principal: components["schemas"]["IdentityPrincipalDto"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            readonly status: "signed_in";
         };
         /** Ssl */
         readonly Ssl: {
@@ -3032,8 +3042,10 @@ export interface components {
          */
         readonly TrackMatchDto: {
             readonly header?: string;
-            readonly operator: string;
-            readonly source: string;
+            /** @enum {string} */
+            readonly operator: "equals" | "contains" | "matches";
+            /** @enum {string} */
+            readonly source: "value" | "key" | "header";
             readonly value: string;
         };
         /**
@@ -3048,14 +3060,14 @@ export interface components {
             readonly match: components["schemas"]["TrackMatchDto"];
             /** @description RFC 3339 timestamp in UTC */
             readonly to: string;
-            readonly topics?: readonly string[];
+            readonly topics: readonly string[];
         };
         /**
          * TrackResultDto
          * @description What a track found, how much it read, and whether it stopped early
          */
         readonly TrackResultDto: {
-            readonly hits?: readonly components["schemas"]["TrackHitDto"][];
+            readonly hits: readonly components["schemas"]["TrackHitDto"][];
             /** Format: int64 */
             readonly matched: number;
             /** Format: int64 */

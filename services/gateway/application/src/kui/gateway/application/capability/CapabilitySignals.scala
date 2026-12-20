@@ -1,5 +1,7 @@
 package kui.gateway.application.capability
 
+import java.time.Instant
+
 import cats.effect.kernel.{Async, Clock, Ref}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
@@ -73,35 +75,56 @@ final class CapabilitySignals[F[_]: Async] private (
   private def updateKeys(
       select: Map[CapabilityKey, CapabilityInputs] => List[CapabilityKey]
   )(observe: CapabilityInputs => CapabilityInputs): F[Unit] =
+    updateBatch((current, _) => select(current).map(key => key -> observe))
+
+  /** Atomically applies heterogeneous per-key updates under a single lock acquisition, a single
+    * `store.modify`, and a single `Clock.realTimeInstant` read, refolding and reporting each updated key
+    * through O(1) `registry.state(key)` lookups instead of cloning the full registry snapshot.
+    */
+  private[capability] def updateBatch(
+      plan: (
+          Map[CapabilityKey, CapabilityInputs],
+          Instant
+      ) => List[(CapabilityKey, CapabilityInputs => CapabilityInputs)]
+  ): F[Unit] =
     lock.permit.surround {
       Async[F].uncancelable { _ =>
         for {
-          updated <- store.modify { current =>
-            val targets = select(current)
-            val next = targets.foldLeft(current) { (acc, key) =>
-              val base = acc.getOrElse(key, initialInputs(acc, key))
-              acc.updated(key, observe(base))
-            }
-            (next, (targets, next))
-          }
           now <- Clock[F].realTimeInstant
-          snapshot <- registry.snapshot
+          updated <- store.modify { current =>
+            val updates = plan(current, now)
+            val targets = List.newBuilder[CapabilityKey]
+            var next = current
+            var remaining = updates
+            while remaining.nonEmpty do {
+              val entry = remaining.head
+              val key = entry._1
+              val observe = entry._2
+              val base = next.getOrElse(key, initialInputs(next, key))
+              next = next.updated(key, observe(base))
+              targets += key
+              remaining = remaining.tail
+            }
+            (next, (targets.result(), next))
+          }
           _ <- updated._1.traverse_ { key =>
             val current = updated._2.getOrElse(key, CapabilityInputs.unknown)
-            val folded = CapabilityFold.fold(
-              snapshot.get(key),
-              current,
-              now,
-              config.degradedP95Threshold
-            )
-            // The name travels with the state because the registry is where the browser reads both. A
-            // cluster key's name is the display name the owning service reported for it; a service-wide key
-            // has none.
-            registry.report(
-              key,
-              folded,
-              current.serviceReport.flatMap(_.name)
-            )
+            registry.state(key).flatMap { previous =>
+              val folded = CapabilityFold.fold(
+                Some(previous),
+                current,
+                now,
+                config.degradedP95Threshold
+              )
+              // The name travels with the state because the registry is where the browser reads both. A
+              // cluster key's name is the display name the owning service reported for it; a service-wide key
+              // has none.
+              registry.report(
+                key,
+                folded,
+                current.serviceReport.flatMap(_.name)
+              )
+            }
           }
         } yield ()
       }
@@ -134,18 +157,16 @@ final class CapabilitySignals[F[_]: Async] private (
   def reportTransportFailure(service: ServiceId, error: KuiError): F[Unit] =
     error match {
       case infrastructure: InfrastructureError =>
-        Clock[F].realTimeInstant.flatMap { now =>
-          updateServiceScope(service)(
-            _.copy(readiness =
-              Some(
-                ReadinessSignal.NotReady(
-                  CapabilitySignals.reasonOf(infrastructure),
-                  infrastructure.message,
-                  now
-                )
-              )
-            )
-          )
+        val reason = CapabilitySignals.reasonOf(infrastructure)
+        updateBatch { (current, now) =>
+          val observe: CapabilityInputs => CapabilityInputs =
+            _.copy(readiness = Some(ReadinessSignal.NotReady(reason, infrastructure.message, now)))
+          val serviceKey = CapabilityKey(service, None)
+          val clusterKeys = current.keySet
+            .filter(key => key.service == service && key.cluster.isDefined)
+            .toList
+            .sortBy(_.cluster.map(_.value).getOrElse(""))
+          (serviceKey :: clusterKeys).map(key => key -> observe)
         }
       case _ => Async[F].unit
     }
@@ -204,6 +225,8 @@ object CapabilitySignals {
       // service that is missing from the snapshot and one that is present but not yet checked look
       // identical to a browser, and the second is the truth: the gateway knows about it and has not
       // asked it anything yet.
-      _ <- services.traverse_(service => signals.updateService(service)(identity))
+      _ <- signals.updateBatch { (_, _) =>
+        services.map(service => CapabilityKey(service, None) -> identity[CapabilityInputs])
+      }
     } yield signals
 }

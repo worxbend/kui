@@ -202,4 +202,42 @@ final class PrecedenceSuite extends KuiSuite {
       portOf(result) == expected
     }
   }
+
+  test("all-digit gateway service ids load from YAML and respect file, env, and CLI precedence") {
+    val file = ConfigFixtures.yaml(
+      """kui:
+        |  gateway:
+        |    services:
+        |      "0":
+        |        url: "http://file-svc-0:8081"
+        |        maxConcurrent: 12
+        |      "101":
+        |        url: "http://file-svc-101:8082"
+        |""".stripMargin
+    )
+
+    val service0 = kui.kernel.ServiceId.unsafe("0")
+    val service101 = kui.kernel.ServiceId.unsafe("101")
+
+    val fromFile = load(files = List(file)).fold(errors => fail(errors.render), identity)
+    assertEquals(fromFile.gateway.services.keySet, Set(service0, service101))
+    assertEquals(fromFile.gateway.services(service0).url.value, "http://file-svc-0:8081")
+    assertEquals(fromFile.gateway.services(service0).maxConcurrent.value, 12)
+    assertEquals(fromFile.gateway.services(service101).url.value, "http://file-svc-101:8082")
+
+    val fromEnv = load(
+      env = Map("KUI_GATEWAY_SERVICES_0_URL" -> "http://env-svc-0:8081"),
+      files = List(file)
+    ).fold(errors => fail(errors.render), identity)
+    assertEquals(fromEnv.gateway.services(service0).url.value, "http://env-svc-0:8081")
+    assertEquals(fromEnv.gateway.services(service0).maxConcurrent.value, 12)
+
+    val fromCli = load(
+      args = List("--kui.gateway.services.0.url=http://cli-svc-0:8081"),
+      env = Map("KUI_GATEWAY_SERVICES_0_URL" -> "http://env-svc-0:8081"),
+      files = List(file)
+    ).fold(errors => fail(errors.render), identity)
+    assertEquals(fromCli.gateway.services(service0).url.value, "http://cli-svc-0:8081")
+    assertEquals(fromCli.gateway.services(service101).url.value, "http://file-svc-101:8082")
+  }
 }

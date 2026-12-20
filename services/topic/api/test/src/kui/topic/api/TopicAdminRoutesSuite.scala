@@ -464,6 +464,10 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
     val ctrlKeyCreate = CreateTopicRequest(orders, None, None, Map("bad\nkey" -> "v"))
     val duplicateTooManyRemove =
       UpdateTopicConfigRequest(Map.empty, List.fill(TopicConfigChange.MaxConfigEntries + 1)("retention.ms"))
+    val combinedSetAndDuplicateRemove = UpdateTopicConfigRequest(
+      (1 to 200).map(i => s"set.$i" -> "v").toMap,
+      List.fill(3)((1 to 50).map(i => s"rem.$i").toList).flatten
+    )
     val tooLongValueConfig = UpdateTopicConfigRequest(
       Map("retention.ms" -> ("v" * (TopicConfigChange.MaxConfigValueLength + 1))),
       Nil
@@ -481,13 +485,22 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
           tRemoveMany <- bodyToken(configPath, "PATCH", duplicateTooManyRemove)
           rRemoveMany <- sendJson(backend, Method.PATCH, configPath, duplicateTooManyRemove, tRemoveMany)
 
+          tCombinedMany <- bodyToken(configPath, "PATCH", combinedSetAndDuplicateRemove)
+          rCombinedMany <- sendJson(
+            backend,
+            Method.PATCH,
+            configPath,
+            combinedSetAndDuplicateRemove,
+            tCombinedMany
+          )
+
           tLongVal <- bodyToken(configPath, "PATCH", tooLongValueConfig)
           rLongVal <- sendJson(backend, Method.PATCH, configPath, tooLongValueConfig, tLongVal)
 
           invocations <- calls.get
         } yield {
           assertEquals(invocations, 0, "oversized config payloads must never reach TopicAdminUseCase")
-          List(rCreateMany, rCreateCtrl, rRemoveMany, rLongVal).foreach { resp =>
+          List(rCreateMany, rCreateCtrl, rRemoveMany, rCombinedMany, rLongVal).foreach { resp =>
             assertEquals(resp.code, StatusCode.BadRequest, resp.body.toString)
             val env = decodeBody[ErrorEnvelope](resp)
             assertEquals(env.code, ErrorCode.Validation.wire)

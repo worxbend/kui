@@ -195,4 +195,20 @@ final class SectionSuite extends FunSuite {
   test("a status a newer gateway invented is a decode failure, not a silent empty section") {
     assert(decode[Section[List[String]]]("""{"status":"partial"}""").isLeft)
   }
+
+  test("invalid section status decoding failures bound oversized values and escape control characters") {
+    val oversized = "s" * 4096
+    io.circe.Json.obj("status" -> oversized.asJson).as[Section[List[String]]] match {
+      case Left(failure) =>
+        assertEquals(failure.message, s"'${"s" * 128}... (4096 chars)' is not a section status")
+      case other => fail(s"expected DecodingFailure for oversized section status, got $other")
+    }
+
+    val withControls = "bad\r\n\u001bstatus"
+    io.circe.Json.obj("status" -> withControls.asJson).as[Section[List[String]]] match {
+      case Left(failure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001bstatus' is not a section status")
+      case other => fail(s"expected DecodingFailure for control-char section status, got $other")
+    }
+  }
 }

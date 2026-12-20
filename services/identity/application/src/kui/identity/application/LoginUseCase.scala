@@ -90,11 +90,13 @@ final class LoginUseCase[F[_]: Sync](
             .asLeft[LoginResult]
         )
     else
-      for {
-        now <- Clock[F].realTimeInstant
-        outcome <- attempt(credentials, now)
-        result <- record(credentials.username, outcome, now)
-      } yield result
+      Sync[F].uncancelable { poll =>
+        for {
+          now <- Clock[F].realTimeInstant
+          outcome <- poll(attempt(credentials, now))
+          result <- record(credentials.username, outcome, now)
+        } yield result
+      }
 
   // -----------------------------------------------------------------------------------------------
 
@@ -125,10 +127,13 @@ final class LoginUseCase[F[_]: Sync](
       }
 
   private def rejected(username: String, reason: RejectionReason): F[LoginOutcome] =
-    logger
-      .info(Map("auth.subject" -> username, "auth.reason" -> reason.label))(
-        "a sign-in was refused"
+    Sync[F]
+      .defer(
+        logger.info(Map("auth.subject" -> username, "auth.reason" -> reason.label))(
+          "a sign-in was refused"
+        )
       )
+      .handleError(_ => ())
       .as(LoginOutcome.Rejected)
 
   /** Writes the audit record and turns the outcome into what the caller gets.
@@ -144,8 +149,9 @@ final class LoginUseCase[F[_]: Sync](
     outcome match {
       case LoginOutcome.Authenticated(identity) =>
         val principal = principalFor(identity)
-        audit
-          .record(
+        AuthAuditing
+          .recordBestEffort(
+            audit,
             AuthenticationRecord.succeeded(
               now,
               AuthenticationEvent.Login,
@@ -156,8 +162,9 @@ final class LoginUseCase[F[_]: Sync](
           .as(LoginResult.SignedIn(principal).asRight[KuiError])
 
       case LoginOutcome.PasswordChangeRequired(name, challenge) =>
-        audit
-          .record(
+        AuthAuditing
+          .recordBestEffort(
+            audit,
             AuthenticationRecord(
               now,
               AuthenticationEvent.Login,
@@ -170,8 +177,8 @@ final class LoginUseCase[F[_]: Sync](
           .as(LoginResult.MustChangePassword(challenge).asRight[KuiError])
 
       case LoginOutcome.Rejected =>
-        audit
-          .record(AuthenticationRecord.refused(now, AuthenticationEvent.Login, username))
+        AuthAuditing
+          .recordBestEffort(audit, AuthenticationRecord.refused(now, AuthenticationEvent.Login, username))
           .as(LoginUseCase.Refusal.asLeft[LoginResult])
     }
 

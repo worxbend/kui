@@ -207,7 +207,13 @@ object SchemaEndpoints {
       )
       .tag("schema")
 
-  /** The registry-wide compatibility level. */
+  /** The registry-wide compatibility level.
+    *
+    * Declared cluster-scoped at the contract boundary (matching [[subjects]]) so any principal with schema
+    * visibility or global-compatibility privileges passes the gateway check, while
+    * `SchemaRoutes.globalCompatibility` enforces `Resource.Schema` read authorization (`SCHEMA:VIEW` on any
+    * subject pattern or `SCHEMA:MODIFY_GLOBAL_COMPATIBILITY`).
+    */
   val globalCompatibility: Endpoint[SignedPrincipal, ClusterId, ErrorEnvelope, CompatibilityDto, Any] =
     KuiEndpoint.internal.get
       .in(clustersBase / clusterIdPath / SchemasSegment / CompatibilitySegment)

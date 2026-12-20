@@ -751,4 +751,38 @@ final class MetricsAndAlertsConfigSuite extends KuiSuite {
 
     assertEquals(found.map(_.key), List("kui.metrics.sources.local.url"))
   }
+
+  test("all-digit cluster ids under metrics sources load from YAML and follow normal precedence") {
+    val yaml =
+      """kui:
+        |  metrics:
+        |    sources:
+        |      "101":
+        |        url: "http://broker-101:9404/metrics"
+        |        callTimeout: 6s
+        |      "0":
+        |        url: "http://broker-0:9404/metrics"
+        |""".stripMargin
+
+    val fromFile = loaded(yaml)
+    val cluster101 = kui.kernel.ClusterId.unsafe("101")
+    val cluster0 = kui.kernel.ClusterId.unsafe("0")
+
+    assertEquals(fromFile.metrics.sources.keySet, Set(cluster101, cluster0))
+    assertEquals(fromFile.metrics.sources(cluster101).url.value, "http://broker-101:9404/metrics")
+    assertEquals(fromFile.metrics.sources(cluster101).callTimeout, 6.seconds)
+    assertEquals(fromFile.metrics.sources(cluster0).url.value, "http://broker-0:9404/metrics")
+
+    val fromEnv = loaded(yaml, env = Map("KUI_METRICS_SOURCES_101_URL" -> "http://env-101:9404/metrics"))
+    assertEquals(fromEnv.metrics.sources(cluster101).url.value, "http://env-101:9404/metrics")
+    assertEquals(fromEnv.metrics.sources(cluster101).callTimeout, 6.seconds)
+
+    val fromCli = load(
+      yaml,
+      env = Map("KUI_METRICS_SOURCES_101_URL" -> "http://env-101:9404/metrics"),
+      args = List("--kui.metrics.sources.101.url=http://cli-101:9404/metrics")
+    ).fold(errors => fail(errors.render), identity)
+    assertEquals(fromCli.metrics.sources(cluster101).url.value, "http://cli-101:9404/metrics")
+    assertEquals(fromCli.metrics.sources(cluster0).url.value, "http://broker-0:9404/metrics")
+  }
 }

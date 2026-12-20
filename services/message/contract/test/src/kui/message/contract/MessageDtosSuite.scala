@@ -6,7 +6,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
 import munit.FunSuite
-import sttp.tapir.{Schema, SchemaType}
+import sttp.tapir.{Schema, SchemaType, Validator}
 
 import kui.contracts.message.{DecodeErrorDto, DecodedPayloadDto, HeaderDto}
 import kui.kernel.{Offset, PartitionId, TopicName}
@@ -359,5 +359,94 @@ final class MessageDtosSuite extends FunSuite {
     )
     assertEquals(failure, failure.copy())
     assertEquals(rangeFailure, rangeFailure.copy())
+  }
+
+  test("tapirSchemasMarkCirceRequiredArrayFieldsAsRequiredAndPreserveOptionalLists") {
+    def fieldOf[A](name: String)(using schema: Schema[A]): SchemaType.SProductField[A] =
+      schema.schemaType match {
+        case product: SchemaType.SProduct[A] =>
+          product.fields
+            .find(_.name.encodedName == name)
+            .getOrElse(fail(s"schema is missing field '$name'"))
+        case other => fail(s"expected product schema, got $other")
+      }
+
+    def assertRequired[A](name: String)(using Schema[A]): Unit =
+      assertEquals(fieldOf[A](name).schema.isOptional, false, s"field '$name' must be required in Schema")
+
+    def assertOptional[A](name: String)(using Schema[A]): Unit =
+      assertEquals(fieldOf[A](name).schema.isOptional, true, s"field '$name' must be optional in Schema")
+
+    assertRequired[MessageDto]("deserializeErrors")
+    assertRequired[MessageDto]("headers")
+    assertRequired[ResendRequestDto]("ranges")
+    assertRequired[TrackQueryDto]("topics")
+    assertRequired[ProduceResultDto]("records")
+    assertRequired[TrackResultDto]("hits")
+    assertRequired[PurgeResultDto]("purged")
+    assertOptional[PurgeResultDto]("failed")
+
+    // Runtime Circe decoders enforce the exact same requiredness on every one of these fields.
+    val resendDto = ResendRequestDto(
+      TopicName.unsafe("orders-replay"),
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(0L), Offset.unsafe(10L)))
+    )
+    val trackResultDto = TrackResultDto(
+      hits = List(TrackHitDto(TopicName.unsafe("orders"), cleanRecord)),
+      scanned = 1L,
+      matched = 1L,
+      truncated = false
+    )
+
+    assert(cleanRecord.asJson.mapObject(_.remove("deserializeErrors")).as[MessageDto].isLeft)
+    assert(resendDto.asJson.mapObject(_.remove("ranges")).as[ResendRequestDto].isLeft)
+    assert(track.asJson.mapObject(_.remove("topics")).as[TrackQueryDto].isLeft)
+    assert(produced.asJson.mapObject(_.remove("records")).as[ProduceResultDto].isLeft)
+    assert(trackResultDto.asJson.mapObject(_.remove("hits")).as[TrackResultDto].isLeft)
+    assert(purged.asJson.mapObject(_.remove("purged")).as[PurgeResultDto].isLeft)
+    assertEquals(
+      purged.asJson.mapObject(_.remove("failed")).as[PurgeResultDto],
+      Right(purged.copy(failed = Nil))
+    )
+  }
+
+  test("trackMatchSchemaDeclaresClosedVocabularyEnumValidatorsMatchingCirce") {
+    def extractEnumValues(validator: Validator[?]): List[String] =
+      validator match {
+        case enumValidator: Validator.Enumeration[?] => enumValidator.possibleValues.map(_.toString)
+        case all: Validator.All[?] => all.validators.toList.flatMap(extractEnumValues)
+        case _ => Nil
+      }
+
+    def enumValues(fieldName: String): List[String] =
+      summon[Schema[TrackMatchDto]].schemaType match {
+        case product: SchemaType.SProduct[TrackMatchDto] =>
+          val field = product.fields
+            .find(_.name.encodedName == fieldName)
+            .getOrElse(fail(s"TrackMatchDto schema missing '$fieldName'"))
+          extractEnumValues(field.schema.validator)
+        case other => fail(s"expected product schema, got $other")
+      }
+
+    assertEquals(enumValues("source"), TrackMatchDto.Source.all)
+    assertEquals(enumValues("operator"), TrackMatchDto.Operator.all)
+
+    val schema = summon[Schema[TrackMatchDto]]
+    assertEquals(
+      schema.applyValidation(
+        TrackMatchDto(TrackMatchDto.Source.Value, None, TrackMatchDto.Operator.Contains, "ok")
+      ),
+      Nil
+    )
+    assert(
+      schema
+        .applyValidation(TrackMatchDto("partition", None, TrackMatchDto.Operator.Equals, "x"))
+        .nonEmpty
+    )
+    assert(
+      schema
+        .applyValidation(TrackMatchDto(TrackMatchDto.Source.Value, None, "startsWith", "x"))
+        .nonEmpty
+    )
   }
 }

@@ -6,11 +6,11 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.Subject
-import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{Subject, UserName}
 import kui.schema.domain.*
-import kui.security.Principal
 import kui.security.audit.{AuditSink, MutationAuditPolicy, MutationOutcome, MutationRecord}
+import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
@@ -245,5 +245,66 @@ final class SchemaRegistrationAuditSuite extends KuiIOSuite {
       Nil,
       "pre-dispatch cancellation must never record Unknown claiming the registry may have applied the write"
     )
+  }
+
+  test("operational logs omit upstream rejection messages and sanitize subjects and principals") {
+    val schemaSecretCanary = "SENSITIVE_SCHEMA_FIELD_CANARY"
+    val rejection = ApplicationError.Invalid(
+      s"incompatible schema quoting $schemaSecretCanary\r\nforged-line\u001b[31m",
+      Nil
+    )
+    val nastySubject = Subject.unsafe("orders\r\nforged\u001b[31m\u2028value")
+    val nastyPrincipal =
+      Principal(UserName.unsafe("alice\nforged\u001b[2J\u2029"), Set.empty, PrincipalKind.Session)
+
+    for {
+      base <- SchemaRig.registry()
+      records <- Ref.of[IO, List[MutationRecord]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      port = new SchemaRegistryPort[IO] {
+        export base.{
+          subjects,
+          summary,
+          versions,
+          schema,
+          globalCompatibility,
+          subjectCompatibility,
+          setGlobalCompatibility,
+          setSubjectCompatibility,
+          checkCompatibility
+        }
+        def register(subject: Subject, proposed: ProposedSchema) =
+          IO.pure(Left(rejection))
+      }
+      registries = new FakeRegistries(SchemaRig.profiles, Map(SchemaRig.WithRegistry -> port))
+      useCase = RegisterSchemaUseCase.make[IO](registries, new RecordingAudit(records), logger)
+      result <- useCase.register(nastyPrincipal, SchemaRig.WithRegistry, nastySubject, proposed)
+      readOnlyRes <- useCase.register(nastyPrincipal, SchemaRig.ReadOnly, nastySubject, proposed)
+      entries <- logger.entries
+      written <- records.get
+    } yield {
+      assertEquals(result, Left(rejection))
+      assertEquals(readOnlyRes.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assert(entries.nonEmpty)
+      entries.foreach { entry =>
+        assert(!entry.message.contains(schemaSecretCanary), entry.message)
+        assert(!entry.message.contains('\n') && !entry.message.contains('\r'), entry.message)
+        assert(!entry.message.contains('\u001b') && !entry.message.contains('\u2028'), entry.message)
+        entry.context.values.foreach { value =>
+          assert(!value.contains('\n') && !value.contains('\r'), value)
+          assert(!value.contains('\u001b') && !value.contains('\u2028') && !value.contains('\u2029'), value)
+        }
+      }
+      assert(
+        entries.exists(e =>
+          e.level == "warn" && e.message == s"the registration was refused: ${ErrorCode.Validation.wire}"
+        ),
+        clue = entries.map(_.message)
+      )
+      // Audit record preserves the exact MutationRecord contract with CodeOnly detail.
+      assertEquals(written.head.detail.get("reason"), Some(ErrorCode.Validation.wire))
+      assertEquals(written.head.resource, nastySubject.value)
+      assertEquals(written.head.principal, nastyPrincipal)
+    }
   }
 }

@@ -1040,6 +1040,118 @@ final class MetricsWiringSuite extends KuiIOSuite {
       assert(elapsed < 1500.millis, s"OAuth token call took $elapsed instead of honoring 350ms callTimeout")
     }
   }
+
+  test("MetricsWiring.collectors authenticates exposition scrapes and loads per-source TLS material") {
+    val tokenCanary = "exporter-bearer-canary"
+    val authObserved = new ConcurrentLinkedQueue[Option[String]]()
+
+    val authExporter: Resource[IO, SafeUrl] =
+      Resource
+        .make(
+          IO.blocking {
+            val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            val executor = Executors.newCachedThreadPool()
+            server.setExecutor(executor)
+            server.createContext(
+              "/",
+              (exchange: HttpExchange) =>
+                try {
+                  val header = Option(exchange.getRequestHeaders.getFirst("Authorization"))
+                  val _ = authObserved.add(header)
+                  if header.contains(s"Bearer $tokenCanary") then {
+                    val bytes = exposition(31337.0).getBytes(StandardCharsets.UTF_8)
+                    exchange.getResponseHeaders.add("Content-Type", "text/plain; version=0.0.4")
+                    exchange.sendResponseHeaders(200, bytes.length.toLong)
+                    exchange.getResponseBody.write(bytes)
+                  } else {
+                    exchange.sendResponseHeaders(401, -1L)
+                  }
+                } finally exchange.close()
+            )
+            server.start()
+            (server, executor)
+          }
+        )((server, executor) =>
+          IO.blocking {
+            server.stop(0)
+            val _ = executor.shutdownNow()
+          }
+        )
+        .map((server, _) => SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/metrics"))
+
+    val authCheck = authExporter.use { exporterUrl =>
+      val settings = MetricsSourceSettings(
+        url = exporterUrl,
+        kind = MetricsSourceKind.Prometheus,
+        callTimeout = 2.seconds,
+        auth = UpstreamAuthConfig.Bearer(Secret(tokenCanary))
+      )
+      val metrics = MetricsConfig(
+        scrapeInterval = 100.millis,
+        retention = 24.hours,
+        maxSamplesPerSeries = 5000,
+        sources = Map(quickstart -> settings)
+      )
+
+      for {
+        log <- FakeStructuredLogger[IO]
+        rates <- wiring(metrics, UrlPolicy.Dev, log).use(server =>
+          untilNonEmpty(throughputOf(server, quickstart).map(measuredRates), within = 10.seconds)
+        )
+      } yield {
+        assertEquals(rates.distinct, List(31337.0))
+        assert(authObserved.asScala.exists(_.contains(s"Bearer $tokenCanary")), authObserved.asScala.toList)
+      }
+    }
+
+    val tlsCheck = FakeStructuredLogger[IO].flatMap { log =>
+      val invalidTls = HttpTlsConfig(
+        truststore = Some(
+          HttpTrustStore(
+            material = HttpStoreMaterial.Location("/nonexistent/kui-test-truststore.jks"),
+            password = Secret("changeit"),
+            format = HttpStoreFormat.Jks
+          )
+        ),
+        keystore = None
+      )
+      val metrics = MetricsConfig(
+        scrapeInterval = 100.millis,
+        retention = 24.hours,
+        maxSamplesPerSeries = 5000,
+        sources = Map(
+          quickstart -> MetricsSourceSettings(
+            url = SafeUrl.unsafe("https://127.0.0.1:1/metrics"),
+            kind = MetricsSourceKind.Prometheus,
+            callTimeout = 2.seconds,
+            tls = invalidTls
+          )
+        )
+      )
+      Resource
+        .eval(MeterProvider.noop[IO].get("kui.metrics"))
+        .flatMap(meter =>
+          MetricsWiring.collectors[IO](
+            List(cluster(quickstart)),
+            metrics,
+            UrlPolicy.Dev,
+            Telemetry.noop[IO],
+            meter,
+            log
+          )
+        )
+        .use(_ => IO.unit)
+        .attempt
+        .map(outcome =>
+          assert(
+            outcome.isLeft,
+            "collectorFor must load settings.tls instead of silently discarding it for HttpTlsConfig.Default"
+          )
+        )
+    }
+
+    authCheck *> tlsCheck
+  }
 }
 
 final private class RecordingJavaMeter(

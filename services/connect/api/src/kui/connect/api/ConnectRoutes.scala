@@ -46,18 +46,16 @@ import kui.security.{Principal, SignedPrincipal}
   */
 object ConnectRoutes {
 
-  /** The routes with no visibility filtering: every Connect cluster is visible to every caller.
-    *
-    * Kept so that callers built against it still compile. The per-request permission check still runs inside
-    * `secured`, but a list built this way returns the connectors, worker ids and failure traces of Connect
-    * clusters the caller may not see. Serve the routes through the overload that takes the service's
-    * [[RbacGuard]], as [[ConnectApi.routes]] does.
+  /** The routes, deriving row-level `CONNECT:VIEW` visibility from `secured`'s own [[RbacGuard]] so that
+    * route-level permission checks and list filtering always enforce the same policy (ADR-021).
     */
   def apply[F[_]: Async](
       connect: ConnectUseCases[F],
       secured: ConnectApi.Securing[F]
   ): List[ServerEndpoint[Any, F]] =
-    apply[F](connect, secured, RbacGuard.allowAll[F])
+    build[F](connect, secured)((principal, cluster) =>
+      visibleConnects(secured.visibilityFilter(principal, cluster, Resource.Connect, Action.ConnectView))
+    )
 
   /** The routes, with the connector list narrowed to the Connect clusters the caller may see.
     *
@@ -70,8 +68,16 @@ object ConnectRoutes {
       secured: ConnectApi.Securing[F],
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Any, F]] =
+    build[F](connect, secured)((principal, cluster) =>
+      visibleConnects(guard.visibilityFilter(principal, cluster, Resource.Connect, Action.ConnectView))
+    )
+
+  private def build[F[_]: Async](
+      connect: ConnectUseCases[F],
+      secured: ConnectApi.Securing[F]
+  )(visibleFor: (Principal, ClusterId) => ConnectName => Boolean): List[ServerEndpoint[Any, F]] =
     List(
-      connectorsRoute(connect, secured, guard),
+      connectorsRoute(connect, secured, visibleFor),
       operationRoute(ConnectEndpoints.pause, ConnectorOperation.Pause, connect, secured),
       operationRoute(ConnectEndpoints.resume, ConnectorOperation.Resume, connect, secured),
       operationRoute(ConnectEndpoints.restart, ConnectorOperation.Restart, connect, secured)
@@ -87,10 +93,10 @@ object ConnectRoutes {
   private def connectorsRoute[F[_]: Async](
       connect: ConnectUseCases[F],
       secured: ConnectApi.Securing[F],
-      guard: RbacGuard[F]
+      visibleFor: (Principal, ClusterId) => ConnectName => Boolean
   ): ServerEndpoint[Any, F] =
     secured(ConnectEndpoints.connectors) { principal => cluster =>
-      val visible = visibleConnects(guard, principal, cluster)
+      val visible = visibleFor(principal, cluster)
 
       for {
         now <- Clock[F].realTimeInstant
@@ -99,14 +105,8 @@ object ConnectRoutes {
     }
 
   /** Whether the caller may see the Connect cluster with this name on `cluster`. */
-  private def visibleConnects[F[_]](
-      guard: RbacGuard[F],
-      principal: Principal,
-      cluster: ClusterId
-  ): ConnectName => Boolean = {
-    val byName = guard.visibilityFilter(principal, cluster, Resource.Connect, Action.ConnectView)
+  private def visibleConnects(byName: String => Boolean): ConnectName => Boolean =
     connect => byName(connect.value)
-  }
 
   /** `POST /internal/v1/clusters/{clusterId}/connect/{connectName}/connectors/{connectorName}/{operation}`.
     *

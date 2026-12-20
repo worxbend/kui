@@ -96,6 +96,30 @@ private[infrastructure] object KafkaAdminSupport {
   def isClusterWideAbort(failure: Throwable): Boolean =
     isReconnectOrTimeout(failure) || isClusterWidePermanent(failure)
 
+  /** Acquires a single optional `KafkaFuture` inside `uncancelable` and awaits it with guaranteed
+    * cancellation if the fiber is cancelled between acquisition and awaiting.
+    *
+    * Returns `None` when `acquire` yields no future (e.g. a broker or topic was omitted from the admin
+    * response), and `Some(value)` when the acquired future completes. Note that `value` may be `null` for
+    * Java admin calls; callers that need null-safe handling should wrap it with `Option(value)`.
+    */
+  def awaitOptionalFuture[F[_]: Async, A](
+      acquire: => Option[KafkaFuture[A]]
+  ): F[Option[A]] =
+    Async[F].uncancelable { poll =>
+      Async[F].delay(acquire).flatMap {
+        case None => Option.empty[A].pure[F]
+        case Some(future) =>
+          poll(KafkaFutures.fromFuture(Async[F].pure(future)))
+            .onCancel(Async[F].delay {
+              if !future.isDone then {
+                val _ = future.cancel(true)
+              }
+            })
+            .map(Some(_))
+      }
+    }
+
   /** Acquires a batch of per-key Kafka futures and awaits them with `awaitEntry`, cancelling every remaining
     * pending future in the batch if traversal fails or is cancelled.
     *

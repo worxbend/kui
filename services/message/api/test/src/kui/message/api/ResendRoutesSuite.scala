@@ -18,7 +18,7 @@ import kui.contracts.{ErrorEnvelope, HttpHeaders, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.kernel.browse.PollBudget
-import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, RoleName, Secret, TopicName, UserName}
 import kui.message.application.produce.{ProduceUseCase, ResendLimits, ResendUseCase}
 import kui.message.application.purge.PurgeUseCase
@@ -556,5 +556,35 @@ final class ResendRoutesSuite extends KuiIOSuite {
       val envelope = decode[ErrorEnvelope](response.body).toOption.get
       assertEquals(envelope.code, ErrorCode.Validation.wire)
     }
+  }
+
+  test("empty offset range maps domain 'source.offsets' validation field to HTTP wire field 'ranges'") {
+    val emptyRangeRequest = ResendRequestDto(
+      destination,
+      List(OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(10L), Offset.unsafe(10L)))
+    )
+
+    runRequest(emptyRangeRequest, Nil).map { (response, calls) =>
+      assertEquals(response.code.code, 400, response.body)
+      assertEquals(calls, Nil)
+      val envelope = decode[ErrorEnvelope](response.body).fold(
+        err => fail(s"expected ErrorEnvelope JSON, got ${response.body}: $err"),
+        identity
+      )
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+      assertEquals(envelope.details.flatMap(_.field), List("ranges"))
+    }
+  }
+
+  test("normalizeResendFields maps domain 'source.offsets' to 'ranges' and 'destination' to 'toTopic'") {
+    val domainErr = DomainError.InvariantViolation(
+      "invalid resend",
+      List(
+        FieldError.of("source.offsets", "non-empty"),
+        FieldError.of("destination", "distinct topic")
+      )
+    )
+    val normalized = MessageMutationRoutes.normalizeResendFields(domainErr)
+    assertEquals(normalized.details.flatMap(_.field), List("ranges", "toTopic"))
   }
 }

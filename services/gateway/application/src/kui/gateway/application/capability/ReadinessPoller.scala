@@ -266,7 +266,7 @@ object ReadinessPoller {
         capabilities: Either[KuiError, kui.contracts.capability.ServiceCapabilities],
         latency: Option[FiniteDuration]
     ): F[Unit] =
-      Clock[F].realTimeInstant.flatMap { now =>
+      signals.updateBatch { (current, now) =>
         val signal = readiness match {
           case Left(error) => ReadinessSignal.NotReady(reasonOf(error), error.message, now)
           case Right(report) if !report.ready =>
@@ -275,9 +275,8 @@ object ReadinessPoller {
         }
 
         val serviceKey = CapabilityKey(service, None)
-
-        for {
-          _ <- signals.update(serviceKey) { inputs =>
+        val serviceUpdate: (CapabilityKey, CapabilityInputs => CapabilityInputs) =
+          serviceKey -> { inputs =>
             inputs.copy(
               readiness = Some(signal),
               serviceReport = capabilities.toOption
@@ -286,14 +285,16 @@ object ReadinessPoller {
               p95 = latency
             )
           }
-          // Whether or not the capability call answered, the readiness verdict reaches every cluster key
-          // this service has: a service that cannot answer cannot vouch for any of its clusters, and a
-          // sidebar showing three healthy clusters belonging to a service that is not there is a lie.
-          _ <- capabilities.toOption match {
-            case Some(reported) => perCluster(reported, signal, latency)
-            case None => carryReadiness(signal, latency)
-          }
-        } yield ()
+
+        // Whether or not the capability call answered, the readiness verdict reaches every cluster key
+        // this service has: a service that cannot answer cannot vouch for any of its clusters, and a
+        // sidebar showing three healthy clusters belonging to a service that is not there is a lie.
+        val clusterUpdates = capabilities.toOption match {
+          case Some(reported) => perCluster(current, reported, signal, latency)
+          case None => carryReadiness(current, signal, latency)
+        }
+
+        serviceUpdate :: clusterUpdates
       }
 
     /** What the service says about itself, as opposed to about its clusters.
@@ -326,32 +327,36 @@ object ReadinessPoller {
       * A service that cannot answer cannot vouch for any of its clusters, so its readiness signal is written
       * to every cluster key as well: the alternative is a sidebar showing three healthy clusters belonging to
       * a service that is not there. Newly discovered cluster keys also inherit the service key's current
-      * circuit state atomically inside `CapabilitySignals.update`.
+      * circuit state atomically inside `CapabilitySignals.updateBatch`.
       */
     private def perCluster(
+        current: Map[CapabilityKey, CapabilityInputs],
         reported: kui.contracts.capability.ServiceCapabilities,
         signal: ReadinessSignal,
         latency: Option[FiniteDuration]
-    ): F[Unit] = {
-      val live = reported.clusters.map((id, capability) => CapabilityKey(service, Some(id)) -> capability)
+    ): List[(CapabilityKey, CapabilityInputs => CapabilityInputs)] = {
+      val updates = List.newBuilder[(CapabilityKey, CapabilityInputs => CapabilityInputs)]
+      val liveIds = reported.clusters.keySet
 
-      for {
-        _ <- live.toList.traverse_((key, capability) =>
-          signals.update(key)(
-            _.copy(readiness = Some(signal), serviceReport = Some(capability), p95 = latency)
-          )
-        )
-        known <- signals.keysOf(service)
-        // Anything this service used to report and no longer does. Reported as not configured rather than
-        // dropped: ADR-032 is explicit that "not configured" is not a failure, and the switcher greys such
-        // a cluster with no error styling instead of leaving it looking broken for ever.
-        retired = known.filter(key => key.cluster.isDefined && !live.contains(key))
-        _ <- retired.toList.traverse_(key =>
-          signals.update(key)(
-            _.copy(serviceReport = Some(ClusterCapability(configured = false, Nil, "not_configured")))
-          )
-        )
-      } yield ()
+      reported.clusters.foreach { case (id, capability) =>
+        val key = CapabilityKey(service, Some(id))
+        updates += key -> (_.copy(readiness = Some(signal), serviceReport = Some(capability), p95 = latency))
+      }
+
+      // Anything this service used to report and no longer does. Reported as not configured rather than
+      // dropped: ADR-032 is explicit that "not configured" is not a failure, and the switcher greys such
+      // a cluster with no error styling instead of leaving it looking broken for ever.
+      val retiredReport = Some(ClusterCapability(configured = false, Nil, "not_configured"))
+      current.keysIterator.foreach { key =>
+        if key.service == service then
+          key.cluster match {
+            case Some(id) if !liveIds.contains(id) =>
+              updates += key -> (_.copy(serviceReport = retiredReport))
+            case _ => ()
+          }
+      }
+
+      updates.result()
     }
 
     /** The readiness verdict, onto every cluster key already known, leaving each one's last payload alone.
@@ -360,13 +365,18 @@ object ReadinessPoller {
       * "this service can do nothing for any cluster", which is a much stronger claim than the evidence
       * supports.
       */
-    private def carryReadiness(signal: ReadinessSignal, latency: Option[FiniteDuration]): F[Unit] =
-      signals
-        .keysOf(service)
-        .flatMap(
-          _.filter(_.cluster.isDefined).toList
-            .traverse_(key => signals.update(key)(_.copy(readiness = Some(signal), p95 = latency)))
-        )
+    private def carryReadiness(
+        current: Map[CapabilityKey, CapabilityInputs],
+        signal: ReadinessSignal,
+        latency: Option[FiniteDuration]
+    ): List[(CapabilityKey, CapabilityInputs => CapabilityInputs)] = {
+      val updates = List.newBuilder[(CapabilityKey, CapabilityInputs => CapabilityInputs)]
+      current.keysIterator.foreach { key =>
+        if key.service == service && key.cluster.isDefined then
+          updates += key -> (_.copy(readiness = Some(signal), p95 = latency))
+      }
+      updates.result()
+    }
 
     private def notReadyMessage(report: ReadinessReport): String = {
       val failed = report.checks.filterNot(_.healthy).map(_.name)

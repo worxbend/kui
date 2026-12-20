@@ -111,4 +111,73 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
       assert(stmt.endsWith("...(truncated)"), stmt)
     }
   }
+
+  test("redacts connector secrets, sasl.jaas.config, and escaped quotes inside WITH clauses") {
+    val connectorSql =
+      """CREATE SOURCE CONNECTOR pg_orders WITH (
+        |  'connector.class' = 'io.debezium.connector.postgresql.PostgresConnector',
+        |  'connection.url' = 'jdbc:postgresql://db:5432/orders',
+        |  'connection.password' = 'p''w''super-secret',
+        |  'sasl.jaas.config' = 'org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="jaas-secret";',
+        |  'aws.secret.access.key' = 'AKIA_SECRET_CANARY',
+        |  'ssl.key.passphrase' = 'passphrase-canary',
+        |  "api.token" = 'bearer-token-canary',
+        |  connection.passwd = 'unquoted-key-canary'
+        |);""".stripMargin
+
+    written(sample.copy(statement = connectorSql)).map { case (fields, _) =>
+      val logged = fields(s"${LoggingAuditSink.DetailPrefix}${LoggingKsqlStatementSink.StatementDetail}")
+      val redacted = KsqlStatementRedactor.redact(connectorSql)
+
+      assertEquals(logged, LoggingAuditSink.sanitize(redacted))
+      List(
+        "super-secret",
+        "jaas-secret",
+        "AKIA_SECRET_CANARY",
+        "passphrase-canary",
+        "bearer-token-canary",
+        "unquoted-key-canary"
+      ).foreach(canary => assert(!redacted.contains(canary), s"leaked $canary in $redacted"))
+
+      assert(redacted.contains("'connector.class' = 'io.debezium.connector.postgresql.PostgresConnector'"))
+      assert(redacted.contains("'connection.url' = 'jdbc:postgresql://db:5432/orders'"))
+      assert(redacted.contains("'connection.password' = '***'"))
+      assert(redacted.contains("'sasl.jaas.config' = '***'"))
+      assert(redacted.contains("'aws.secret.access.key' = '***'"))
+      assert(redacted.contains("'ssl.key.passphrase' = '***'"))
+      assert(redacted.contains("\"api.token\" = '***'"))
+      assert(redacted.contains("connection.passwd = '***'"))
+    }
+  }
+
+  test("redacts SET session credentials while preserving non-secret SET statements and literals") {
+    val secretSet = "SET 'ksql.schema.registry.basic.auth.user.info' = 'user:sr-secret-canary';"
+    val unquotedSecretSet = "set /* inline */ ssl.keystore.password = 'ks''secret';"
+    val benignSet = "SET 'auto.offset.reset' = 'earliest';"
+    val literalWith = "SELECT * FROM ORDERS WHERE NOTE = 'WITH (password = ''stay-verbatim'')';"
+    val unterminated = "CREATE SINK CONNECTOR c WITH ('connection.password' = 'unterminated-secret"
+
+    for {
+      secretWritten <- written(sample.copy(statement = secretSet))
+      benignWritten <- written(sample.copy(statement = benignSet))
+    } yield {
+      val loggedSecret =
+        secretWritten._1(s"${LoggingAuditSink.DetailPrefix}${LoggingKsqlStatementSink.StatementDetail}")
+      val loggedBenign =
+        benignWritten._1(s"${LoggingAuditSink.DetailPrefix}${LoggingKsqlStatementSink.StatementDetail}")
+
+      assertEquals(loggedSecret, "SET 'ksql.schema.registry.basic.auth.user.info' = '***';")
+      assert(!loggedSecret.contains("sr-secret-canary"), loggedSecret)
+      assertEquals(
+        KsqlStatementRedactor.redact(unquotedSecretSet),
+        "set /* inline */ ssl.keystore.password = '***';"
+      )
+      assertEquals(loggedBenign, benignSet)
+      assertEquals(KsqlStatementRedactor.redact(literalWith), literalWith)
+      assertEquals(
+        KsqlStatementRedactor.redact(unterminated),
+        "CREATE SINK CONNECTOR c WITH ('connection.password' = '***'"
+      )
+    }
+  }
 }

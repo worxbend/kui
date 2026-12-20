@@ -525,6 +525,28 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
     assert(!SessionMiddleware.isApi(List("elsewhere", "api", "v1", "clusters"), "/kui"))
   }
 
+  test("active session requests never restamp Set-Cookie and preserve route Cache-Control") {
+    val cached = endpoint.get
+      .in("api" / "v1" / "static-api-sample")
+      .out(header[String]("Cache-Control"))
+      .out(header[String]("X-Content-Type-Options"))
+      .out(stringBody)
+      .serverLogicSuccess[IO](_ => IO.pure(("private, max-age=30", "nosniff", "ok")))
+
+    GatewayTestServer.resource(extraRoutes = List(cached)).use { server =>
+      for {
+        first <- server.get(meUri)
+        cookie = cookieOf(first)
+        second <- server.get(s"${GatewayEndpoints.ApiPrefix}/static-api-sample", Map("Cookie" -> cookie))
+      } yield {
+        assert(first.header("Set-Cookie").isDefined)
+        assertEquals(second.header("Set-Cookie"), None)
+        assertEquals(second.headers("Cache-Control"), List("private, max-age=30"))
+        assertEquals(second.headers("X-Content-Type-Options"), List("nosniff"))
+      }
+    }
+  }
+
   private def cookieOf(response: sttp.client4.Response[String]): String =
     response
       .header("Set-Cookie")

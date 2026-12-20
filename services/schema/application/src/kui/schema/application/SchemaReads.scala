@@ -195,7 +195,7 @@ object SubjectListUseCase {
             logger
               .warn(Map("cluster.id" -> cluster.value))(
                 "the registry-wide compatibility level could not be read, so the subject rows that " +
-                  s"inherit it show none: ${error.message}"
+                  s"inherit it show none: ${SchemaLogSanitizer.sanitize(error.message)}"
               )
               .as(none[CompatibilityLevel])
         }
@@ -217,9 +217,11 @@ object SubjectListUseCase {
           case Right(None) => SubjectSummary.bare(subject).pure[F]
           case Left(error) =>
             logger
-              .warn(Map("cluster.id" -> cluster.value, "subject" -> subject.value))(
+              .warn(
+                Map("cluster.id" -> cluster.value, "subject" -> SchemaLogSanitizer.sanitize(subject.value))
+              )(
                 "the subject's list facts could not be read, so the row carries the name alone: " +
-                  error.message
+                  SchemaLogSanitizer.sanitize(error.message)
               )
               .as(SubjectSummary.bare(subject))
         }
@@ -321,10 +323,13 @@ object CompatibilityReadUseCase {
                 case Left(error) =>
                   logger
                     .warn(
-                      Map("cluster.id" -> cluster.value, "subject" -> subject.value)
+                      Map(
+                        "cluster.id" -> cluster.value,
+                        "subject" -> SchemaLogSanitizer.sanitize(subject.value)
+                      )
                     )(
                       "the subject inherits its compatibility level and the global level could not be read: " +
-                        error.message
+                        SchemaLogSanitizer.sanitize(error.message)
                     )
                     .as(error.asLeft[SubjectCompatibility])
               }

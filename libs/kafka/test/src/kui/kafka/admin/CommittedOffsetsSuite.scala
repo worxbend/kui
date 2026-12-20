@@ -89,6 +89,22 @@ final class CommittedOffsetsSuite extends KuiIOSuite {
     assertEquals(committed.map(_.offset.value), List(0L, 19L))
   }
 
+  test("null map and invalid topic partitions in committedOffsets are omitted cleanly") {
+    assertEquals(AdminConversions.committedOffsets(null), Nil)
+
+    val raw = new java.util.HashMap[KafkaTopicPartition, OffsetAndMetadata]()
+    val _ = raw.put(kafkaPartition(0), new OffsetAndMetadata(12L, "ok"))
+    val _ = raw.put(new KafkaTopicPartition("orders", -1), new OffsetAndMetadata(5L, "bad-part"))
+    val _ = raw.put(new KafkaTopicPartition("", 0), new OffsetAndMetadata(6L, "bad-topic"))
+    val _ = raw.put(new KafkaTopicPartition("..", 0), new OffsetAndMetadata(7L, "dotdot"))
+    val _ = raw.put(null, new OffsetAndMetadata(8L, "null-key"))
+
+    val committed = AdminConversions.committedOffsets(raw)
+
+    assertEquals(committed.map(_.partition), List(partition(0)))
+    assertEquals(committed.map(_.offset.value), List(12L))
+  }
+
   test("asking for no groups makes no call at all") {
     val exploding = KafkaGroupAdmin[IO](StubAdmin.pool(StubAdmin(PartialFunction.empty)))
     exploding

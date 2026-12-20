@@ -6,7 +6,6 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.Section
 import kui.http.principal.SecuredRoutes
-import kui.kernel.error.{DomainError, FieldError}
 import kui.topic.application.{Planned, TopicAdminUseCase}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.contract.dto.*
@@ -87,17 +86,7 @@ object TopicAdminRoutes {
     secured.withBody(TopicAdminEndpoints.updateConfig)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
     ) { principal => (_, cluster, topic, request) =>
-      val validated =
-        if request.remove.sizeIs > TopicConfigChange.MaxConfigEntries then
-          Left(
-            DomainError.InvariantViolation(
-              s"a configuration may specify at most ${TopicConfigChange.MaxConfigEntries} entries",
-              List(FieldError.of("config", s"at most ${TopicConfigChange.MaxConfigEntries} entries"))
-            )
-          )
-        else TopicConfigChange.of(request.set, request.remove.toSet)
-
-      validated match {
+      TopicConfigChange.ofEntries(request.set, request.remove) match {
         case Left(error) => error.asLeft[TopicConfigResponse].pure[F]
         case Right(change) =>
           for {

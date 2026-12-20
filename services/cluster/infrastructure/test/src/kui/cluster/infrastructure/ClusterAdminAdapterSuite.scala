@@ -1,7 +1,10 @@
 package kui.cluster.infrastructure
 
+import scala.concurrent.duration.*
+
 import cats.data.NonEmptyList
-import cats.effect.{IO, Resource}
+import cats.effect.testkit.TestControl
+import cats.effect.{Deferred, IO, Resource}
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
@@ -11,7 +14,7 @@ import kui.kafka.admin as adm
 import kui.kernel.BrokerId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError}
 import kui.observability.{MetricNames, Telemetry}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** `ClusterAdminContract` against a stubbed `libs/kafka`, plus the cases a live cluster cannot be asked to
   * produce on cue: a controller failover, ACLs switched off, a managed service refusing a call.
@@ -466,5 +469,139 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
     StubKafkaClusterAdmin(describeCluster = Left(down))
       .flatMap(stub => adapterFor(stub).use(_.describeClusterAndQuorum(profile, includeQuorum = true)))
       .map(answer => assertEquals(answer.left.map(_.code), Left(down.code)))
+  }
+
+  test("failingLoggerStillInvalidatesClientPreservesTotalityAndRecordsSpanOutcome") {
+    val outcomeAttr = AttributeKey.stringKey(MetricNames.Attr.Outcome)
+    val broken = Left(InfrastructureError.Unreachable("kafka:local", "TimeoutException"))
+    val failingLogger = new FailingStructuredLogger[IO](new RuntimeException("logger broken"))
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      val resource = for {
+        stub <- Resource.eval(
+          StubKafkaClusterAdmin(
+            describeCluster = broken,
+            capabilities = IO.raiseError(new RuntimeException("caps boom"))
+          )
+        )
+        pool <- Resource.eval(RecordingAdminPool())
+        clients <- ClusterAdminClients.resource[IO](pool, failingLogger)
+        adapter <- Resource.eval(
+          ClusterAdminAdapter.create[IO](
+            stub,
+            new KafkaPartitionSweeper[IO](pool, failingLogger),
+            clients,
+            telemetry,
+            failingLogger
+          )
+        )
+      } yield (adapter, pool)
+
+      for {
+        outcome <- resource.use { case (adapter, pool) =>
+          for {
+            describeResult <- adapter.describeCluster(profile).attempt
+            capsResult <- adapter.capabilities(profile).attempt
+            events <- pool.events.get
+          } yield (describeResult, capsResult, events)
+        }
+        spans <- testkit.finishedSpans
+      } yield {
+        assertEquals(outcome._1.map(_.left.map(_.code)), Right(Left(ErrorCode.UpstreamUnavailable)))
+        assert(outcome._2.isRight, s"capabilities must stay total even when logger fails: ${outcome._2}")
+        assertEquals(outcome._2.toOption.map(_.unknown), Some(kui.cluster.domain.ClusterFeature.All))
+        assert(
+          outcome._3.contains(s"invalidate:${profile.id.value}"),
+          s"failing logger must not skip client invalidation: ${outcome._3}"
+        )
+        assertEquals(
+          spans.map(_.getAttributes.get(outcomeAttr)),
+          List(ErrorCode.UpstreamUnavailable.wire, "unprobed")
+        )
+      }
+    }
+  }
+
+  test("throwingDescribeQuorumDegradesToUnknownControllerModeWithoutFailingDescribeCluster") {
+    val throwingQuorumAdmin = new adm.ClusterAdmin[IO] {
+      def describeCluster(c: kui.kernel.cluster.ClusterConnection) = IO.pure(Right(KafkaFixtures.description))
+      def version(c: kui.kernel.cluster.ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+      def describeQuorum(c: kui.kernel.cluster.ClusterConnection) =
+        IO.raiseError(new IllegalStateException("bootstrap=secret-host:9092"))
+      def brokerConfigs(c: kui.kernel.cluster.ClusterConnection, b: BrokerId, d: Boolean) =
+        IO.pure(Right(Nil))
+      def describeLogDirs(c: kui.kernel.cluster.ClusterConnection, b: Set[BrokerId]) =
+        IO.pure(Right(kui.kafka.BatchResult[BrokerId, List[adm.LogDir]](Map.empty, Map.empty)))
+      def capabilities(c: kui.kernel.cluster.ClusterConnection) = IO.pure(KafkaFixtures.features)
+    }
+
+    adapterFor(throwingQuorumAdmin).use { adapter =>
+      for {
+        described <- adapter.describeCluster(profile)
+        combined <- adapter.describeClusterAndQuorum(profile, includeQuorum = true)
+      } yield {
+        assertEquals(described.map(_.controllerMode), Right(ControllerMode.Unknown))
+        combined match {
+          case Left(error) => fail(s"describeClusterAndQuorum must not fail on quorum throw: $error")
+          case Right((description, quorum)) =>
+            assertEquals(description.controllerMode, ControllerMode.Unknown)
+            assertEquals(quorum.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+            assert(
+              quorum.left.exists(err => !err.message.contains("secret-host")),
+              s"quorum error leaked secret message: $quorum"
+            )
+        }
+      }
+    }
+  }
+
+  test("fastDescribeClusterLeftCancelsInFlightDescribeQuorumImmediately") {
+    val down = InfrastructureError.Unreachable("kafka:local", "connection refused")
+
+    def slowQuorumAdmin(
+        quorumStarted: Deferred[IO, Unit],
+        quorumCancelled: Deferred[IO, Unit]
+    ): adm.ClusterAdmin[IO] =
+      new adm.ClusterAdmin[IO] {
+        def describeCluster(c: kui.kernel.cluster.ClusterConnection) =
+          quorumStarted.get.as(Left(down))
+        def version(c: kui.kernel.cluster.ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+        def describeQuorum(c: kui.kernel.cluster.ClusterConnection) =
+          (quorumStarted.complete(()) *> IO.sleep(30.seconds).as(Right(Some(KafkaFixtures.quorum))))
+            .onCancel(quorumCancelled.complete(()).void)
+        def brokerConfigs(c: kui.kernel.cluster.ClusterConnection, b: BrokerId, d: Boolean) =
+          IO.pure(Right(Nil))
+        def describeLogDirs(c: kui.kernel.cluster.ClusterConnection, b: Set[BrokerId]) =
+          IO.pure(Right(kui.kafka.BatchResult[BrokerId, List[adm.LogDir]](Map.empty, Map.empty)))
+        def capabilities(c: kui.kernel.cluster.ClusterConnection) = IO.pure(KafkaFixtures.features)
+      }
+
+    TestControl.executeEmbed(
+      for {
+        quorumStarted1 <- Deferred[IO, Unit]
+        quorumCancelled1 <- Deferred[IO, Unit]
+        quorumStarted2 <- Deferred[IO, Unit]
+        quorumCancelled2 <- Deferred[IO, Unit]
+        admin1 = slowQuorumAdmin(quorumStarted1, quorumCancelled1)
+        admin2 = slowQuorumAdmin(quorumStarted2, quorumCancelled2)
+        t0 <- IO.monotonic
+        r1 <- adapterFor(admin1).use(_.describeCluster(profile))
+        t1 <- IO.monotonic
+        _ <- quorumCancelled1.get
+        r2 <- adapterFor(admin2).use(_.describeClusterAndQuorum(profile, includeQuorum = true))
+        t2 <- IO.monotonic
+        _ <- quorumCancelled2.get
+      } yield {
+        assertEquals(r1.left.map(_.code), Left(down.code))
+        assertEquals(r2.left.map(_.code), Left(down.code))
+        assertEquals(t1 - t0, Duration.Zero, "describeCluster must not wait for stalled describeQuorum")
+        assertEquals(
+          t2 - t1,
+          Duration.Zero,
+          "describeClusterAndQuorum must not wait for stalled describeQuorum"
+        )
+      }
+    )
   }
 }

@@ -250,4 +250,45 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
       assertEquals(verified.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = verified)
     }
   }
+
+  test("tokens exceeding MaxTokenLength are rejected before Base64 decoding or HMAC") {
+    assertEquals(KsqlPlanToken.MaxTokenLength, 4096)
+    val justOver = ("A" * KsqlPlanToken.MaxTokenLength) + ".B"
+    val huge = ("A" * 65536) + "." + ("B" * 65536)
+
+    for {
+      overResult <- tokens.verify(cluster, statement, justOver, now)
+      hugeResult <- tokens.verify(cluster, statement, huge, now)
+    } yield {
+      assertEquals(overResult.left.map(_.code), Left(ErrorCode.Validation), clue = overResult)
+      assertEquals(hugeResult.left.map(_.code), Left(ErrorCode.Validation), clue = hugeResult)
+    }
+  }
+
+  test("an empty key fails cleanly in F on mint and fails closed on verify without throwing") {
+    val emptyTokens = KsqlPlanToken.make[IO](Secret(Array.emptyByteArray))
+
+    for {
+      validToken <- tokens.mint(cluster, statement, expiry)
+      mintAttempt <- emptyTokens.mint(cluster, statement, expiry).attempt
+      verifyResult <- emptyTokens.verify(cluster, statement, validToken, now)
+    } yield {
+      assert(mintAttempt.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = mintAttempt)
+      assertEquals(verifyResult.left.map(_.code), Left(ErrorCode.Validation), clue = verifyResult)
+    }
+  }
+
+  test("checked rejects keys shorter than MinKeyBytes and accepts 32-byte keys") {
+    for {
+      empty <- KsqlPlanToken.checked[IO](Secret(Array.emptyByteArray)).attempt
+      short <- KsqlPlanToken.checked[IO](Secret(Array.fill[Byte](31)(1))).attempt
+      exact <- KsqlPlanToken.checked[IO](Secret(Array.fill[Byte](32)(1)))
+      minted <- exact.mint(cluster, statement, expiry)
+      verified <- exact.verify(cluster, statement, minted, now)
+    } yield {
+      assert(empty.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = empty)
+      assert(short.left.exists(_.isInstanceOf[IllegalArgumentException]), clue = short)
+      assertEquals(verified, Right(()))
+    }
+  }
 }

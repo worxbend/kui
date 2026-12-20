@@ -93,4 +93,65 @@ final class MaskingPayloadSuite extends FunSuite {
     assertEquals(mask(Nil, PayloadKind.Json, prettyJson), prettyJson)
     assertEquals(mask(List(keyScoped), PayloadKind.Text, "4111"), "4111")
   }
+
+  test(
+    "maskPayload and TopicMask.maskPayload handle deeply nested JSON objects and arrays without StackOverflowError"
+  ) {
+    val fieldRules = List(onField(stars, "card"))
+    val fieldMask = MaskingEngine.forTopic(fieldRules, orders)
+    val wholeRules = List(wholeValue)
+    val wholeMask = MaskingEngine.forTopic(wholeRules, orders)
+
+    // Moderate nesting parses through Jawn, masks via trampolined Eval, and renders via stack-safe
+    // renderNoSpaces.
+    val moderateDepth = 500
+    val moderateObj = ("{\"nested\":" * moderateDepth) + """{"card":"4111"}""" + ("}" * moderateDepth)
+    val expectedModerateObj =
+      ("{\"nested\":" * moderateDepth) + """{"card":"****"}""" + ("}" * moderateDepth)
+    assertEquals(
+      MaskingEngine.maskPayload(fieldRules, orders, Target.Value, PayloadKind.Json, moderateObj),
+      expectedModerateObj
+    )
+    assertEquals(
+      fieldMask.maskPayload(Target.Value, PayloadKind.Json, moderateObj),
+      expectedModerateObj
+    )
+
+    val moderateArr = ("[" * moderateDepth) + "\"4111\"" + ("]" * moderateDepth)
+    val expectedModerateArr = ("[" * moderateDepth) + "\"****\"" + ("]" * moderateDepth)
+    assertEquals(
+      MaskingEngine.maskPayload(wholeRules, orders, Target.Value, PayloadKind.Json, moderateArr),
+      expectedModerateArr
+    )
+    assertEquals(
+      wholeMask.maskPayload(Target.Value, PayloadKind.Json, moderateArr),
+      expectedModerateArr
+    )
+
+    // Extreme 10,000-level nesting must never throw StackOverflowError: if the underlying parser parses it,
+    // renderNoSpaces emits the exact masked JSON; if the parser overflows its stack, maskPayload fails closed
+    // to text masking without leaking the secret.
+    val extremeDepth = 10000
+    val deepObjectJson = ("{\"nested\":" * extremeDepth) + """{"card":"4111"}""" + ("}" * extremeDepth)
+    val expectedObjectJson = ("{\"nested\":" * extremeDepth) + """{"card":"****"}""" + ("}" * extremeDepth)
+    val failClosedObject = "*" * deepObjectJson.length
+
+    val maskedDeepObj =
+      MaskingEngine.maskPayload(fieldRules, orders, Target.Value, PayloadKind.Json, deepObjectJson)
+    val topicMaskedDeepObj = fieldMask.maskPayload(Target.Value, PayloadKind.Json, deepObjectJson)
+    assert(!maskedDeepObj.contains("4111"), "masked deep object must never leak secret")
+    assert(maskedDeepObj == expectedObjectJson || maskedDeepObj == failClosedObject)
+    assertEquals(topicMaskedDeepObj, maskedDeepObj)
+
+    val deepArrayJson = ("[" * extremeDepth) + "\"4111\"" + ("]" * extremeDepth)
+    val expectedArrayJson = ("[" * extremeDepth) + "\"****\"" + ("]" * extremeDepth)
+    val failClosedArray = "*" * deepArrayJson.length
+
+    val maskedDeepArr =
+      MaskingEngine.maskPayload(wholeRules, orders, Target.Value, PayloadKind.Json, deepArrayJson)
+    val topicMaskedDeepArr = wholeMask.maskPayload(Target.Value, PayloadKind.Json, deepArrayJson)
+    assert(!maskedDeepArr.contains("4111"), "masked deep array must never leak secret")
+    assert(maskedDeepArr == expectedArrayJson || maskedDeepArr == failClosedArray)
+    assertEquals(topicMaskedDeepArr, maskedDeepArr)
+  }
 }

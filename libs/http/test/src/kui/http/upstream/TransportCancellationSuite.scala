@@ -2,12 +2,14 @@ package kui.http.upstream
 
 import java.net.{InetAddress, ServerSocket, Socket}
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.std.Supervisor
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
+import munit.Assertions
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.{asStreamAlwaysUnsafe, basicRequest}
 import sttp.model.Uri
@@ -16,6 +18,7 @@ import kui.config.{HttpTlsConfig, UrlPolicy}
 import kui.testkit.KuiIOSuite
 
 final class TransportCancellationSuite extends KuiIOSuite {
+  private given Assertions = this
   test("canceling before response headers closes the active socket, not just the waiting fiber") {
     listener.use { server =>
       for {
@@ -48,7 +51,10 @@ final class TransportCancellationSuite extends KuiIOSuite {
               result <- basicRequest.get(uri).readTimeout(200.millis).send(backend).attempt.timeout(2.seconds)
               eof <- disconnected.get.timeout(5.seconds)
             } yield {
-              assert(result.isLeft)
+              TransportAssertions.assertLeftCause[TimeoutException](
+                result,
+                "stalled read must fail with TimeoutException"
+              )
               assertEquals(eof, -1)
             }
           }

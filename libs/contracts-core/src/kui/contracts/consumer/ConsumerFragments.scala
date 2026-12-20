@@ -12,7 +12,7 @@ import kui.contracts.KernelSchemas.given
 import kui.contracts.capability.ReasonCode
 import kui.contracts.consumer.GroupCodecs.given
 import kui.kernel.group.{GroupProtocol, GroupState, LagAnomaly}
-import kui.kernel.{GroupId, TopicName}
+import kui.kernel.{GroupId, TopicName, ValidationError}
 
 /** The consumer-group shapes that more than one service puts on the wire.
   *
@@ -97,7 +97,7 @@ object AssignmentFreshness {
   val All: List[AssignmentFreshness] = values.toList
 
   def from(wire: String): Either[String, AssignmentFreshness] =
-    All.find(_.wire == wire).toRight(s"'$wire' is not an assignment freshness")
+    All.find(_.wire == wire).toRight(s"'${ValidationError.preview(wire)}' is not an assignment freshness")
 
   given Codec[AssignmentFreshness] = Codec.from(
     Decoder.decodeString.emap(from),

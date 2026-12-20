@@ -2,16 +2,19 @@ package kui.metrics.infrastructure
 
 import java.time.Instant
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.{IO, Ref}
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
 import sttp.client4.{Backend, Response}
-import sttp.model.StatusCode
+import sttp.model.{HeaderNames, StatusCode}
 
-import kui.config.SafeUrl
-import kui.http.upstream.BoundedResponse
+import kui.config.{MetricsSourceSettings, SafeUrl, UpstreamAuthConfig}
+import kui.http.upstream.{BoundedResponse, UpstreamCredentials}
+import kui.kernel.Secret
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.metrics.infrastructure.prometheus.{PrometheusTestResponse, PrometheusTestServer}
 import kui.testkit.KuiIOSuite
@@ -195,5 +198,92 @@ final class PrometheusBrokerScrapeSuite extends KuiIOSuite {
         assert(message.contains(s"$limit-byte limit"), message)
       case other => fail(s"expected malformed size-limit Remote failure, got $other")
     }
+  }
+
+  test("scrape requests disable redirects and attach configured upstream credentials") {
+    for {
+      seenFollow <- Ref.of[IO, Option[Boolean]](None)
+      seenAuth <- Ref.of[IO, Option[String]](None)
+      backend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { request =>
+          seenFollow.set(Some(request.options.followRedirects)) *>
+            seenAuth.set(request.header(HeaderNames.Authorization)) *>
+            IO.pure(ResponseStub.adjust(served, StatusCode.Ok): Response[StubBody])
+        }
+      scrape = new PrometheusBrokerScrape[IO](
+        backend,
+        url,
+        MetricsSourceSettings.DefaultMaxResponseBytes.toLong,
+        UpstreamCredentials.bearer[IO](Secret("scrape-token-canary"))
+      )
+      result <- scrape.sample(at)
+      follow <- seenFollow.get
+      auth <- seenAuth.get
+    } yield {
+      assert(result.isRight, clue(result))
+      assertEquals(follow, Some(false))
+      assertEquals(auth, Some("Bearer scrape-token-canary"))
+    }
+  }
+
+  test("OAuth credential failures translate to safe KuiErrors without leaking URLs or secrets") {
+    val exporterBackend: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondF(_ => IO.raiseError(new AssertionError("backend must not be called when auth fails")))
+    val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(
+      tokenEndpoint = SafeUrl.unsafe("https://issuer.internal/oauth/token"),
+      clientId = "kui-client",
+      clientSecret = Secret("oauth-client-secret-canary"),
+      scope = None
+    )
+
+    def checkCase(
+        tokenBackend: Backend[IO],
+        expectedCode: ErrorCode,
+        settings: UpstreamCredentials.Settings = UpstreamCredentials.Settings(requestTimeout = 200.millis)
+    ): IO[Unit] =
+      UpstreamCredentials.withBackend[IO](oauthConfig, tokenBackend, settings).use { creds =>
+        new PrometheusBrokerScrape[IO](
+          exporterBackend,
+          url,
+          MetricsSourceSettings.DefaultMaxResponseBytes.toLong,
+          creds
+        ).sample(at).map {
+          case Left(err) =>
+            assertEquals(err.code, expectedCode, s"got $err")
+            assert(!err.message.contains("kafka-metrics"), err.message)
+            assert(!err.message.contains("issuer.internal"), err.message)
+            assert(!err.message.contains("oauth-client-secret-canary"), err.message)
+          case Right(sample) =>
+            fail(s"expected failure ($expectedCode), got $sample")
+        }
+      }
+
+    def responding(status: StatusCode, body: String): Backend[IO] =
+      BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.pure(ResponseStub.adjust(body, status): Response[StubBody]))
+
+    val transportError: Backend[IO] =
+      BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ => IO.raiseError(new java.io.IOException("connect refused issuer.internal")))
+
+    val slowIssuer: Backend[IO] =
+      BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF(_ =>
+          IO.sleep(1.second).as(ResponseStub.adjust("{}", StatusCode.Ok): Response[StubBody])
+        )
+
+    checkCase(transportError, ErrorCode.UpstreamUnavailable) *>
+      checkCase(slowIssuer, ErrorCode.Timeout, UpstreamCredentials.Settings(requestTimeout = 50.millis)) *>
+      checkCase(responding(StatusCode.Unauthorized, "{}"), ErrorCode.UpstreamAuth) *>
+      checkCase(responding(StatusCode.Forbidden, "{}"), ErrorCode.UpstreamAuth) *>
+      checkCase(responding(StatusCode.TooManyRequests, "{}"), ErrorCode.UpstreamUnusable) *>
+      checkCase(responding(StatusCode.ServiceUnavailable, "{}"), ErrorCode.UpstreamUnusable) *>
+      checkCase(responding(StatusCode.BadRequest, "{}"), ErrorCode.UpstreamUnavailable) *>
+      checkCase(responding(StatusCode.Ok, "not-json"), ErrorCode.UpstreamUnavailable) *>
+      checkCase(
+        responding(StatusCode.Ok, "x" * 256),
+        ErrorCode.UpstreamUnavailable,
+        UpstreamCredentials.Settings(maxResponseBytes = 32)
+      )
   }
 }

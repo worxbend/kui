@@ -36,7 +36,9 @@ final class FakeStructuredLogger[F[_]: Sync] private (state: Ref[F, Vector[LogEn
       context: Map[String, String] = Map.empty,
       throwable: Option[Throwable] = None
   ): F[Unit] =
-    state.update(_ :+ LogEntry(level, message, context, throwable))
+    Sync[F].delay(message).flatMap { rendered =>
+      state.update(_ :+ LogEntry(level, rendered, context, throwable))
+    }
 
   def trace(message: => String): F[Unit] = record("trace", message)
   def debug(message: => String): F[Unit] = record("debug", message)

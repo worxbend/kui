@@ -58,6 +58,22 @@ final class SseEventsSuite extends FunSuite {
     assertEquals(DoneReason.fromWire("LIMIT"), None)
   }
 
+  test("invalid DoneReason decoding failures bound oversized values and escape control characters") {
+    val oversized = "d" * 4096
+    decode[DoneReason](io.circe.Json.fromString(oversized).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, s"'${"d" * 128}... (4096 chars)' is not a done reason")
+      case other => fail(s"expected DecodingFailure for oversized DoneReason, got $other")
+    }
+
+    val withControls = "bad\r\n\u001breason"
+    decode[DoneReason](io.circe.Json.fromString(withControls).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001breason' is not a done reason")
+      case other => fail(s"expected DecodingFailure for control-char DoneReason, got $other")
+    }
+  }
+
   test("a heartbeat is an empty object, so a client parses every event the same way") {
     assertEquals(HeartbeatEvent().asJson.noSpaces, "{}")
     assertEquals(decode[HeartbeatEvent]("{}"), Right(HeartbeatEvent()))

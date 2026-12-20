@@ -265,6 +265,45 @@ final class TopicAdministrationSuite extends KuiSuite {
     }
   }
 
+  test("topicConfigChangeOfEntriesEnforcesCombinedCeilingBeforeDeduplicatingRemove") {
+    val set200 = (1 to 200).map(i => s"set.$i" -> "v").toMap
+    val unique50 = (1 to 50).map(i => s"rem.$i").toList
+    // 200 set + 150 submitted remove (only 50 unique) exceeds MaxConfigEntries (256) even though 200 + 50 = 250.
+    val duplicateRemove150 = List.fill(3)(unique50).flatten
+
+    val err = assertValidationError(
+      TopicConfigChange.ofEntries(set200, duplicateRemove150),
+      "config",
+      "combined set + duplicate remove above MaxConfigEntries"
+    )
+    assert(err.message.contains(TopicConfigChange.MaxConfigEntries.toString), err.message)
+
+    // Exactly MaxConfigEntries submitted entries (200 set + 56 duplicate remove) succeeds and deduplicates remove.
+    val exactDuplicateRemove = List.fill(TopicConfigChange.MaxConfigEntries - 200)("rem.dup")
+    val accepted = TopicConfigChange.ofEntries(set200, exactDuplicateRemove)
+    assertEquals(accepted.map(_.set), Right(set200))
+    assertEquals(accepted.map(_.remove), Right(Set("rem.dup")))
+
+    // One more duplicate pushes submitted entries to MaxConfigEntries + 1 and is refused.
+    val _ = assertValidationError(
+      TopicConfigChange.ofEntries(set200, "rem.dup" :: exactDuplicateRemove),
+      "config",
+      "combined set + duplicate remove at MaxConfigEntries + 1"
+    )
+
+    // Overlap and empty checks still hold through ofEntries.
+    val _ = assertValidationError(
+      TopicConfigChange.ofEntries(Map("retention.ms" -> "1"), List("retention.ms", "retention.ms")),
+      "config",
+      "overlap through ofEntries"
+    )
+    val _ = assertValidationError(
+      TopicConfigChange.ofEntries(Map.empty, Nil),
+      "config",
+      "empty change through ofEntries"
+    )
+  }
+
   property("topicConfigChangeAcceptsDisjointNonEmptyChangesAndRefusesOverlapsOrBlanks") {
     val gen = for {
       setKeys <- Gen.listOfN(3, nonBlankKeyGen).map(_.distinct)

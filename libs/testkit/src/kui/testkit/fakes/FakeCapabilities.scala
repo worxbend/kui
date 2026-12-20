@@ -47,17 +47,22 @@ object FakeCapabilities {
     )
 
   def apply[F[_]: Sync](initial: ServiceCapabilities): F[FakeCapabilities[F]] =
-    for {
-      state <- Ref.of[F, ServiceCapabilities](initial)
-      counter <- Ref.of[F, Int](0)
-    } yield new FakeCapabilities[F] {
-      def current: F[ServiceCapabilities] = counter.update(_ + 1) *> state.get
-      def set(capabilities: ServiceCapabilities): F[Unit] = state.set(capabilities)
+    Ref.of[F, (ServiceCapabilities, Int)]((initial, 0)).map { state =>
+      new FakeCapabilities[F] {
+        def current: F[ServiceCapabilities] =
+          state.modify { case (capabilities, count) => ((capabilities, count + 1), capabilities) }
 
-      def setCluster(cluster: ClusterId, capability: ClusterCapability): F[Unit] =
-        state.update(existing => existing.copy(clusters = existing.clusters.updated(cluster, capability)))
+        def set(capabilities: ServiceCapabilities): F[Unit] =
+          state.update { case (_, count) => (capabilities, count) }
 
-      def calls: F[Int] = counter.get
-      def reset: F[Unit] = counter.set(0) *> state.set(initial)
+        def setCluster(cluster: ClusterId, capability: ClusterCapability): F[Unit] =
+          state.update { case (existing, count) =>
+            (existing.copy(clusters = existing.clusters.updated(cluster, capability)), count)
+          }
+
+        def calls: F[Int] = state.get.map(_._2)
+
+        def reset: F[Unit] = state.set((initial, 0))
+      }
     }
 }

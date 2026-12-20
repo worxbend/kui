@@ -2,7 +2,7 @@ package kui.testkit.stubs
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.IO
+import cats.effect.testkit.TestControl
 import io.circe.Json
 import sttp.client4.*
 
@@ -48,13 +48,16 @@ final class StubUpstreamSuite extends KuiIOSuite {
     )
   }
 
-  test("a slow upstream takes at least as long as it was told to") {
-    for {
+  test("a slow upstream takes the exact simulated duration it was told to") {
+    val program = for {
       stub <- StubUpstream(UpstreamBehaviour.Slow(50.millis, UpstreamBehaviour.Ok(Json.obj())))
-      start <- IO.monotonic
-      _ <- request.send(stub.backend)
-      end <- IO.monotonic
-    } yield assert((end - start) >= 50.millis, s"the call took ${end - start}")
+      timed <- request.send(stub.backend).timed
+    } yield timed
+
+    TestControl.executeEmbed(program).map { (elapsed, response) =>
+      assertEquals(elapsed, 50.millis)
+      assertEquals(response.code.code, 200)
+    }
   }
 
   test("every call is recorded, which is how a retry count is asserted") {

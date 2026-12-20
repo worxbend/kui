@@ -10,7 +10,7 @@ import io.circe.syntax.*
 import io.circe.{Codec, Decoder, DecodingFailure, Encoder, HCursor, Json}
 
 import kui.kernel.ClusterId
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.security.Principal
 
 enum UiTheme(val wire: String) {
@@ -83,12 +83,22 @@ object MessageBrowserSettings {
   val MinPageSize: Int = 1
   val MaxPageSize: Int = 500
 
+  def validPageSize(pageSize: Int): Boolean =
+    pageSize >= MinPageSize && pageSize <= MaxPageSize
+
+  def from(pageSize: Int, mode: MessageViewMode): Either[String, MessageBrowserSettings] =
+    Either.cond(
+      validPageSize(pageSize),
+      MessageBrowserSettings(pageSize, mode),
+      s"pageSize must be between $MinPageSize and $MaxPageSize"
+    )
+
   given Codec[MessageBrowserSettings] = Codec.from(
     (cursor: HCursor) =>
       for {
         pageSize <- cursor.get[Int]("pageSize")
         _ <- Either.cond(
-          pageSize >= MinPageSize && pageSize <= MaxPageSize,
+          validPageSize(pageSize),
           (),
           DecodingFailure(
             s"pageSize must be between $MinPageSize and $MaxPageSize",
@@ -197,7 +207,15 @@ final class UserStateStore[F[_]: Monad] private (store: ConfigStore[F]) {
       principal: Principal,
       settings: MessageBrowserSettings
   ): F[Either[KuiError, MessageBrowserSettings]] =
-    modify(cluster, principal)(_.copy(messageBrowser = Some(settings))).map(_.map(_ => settings))
+    MessageBrowserSettings.from(settings.pageSize, settings.mode) match {
+      case Left(problem) =>
+        ApplicationError
+          .Invalid(problem, List(FieldError.of("pageSize", problem)))
+          .asLeft[MessageBrowserSettings]
+          .pure[F]
+      case Right(valid) =>
+        modify(cluster, principal)(_.copy(messageBrowser = Some(valid))).map(_.map(_ => valid))
+    }
 
   def markAlertsRead(
       cluster: ClusterId,

@@ -138,6 +138,63 @@ final class BrowseParamsSuite extends ScalaCheckSuite {
     }
   }
 
+  test("seekToAndPartitionRejectNonCanonicalIntegersAndUnicodeDigits") {
+    List(
+      "offset::-0",
+      "offset::+0",
+      "offset::+10",
+      "offset::00",
+      "offset::01",
+      "offset::\u0660",
+      "offset::\u0661",
+      "timestamp::-0",
+      "timestamp::+0",
+      "timestamp::+10",
+      "timestamp::00",
+      "timestamp::01",
+      "timestamp::\u0660",
+      "-0::0",
+      "+0::0",
+      "+1::0",
+      "00::0",
+      "01::0",
+      "\u0660::0",
+      "\u0661::100",
+      "0::-0",
+      "0::+0",
+      "0::+10",
+      "0::00",
+      "0::01",
+      "0::\u0660",
+      "0::\u0661"
+    ).foreach { raw =>
+      val result = seek(raw)
+      assert(result.isInstanceOf[DecodeResult.Error], s"expected Error for seekTo='$raw', got $result")
+    }
+
+    List(
+      "-0",
+      "+0",
+      "+1",
+      "00",
+      "01",
+      "\u0660",
+      "\u0661",
+      "0,-0",
+      "0,01",
+      "0,\u0661"
+    ).foreach { raw =>
+      val result = partitions(raw)
+      assert(result.isInstanceOf[DecodeResult.Error], s"expected Error for partition='$raw', got $result")
+    }
+
+    // Canonical zero and positive base-10 numbers remain accepted.
+    assertEquals(seek("offset::0"), DecodeResult.Value(SeekMode.AtOffset(offset(0L))))
+    assertEquals(seek("timestamp::0"), DecodeResult.Value(SeekMode.AtTimestamp(0L)))
+    assertEquals(seek("0::0"), DecodeResult.Value(SeekMode.AtOffsets(Map(partition(0) -> offset(0L)))))
+    assertEquals(partitions("0"), DecodeResult.Value(Some(NonEmptySet.of(partition(0)))))
+  }
+
   test("theSeekFormsMayNotBeMixed") {
     // Refused rather than resolved by a precedence rule. A precedence rule is something the caller has to
     // know; a refusal is something they are told.

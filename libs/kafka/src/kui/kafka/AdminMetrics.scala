@@ -1,14 +1,12 @@
 package kui.kafka
 
-import java.util.concurrent.TimeoutException as JavaTimeoutException
-
 import cats.effect.Async
 import cats.syntax.all.*
-import org.apache.kafka.common.errors.{ApiException, TimeoutException}
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.Histogram
 
 import kui.kernel.ClusterId
+import kui.kernel.error.{ApplicationError, DomainError, InfrastructureError, KuiError}
 import kui.observability.{MetricNames, Telemetry, UpstreamOutcome}
 
 /** The measurement hook for every admin call.
@@ -53,20 +51,25 @@ object AdminMetrics {
     * The distinction that earns its keep is timeout versus unreachable versus client error: "we gave up
     * waiting", "the connection is broken" and "the broker refused this request" have different causes and
     * different fixes, and a dashboard that collapses them says only that something failed.
+    *
+    * Delegates classification to [[KafkaErrorMapper.map]] and exhaustively maps the resulting [[KuiError]]
+    * ADT so admin metrics and HTTP/capability error taxonomy never drift apart.
     */
   def outcomeOf(result: Either[Throwable, Any]): UpstreamOutcome = result match {
     case Right(_) => UpstreamOutcome.Success
-    case Left(failure) =>
-      KafkaFutures.unwrap(failure) match {
-        case _: TimeoutException => UpstreamOutcome.Timeout
-        case _: JavaTimeoutException => UpstreamOutcome.Timeout
-        case reconnect if AdminInvalidation.isReconnectClass(reconnect) =>
-          UpstreamOutcome.Unreachable
-        // Everything Kafka models as an API-level error is a statement about the request — an
-        // unknown topic, a missing authorization — not about the broker's health.
-        case _: ApiException => UpstreamOutcome.ClientError
-        case _ => UpstreamOutcome.ServerError
-      }
+    case Left(failure) => outcomeOfKuiError(KafkaErrorMapper.map("admin", failure))
+  }
+
+  private def outcomeOfKuiError(error: KuiError): UpstreamOutcome = error match {
+    case _: InfrastructureError.Timeout => UpstreamOutcome.Timeout
+    case _: InfrastructureError.Unreachable | _: InfrastructureError.AuthFailed |
+        _: InfrastructureError.CircuitOpen =>
+      UpstreamOutcome.Unreachable
+    case _: InfrastructureError.Upstream | _: InfrastructureError.Remote |
+        _: InfrastructureError.SerdeUnavailable =>
+      UpstreamOutcome.ServerError
+    case _: ApplicationError | _: DomainError =>
+      UpstreamOutcome.ClientError
   }
 
   final private class Otel[F[_]: Async](histogram: Histogram[F, Double]) extends AdminMetrics[F] {

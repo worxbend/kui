@@ -6,8 +6,7 @@ import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.std.Random
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import fs2.Stream
-import fs2.concurrent.Topic
+import fs2.{Chunk, Stream}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.{ClusterConfigStore, ClusterProfile, ProfileVersion, StoreHealth}
@@ -79,22 +78,157 @@ object ProfileChangeListener {
       initial: Map[ClusterId, ProfileVersion] = Map.empty
   ): Resource[F, ProfileChangeListener[F]] =
     for {
-      // Closing the topic runs last (LIFO), after the worker has stopped publishing, waking every
-      // subscriber with an end of stream rather than leaving it parked on a topic nobody will publish
-      // to again.
-      topic <- Resource.make(Topic[F, ProfileChanged])(_.close.void)
+      // Closing the hub runs last (LIFO), after the worker has stopped publishing, draining any
+      // buffered events and waking every subscriber with an end of stream rather than leaving it
+      // parked on a hub nobody will publish to again.
+      hub <- Resource.make(ChangeHub.create[F](MaxSubscriberQueue))(_.close)
       versions <- Resource.eval(Ref.of[F, Map[ClusterId, ProfileVersion]](initial))
       degraded <- Resource.eval(Ref.of[F, Boolean](false))
       pending <- Resource.eval(Ref.of[F, Pending[F]](Pending.empty[F]))
       random <- Resource.eval(Random.scalaUtilRandom[F])
-      listener = new Impl[F](store, reconcile, logger, topic, versions, degraded, pending, random)
+      listener = new Impl[F](store, reconcile, logger, hub, versions, degraded, pending, random)
       // Single sequential worker fiber owned by this resource: releasing cancels and joins any
-      // sleeping backoff retry before the topic closes.
+      // sleeping backoff retry before the hub closes.
       _ <- listener.runWorker.background
       // Deregistration runs first (LIFO), including on the cancellation path: a handler left
       // registered on a store that outlives this resource would keep enqueueing into a closed owner.
       _ <- Resource.make(store.onChange(listener.enqueue))(deregister => deregister)
     } yield listener
+
+  /** Non-blocking bounded drop-oldest broadcast hub for `ProfileChanged` subscribers.
+    *
+    * A slow or stalled subscriber must never back-pressure the single sequential reconciliation worker. Each
+    * subscriber holds at most `maxQueued` unread events; when full, `publish` drops the oldest unread event
+    * and wakes any parked waiter. On `close`, buffered events drain cleanly and every subscriber terminates
+    * with EOF.
+    */
+  final private class ChangeHub[F[_]: Async] private (
+      maxQueued: Int,
+      state: Ref[F, ChangeHub.HubState[F]]
+  ) {
+
+    def publish(event: ProfileChanged): F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed || current.subscribers.isEmpty then (current, Nil)
+            else {
+              val toWake = List.newBuilder[Deferred[F, Unit]]
+              val updatedSubs = current.subscribers.view.mapValues { sub =>
+                sub.waiter.foreach { gate =>
+                  val _ = toWake += gate
+                }
+                val nextBuffer =
+                  if sub.buffer.size >= maxQueued then sub.buffer.drop(1) :+ event
+                  else sub.buffer :+ event
+                ChangeHub.Subscriber[F](nextBuffer, None)
+              }.toMap
+              (current.copy(subscribers = updatedSubs), toWake.result())
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def close: F[Unit] =
+      Async[F].uncancelable { _ =>
+        state
+          .modify { current =>
+            if current.closed then (current, Nil)
+            else {
+              val waiters = current.subscribers.values.flatMap(_.waiter).toList
+              val remaining = current.subscribers.collect {
+                case (id, sub) if sub.buffer.nonEmpty =>
+                  id -> sub.copy(waiter = none[Deferred[F, Unit]])
+              }
+              (current.copy(closed = true, subscribers = remaining), waiters)
+            }
+          }
+          .flatMap(_.traverse_(_.complete(()).void))
+      }
+
+    def subscribe: Stream[F, ProfileChanged] =
+      Stream
+        .bracket(register)(unregister)
+        .flatMap {
+          case None => Stream.empty
+          case Some(id) => Stream.repeatEval(nextChunk(id)).unNoneTerminate.flatMap(Stream.chunk)
+        }
+
+    private def register: F[Option[Long]] =
+      state.modify { current =>
+        if current.closed then (current, None)
+        else {
+          val id = current.nextId
+          val next = current.copy(
+            nextId = id + 1L,
+            subscribers = current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
+          )
+          (next, Some(id))
+        }
+      }
+
+    private def unregister(id: Option[Long]): F[Unit] =
+      id.traverse_(subId => state.update(current => current.copy(subscribers = current.subscribers - subId)))
+
+    private def clearWaiter(id: Long, gate: Deferred[F, Unit]): F[Unit] =
+      state.update { current =>
+        current.subscribers.get(id) match {
+          case Some(sub) if sub.waiter.exists(_ eq gate) =>
+            current.copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = None)))
+          case _ => current
+        }
+      }
+
+    private def nextChunk(id: Long): F[Option[Chunk[ProfileChanged]]] =
+      Async[F].uncancelable { poll =>
+        Deferred[F, Unit].flatMap { gate =>
+          state
+            .modify { current =>
+              current.subscribers.get(id) match {
+                case None => (current, Right(none[Chunk[ProfileChanged]]))
+                case Some(sub) if sub.buffer.nonEmpty =>
+                  val chunk = Chunk.from(sub.buffer)
+                  val nextSubs =
+                    if current.closed then current.subscribers - id
+                    else current.subscribers.updated(id, ChangeHub.Subscriber(Vector.empty, None))
+                  (current.copy(subscribers = nextSubs), Right(Some(chunk)))
+                case Some(_) if current.closed =>
+                  (current.copy(subscribers = current.subscribers - id), Right(none[Chunk[ProfileChanged]]))
+                case Some(sub) =>
+                  (
+                    current
+                      .copy(subscribers = current.subscribers.updated(id, sub.copy(waiter = Some(gate)))),
+                    Left(gate)
+                  )
+              }
+            }
+            .flatMap {
+              case Right(result) => Async[F].pure(result)
+              case Left(waiting) =>
+                poll(waiting.get).onCancel(clearWaiter(id, waiting)) *> poll(nextChunk(id))
+            }
+        }
+      }
+  }
+
+  private object ChangeHub {
+
+    final private[ChangeHub] case class Subscriber[F[_]](
+        buffer: Vector[ProfileChanged],
+        waiter: Option[Deferred[F, Unit]]
+    )
+
+    final private[ChangeHub] case class HubState[F[_]](
+        nextId: Long,
+        closed: Boolean,
+        subscribers: Map[Long, Subscriber[F]]
+    )
+
+    def create[F[_]: Async](maxQueued: Int): F[ChangeHub[F]] = {
+      val bounded = math.max(1, maxQueued)
+      Ref.of[F, HubState[F]](HubState(0L, closed = false, Map.empty)).map(new ChangeHub(bounded, _))
+    }
+  }
 
   final private case class Pending[F[_]](
       latest: Option[List[ClusterProfile]],
@@ -164,14 +298,14 @@ object ProfileChangeListener {
       store: ClusterConfigStore[F],
       reconcile: List[ClusterProfile] => F[Unit],
       logger: StructuredLogger[F],
-      topic: Topic[F, ProfileChanged],
+      hub: ChangeHub[F],
       versions: Ref[F, Map[ClusterId, ProfileVersion]],
       degraded: Ref[F, Boolean],
       pending: Ref[F, Pending[F]],
       random: Random[F]
   ) extends ProfileChangeListener[F] {
 
-    def changes: Stream[F, ProfileChanged] = topic.subscribe(ProfileChangeListener.MaxSubscriberQueue)
+    def changes: Stream[F, ProfileChanged] = hub.subscribe
 
     def known: F[Map[ClusterId, ProfileVersion]] = versions.get
 
@@ -191,7 +325,14 @@ object ProfileChangeListener {
       * while a reconcile is running or sleeping in backoff.
       */
     def runWorker: F[Unit] =
-      takePending.flatMap(profiles => process(profiles, ProfileChangeListener.InitialBackoff)) >> runWorker
+      takePending.flatMap { profiles =>
+        process(profiles, ProfileChangeListener.InitialBackoff).handleErrorWith(failure =>
+          logger
+            .warn(s"unexpected error while processing cluster profile changes (${failure.getClass.getName})")
+            .attempt
+            .void
+        )
+      } >> runWorker
 
     private def takePending: F[List[ClusterProfile]] =
       Async[F].uncancelable { poll =>
@@ -234,7 +375,7 @@ object ProfileChangeListener {
         merged = diffed._1
         events = diffed._2
         _ <- noteHealth.handleErrorWith(failure =>
-          logger.warn(s"failed to read metadata store health (${failure.getClass.getName})")
+          logger.warn(s"failed to read metadata store health (${failure.getClass.getName})").attempt.void
         )
         _ <-
           if events.isEmpty then Async[F].unit
@@ -245,18 +386,24 @@ object ProfileChangeListener {
                 // for a later emission to have moved a version on, and a plain `set` would walk it back.
                 versions.update(existing => ProfileChangeListener.merge(existing, merged)) >>
                   events.traverse_ { event =>
-                    logger.info(
-                      s"cluster ${event.clusterId.value} ${event.kind.toString.toLowerCase(java.util.Locale.ROOT)} " +
-                        s"at profile version ${event.version.value}"
-                    ) >> topic.publish1(event).void
+                    logger
+                      .info(
+                        s"cluster ${event.clusterId.value} ${event.kind.toString.toLowerCase(java.util.Locale.ROOT)} " +
+                          s"at profile version ${event.version.value}"
+                      )
+                      .attempt
+                      .void >> hub.publish(event)
                   }
               case Left(failure) =>
                 for {
-                  _ <- logger.warn(
-                    s"reconciling the cluster registry failed (${failure.getClass.getName}); " +
-                      s"retrying in ${delay.toSeconds}s"
-                  )
-                  jitter <- random.betweenLong(0L, delay.toMillis / 2 + 1L)
+                  _ <- logger
+                    .warn(
+                      s"reconciling the cluster registry failed (${failure.getClass.getName}); " +
+                        s"retrying in ${delay.toSeconds}s"
+                    )
+                    .attempt
+                    .void
+                  jitter <- random.betweenLong(0L, delay.toMillis / 2 + 1L).handleError(_ => 0L)
                   _ <- Async[F].sleep(delay + jitter.millis)
                   nextProfiles <- pollPending.map(_.getOrElse(profiles))
                   _ <- process(nextProfiles, (delay * 2).min(ProfileChangeListener.MaxBackoff))
@@ -278,9 +425,9 @@ object ProfileChangeListener {
           case _ =>
             health match {
               case StoreHealth.Degraded(reason, since) =>
-                logger.warn(s"the metadata store has been degraded since $since: $reason")
+                logger.warn(s"the metadata store has been degraded since $since: $reason").attempt.void
               case StoreHealth.Online =>
-                logger.info("the metadata store is available again")
+                logger.info("the metadata store is available again").attempt.void
               case StoreHealth.NotConfigured => Async[F].unit
             }
         }

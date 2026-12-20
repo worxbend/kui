@@ -2,14 +2,19 @@ package kui.identity.app
 
 import java.time.Instant
 
+import scala.jdk.CollectionConverters.*
+
 import cats.data.NonEmptyList
 import cats.effect.IO
+import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.api.trace.SpanKind
+import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
-import kui.config.{AuthConfig, AuthType, OidcConfig, StoreConfig, StoreKafkaConfig}
+import kui.config.{AuthConfig, AuthType, FormUserConfig, OidcConfig, StoreConfig, StoreKafkaConfig, UrlPolicy}
 import kui.identity.domain.AuthMode
 import kui.kernel.Secret
 import kui.kernel.cluster.{BootstrapServers, ClusterSecurity}
-import kui.observability.Telemetry
+import kui.observability.{MetricNames, Telemetry}
 import kui.security.rbac.RbacPolicy
 import kui.security.{JwsPrincipalCodec, SigningKey}
 import kui.testkit.KuiIOSuite
@@ -209,6 +214,108 @@ final class IdentityWiringSuite extends KuiIOSuite {
             assert(server.readiness.nonEmpty)
           }
         }
+    }
+  }
+
+  List(AuthType.Disabled, AuthType.Oidc).foreach { nonFormMode =>
+    test(s"$nonFormMode mode does not load dormant form users or log form sign-in availability") {
+      val dormantUser = FormUserConfig(
+        name = "dormant-admin",
+        passwordHash = Secret("not-even-a-valid-hash"),
+        groups = Set("admins"),
+        mustChangePassword = false
+      )
+      val auth = AuthConfig(
+        authType = nonFormMode,
+        users = List(dormantUser),
+        oidc = Option.when(nonFormMode == AuthType.Oidc)(provider("Corporate SSO"))
+      )
+      FakeStructuredLogger[IO].flatMap { logger =>
+        IdentityWiring
+          .make[IO](
+            auth,
+            RbacPolicy.Disabled,
+            kafkaWithoutEncryption,
+            UrlPolicy.Strict,
+            Telemetry.noop[IO],
+            codec,
+            logger
+          )
+          .use(_ => logger.entries)
+          .map { entries =>
+            assert(
+              entries.forall(!_.message.contains("available for form sign-in")),
+              entries.map(_.message).mkString("\n")
+            )
+          }
+      }
+    }
+  }
+
+  test("form mode validates configured form users and logs form sign-in availability") {
+    val validHash =
+      Secret("pbkdf2-sha256$600000$a2V5c3RyZXRjaGluZw$bm9ib2R5J3NwYXNzd29yZA")
+    val formUser = FormUserConfig(
+      name = "ada",
+      passwordHash = validHash,
+      groups = Set("operators"),
+      mustChangePassword = false
+    )
+    val auth = AuthConfig(authType = AuthType.Form, users = List(formUser), oidc = None)
+    FakeStructuredLogger[IO].flatMap { logger =>
+      IdentityWiring
+        .make[IO](
+          auth,
+          RbacPolicy.Disabled,
+          StoreConfig.Default,
+          UrlPolicy.Strict,
+          Telemetry.noop[IO],
+          codec,
+          logger
+        )
+        .use(_ => logger.entries)
+        .map { entries =>
+          assert(
+            entries.exists(_.message.contains("1 configured account(s) are available for form sign-in")),
+            entries.map(_.message).mkString("\n")
+          )
+        }
+    }
+  }
+
+  test("oidcOf instruments outbound OIDC calls with client spans and kui.upstream.duration metrics") {
+    val loopbackProvider = provider("Corporate SSO").copy(issuer = "https://127.0.0.1:1")
+    val auth = authConfig(AuthType.Oidc, Some(loopbackProvider))
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- IdentityWiring
+          .oidcOf[IO](auth, UrlPolicy.Strict, telemetry, logger)
+          .use(_.start("state-1"))
+        spans <- testkit.finishedSpans
+        metrics <- testkit.collectMetrics
+      } yield {
+        assert(outcome.isLeft, s"expected UrlPolicy.Strict refusal for loopback issuer, got $outcome")
+
+        val clientSpans = spans.filter(span => span.getKind == SpanKind.CLIENT && span.getName == "GET oidc")
+        assertEquals(clientSpans.size, 1, spans.map(s => s"${s.getKind}:${s.getName}").mkString(", "))
+
+        val serviceKey = AttributeKey.stringKey(MetricNames.Attr.Service)
+        val upstreamKey = AttributeKey.stringKey(MetricNames.Attr.Upstream)
+        val durationPoints = metrics
+          .filter(_.getName == MetricNames.UpstreamDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+        assert(
+          durationPoints.exists(point =>
+            point.getAttributes.get(serviceKey) == "identity" &&
+              point.getAttributes.get(upstreamKey) == "oidc" &&
+              point.getCount == 1L
+          ),
+          s"expected kui.upstream.duration point for service=identity, upstream=oidc; got $durationPoints"
+        )
+      }
     }
   }
 }

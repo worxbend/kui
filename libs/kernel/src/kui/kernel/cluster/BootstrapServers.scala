@@ -85,7 +85,8 @@ object BootstrapServers {
   private def isAsciiDigit(c: Char): Boolean = c >= '0' && c <= '9'
 
   private def checkPort(entry: String, port: String): Either[ValidationError, String] =
-    if port.isEmpty || !port.forall(isAsciiDigit) then formatError(entry)
+    if port.isEmpty || (port.length > 1 && port.charAt(0) == '0') || !port.forall(isAsciiDigit) then
+      formatError(entry)
     else
       port.toIntOption match {
         case Some(number) => Port.from(number).leftMap(withBootstrapField).as(entry)
@@ -99,8 +100,26 @@ object BootstrapServers {
     case ValidationError.Invariant(_, rule) => ValidationError.Invariant(Field, rule)
   }
 
+  private def canonicalBrokerKey(entry: String): (String, String) = {
+    val separator = entry.lastIndexOf(':')
+    val host = entry.substring(0, separator).toLowerCase(java.util.Locale.ROOT)
+    val port = entry.substring(separator + 1)
+    (host, port)
+  }
+
   private def rejectDuplicates(entries: List[String]): Either[ValidationError, Unit] = {
-    val duplicates = entries.diff(entries.distinct).distinct
+    val result = entries.foldLeft(
+      (Set.empty[(String, String)], Set.empty[(String, String)], List.empty[String])
+    ) { (state, entry) =>
+      val seen = state._1
+      val reported = state._2
+      val duplicatesRev = state._3
+      val key = canonicalBrokerKey(entry)
+      if !seen.contains(key) then (seen + key, reported, duplicatesRev)
+      else if reported.contains(key) then state
+      else (seen, reported + key, entry :: duplicatesRev)
+    }
+    val duplicates = result._3.reverse
 
     if duplicates.isEmpty then Right(())
     else

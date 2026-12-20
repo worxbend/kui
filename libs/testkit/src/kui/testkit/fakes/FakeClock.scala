@@ -1,6 +1,7 @@
 package kui.testkit.fakes
 
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 import scala.concurrent.duration.FiniteDuration
 
@@ -19,7 +20,7 @@ final class FakeClock[F[_]: Sync] private (state: Ref[F, Instant]) {
   val clock: Clock[F] = new Clock[F] {
     def applicative: cats.Applicative[F] = summon[Sync[F]]
 
-    def monotonic: F[FiniteDuration] = state.get.map(now => FiniteDuration(now.toEpochMilli, "ms"))
+    def monotonic: F[FiniteDuration] = state.get.map(FakeClock.toFiniteDuration)
 
     def realTime: F[FiniteDuration] = monotonic
   }
@@ -31,10 +32,15 @@ final class FakeClock[F[_]: Sync] private (state: Ref[F, Instant]) {
   /** Moves time forward. Negative durations are allowed on purpose: a service whose clock jumps backwards,
     * because an operator corrected it, is a case worth testing.
     */
-  def advance(by: FiniteDuration): F[Unit] = state.update(_.plusMillis(by.toMillis))
+  def advance(by: FiniteDuration): F[Unit] = state.update(_.plusNanos(by.toNanos))
 }
 
 object FakeClock {
+
+  private val NanosPerSecond: Long = 1_000_000_000L
+  private val MaxNanoSecond: Long = Long.MaxValue / NanosPerSecond
+  private val MaxNanoRemainder: Long = Long.MaxValue % NanosPerSecond
+  private val MinNanoSecond: Long = -MaxNanoSecond
 
   /** The instant every KUI suite starts from unless it says otherwise. A fixed, readable value rather than
     * "now", so that a failure message is the same on every machine and every day.
@@ -43,4 +49,15 @@ object FakeClock {
 
   def apply[F[_]: Sync](from: Instant = Epoch): F[FakeClock[F]] =
     Ref.of[F, Instant](from).map(new FakeClock(_))
+
+  private def toFiniteDuration(instant: Instant): FiniteDuration = {
+    val seconds = instant.getEpochSecond
+    val nanos = instant.getNano.toLong
+    val fitsInNanos =
+      (seconds > MinNanoSecond && seconds < MaxNanoSecond) ||
+        (seconds == MaxNanoSecond && nanos <= MaxNanoRemainder) ||
+        seconds == MinNanoSecond
+    if fitsInNanos then FiniteDuration(seconds * NanosPerSecond + nanos, TimeUnit.NANOSECONDS)
+    else FiniteDuration(instant.toEpochMilli, TimeUnit.MILLISECONDS)
+  }
 }

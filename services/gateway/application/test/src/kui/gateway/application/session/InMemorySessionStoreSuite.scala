@@ -261,4 +261,46 @@ final class InMemorySessionStoreSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "sweep handles idle, incremental, and bulk expiration across both pools and prunes retired tombstones"
+  ) {
+    val t0 = java.time.Instant.EPOCH
+    val expiredAt = t0.minusSeconds(3 * 3600)
+    val authPrincipal =
+      kui.security.Principal(kui.kernel.UserName.unsafe("ada"), Set.empty, kui.security.PrincipalKind.Session)
+
+    InMemorySessionStore.resource[IO](shortConfig).use { sessions =>
+      for {
+        // 1. Idle sweep on live sessions returns 0 and leaves all live sessions intact.
+        liveAnon <- List.fill(10)(()).traverse(_ => sessions.create(Principal.Anonymous, t0))
+        liveAuth <- List.fill(10)(()).traverse(_ => sessions.create(authPrincipal, t0))
+        idleRemoved <- sessions.sweep(t0)
+        // 2. Small-fraction incremental sweep (< 50% expired in each pool).
+        _ <- List.fill(2)(()).traverse_(_ => sessions.create(Principal.Anonymous, expiredAt))
+        _ <- sessions.create(authPrincipal, expiredAt)
+        incrementalRemoved <- sessions.sweep(t0)
+        // 3. Large-fraction bulk sweep (>= 50% expired in anonymous pool) plus retired tombstone pruning.
+        _ <- List.fill(15)(()).traverse_(_ => sessions.create(Principal.Anonymous, expiredAt))
+        retiredTarget <- sessions.create(Principal.Anonymous, t0)
+        _ <- sessions.retire(retiredTarget.id, t0)
+        bulkRemoved <- sessions.sweep(t0)
+        // 4. Tombstone-only sweep after retirement grace expires returns 0 while pruning the tombstone.
+        retiredStillValid <- sessions.isRetired(retiredTarget.id, t0.plusSeconds(299))
+        tombstoneOnlyRemoved <- sessions.sweep(t0.plusSeconds(300))
+        retiredAfterGrace <- sessions.isRetired(retiredTarget.id, t0.plusSeconds(300))
+        survivingAnon <- liveAnon.traverse(s => sessions.get(s.id, t0))
+        survivingAuth <- liveAuth.traverse(s => sessions.get(s.id, t0))
+      } yield {
+        assertEquals(idleRemoved, 0)
+        assertEquals(incrementalRemoved, 3)
+        assertEquals(bulkRemoved, 15)
+        assert(retiredStillValid)
+        assertEquals(tombstoneOnlyRemoved, 0)
+        assert(!retiredAfterGrace)
+        assert(survivingAnon.forall(_.isDefined))
+        assert(survivingAuth.forall(_.isDefined))
+      }
+    }
+  }
 }

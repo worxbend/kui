@@ -752,6 +752,152 @@ final class ClientPropertyRendererSuite extends KuiSuite {
       None
     )
     assertEquals(render(gssapi), Left(List("sasl.kerberos.service.name", "sasl.jaas.config.principal")))
+
+    val multiJaas = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.Gssapi(
+        "   ",
+        "kui\nbad@EXAMPLE.COM",
+        Some("/etc/kui/\tbad.keytab"),
+        useTicketCache = false,
+        storeKey = false
+      ),
+      None
+    )
+    assertEquals(
+      render(multiJaas),
+      Left(List("sasl.kerberos.service.name", "sasl.jaas.config.principal", "sasl.jaas.config.keyTab"))
+    )
+
+    val multiScram = ClusterSecurity.Sasl(
+      SaslProtocol.SaslSsl,
+      SaslMechanism.ScramSha512("user\nbad", Secret("kUiS3cr3t-pass\tbad")),
+      None
+    )
+    ClientPropertyRenderer.render(connection(multiScram), ClientPurpose.Admin, "kui-admin-prod") match {
+      case Right(props) => fail(s"expected both JAAS option errors, got ${props.render}")
+      case Left(errors) =>
+        assertEquals(
+          errors.toList.map(_.fieldName),
+          List("sasl.jaas.config.username", "sasl.jaas.config.password")
+        )
+        RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), "kUiS3cr3t-pass")
+    }
+  }
+
+  test("gssapiServiceNameRejectsBlankValues") {
+    List("", "   ").foreach { blank =>
+      val security = ClusterSecurity.Sasl(
+        SaslProtocol.SaslSsl,
+        SaslMechanism.Gssapi(blank, "kui@EXAMPLE.COM", None, useTicketCache = false, storeKey = false),
+        None
+      )
+      assertEquals(render(security), Left(List("sasl.kerberos.service.name")))
+    }
+  }
+
+  test("fromPathStoresRejectBlankAndControlCharacterLocationsAndAccumulate") {
+    val badLocations = List("", "   ", "/etc/kui/\nstore.p12", "/etc/kui/\tstore.p12", "/etc/kui/s\u0000.jks")
+    badLocations.foreach { badPath =>
+      val trustBad = ClusterSecurity.Ssl(
+        TlsConfig.default.copy(
+          truststore = Some(TrustStoreRef(StoreSource.FromPath(badPath), None, StoreType.Pkcs12))
+        )
+      )
+      val keyBad = ClusterSecurity.Ssl(
+        TlsConfig.default.copy(
+          keystore = Some(KeyStoreRef(StoreSource.FromPath(badPath), None, None, StoreType.Jks))
+        )
+      )
+
+      ClientPropertyRenderer.render(connection(trustBad), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(props) => fail(s"expected invalid truststore path '$badPath' to fail, got ${props.render}")
+        case Left(errors) =>
+          assertEquals(errors.toList.map(_.fieldName), List("ssl.truststore.location"))
+          if badPath.trim.length >= 4 then
+            RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), badPath)
+      }
+
+      assertEquals(render(keyBad), Left(List("ssl.keystore.location")))
+    }
+
+    val bothBad = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(StoreSource.FromPath("  "), None, StoreType.Pkcs12)),
+        keystore = Some(KeyStoreRef(StoreSource.FromPath("/etc/kui/\nbad.jks"), None, None, StoreType.Jks))
+      )
+    )
+    assertEquals(render(bothBad), Left(List("ssl.truststore.location", "ssl.keystore.location")))
+  }
+
+  test("tlsEnabledProtocolsAndCipherSuitesRejectEmptyBlankCommaOrControlCharacterEntries") {
+    val invalidLists: List[List[String]] = List(
+      Nil,
+      List(""),
+      List("   "),
+      List("TLSv1.3", ""),
+      List("TLSv1.3,TLSv1.2"),
+      List("TLSv1.3\nTLSv1.2"),
+      List("TLSv1.3\t")
+    )
+
+    invalidLists.foreach { badList =>
+      val badProtocols = ClusterSecurity.Ssl(TlsConfig.default.copy(enabledProtocols = Some(badList)))
+      ClientPropertyRenderer.render(connection(badProtocols), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(props) => fail(s"expected invalid enabledProtocols $badList to fail, got ${props.render}")
+        case Left(errors) =>
+          assertEquals(errors.toList.map(_.fieldName), List("ssl.enabled.protocols"))
+          badList.filter(_.length >= 4).foreach { raw =>
+            RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), raw)
+          }
+      }
+
+      val badCiphers = ClusterSecurity.Ssl(TlsConfig.default.copy(cipherSuites = Some(badList)))
+      ClientPropertyRenderer.render(connection(badCiphers), ClientPurpose.Admin, "kui-admin-prod") match {
+        case Right(props) => fail(s"expected invalid cipherSuites $badList to fail, got ${props.render}")
+        case Left(errors) =>
+          assertEquals(errors.toList.map(_.fieldName), List("ssl.cipher.suites"))
+          badList.filter(_.length >= 4).foreach { raw =>
+            RedactionAssertions.assertNoLeak(errors.toList.map(_.message).mkString("\n"), raw)
+          }
+      }
+    }
+
+    // All four TLS validation failures accumulate together.
+    val allTlsInvalid = ClusterSecurity.Ssl(
+      TlsConfig(
+        truststore = Some(TrustStoreRef(StoreSource.FromPath(""), None, StoreType.Pkcs12)),
+        keystore = Some(KeyStoreRef(StoreSource.FromPath(" "), None, None, StoreType.Jks)),
+        verifyHostname = true,
+        enabledProtocols = Some(Nil),
+        cipherSuites = Some(List("TLS_AES_128_GCM_SHA256,EVIL"))
+      )
+    )
+    assertEquals(
+      render(allTlsInvalid),
+      Left(
+        List(
+          "ssl.truststore.location",
+          "ssl.keystore.location",
+          "ssl.enabled.protocols",
+          "ssl.cipher.suites"
+        )
+      )
+    )
+
+    // Valid lists render comma-separated.
+    val validTls = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        enabledProtocols = Some(List("TLSv1.3", "TLSv1.2")),
+        cipherSuites = Some(List("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"))
+      )
+    )
+    val rendered = values(validTls)
+    assertEquals(rendered.get("ssl.enabled.protocols"), Some("TLSv1.3,TLSv1.2"))
+    assertEquals(
+      rendered.get("ssl.cipher.suites"),
+      Some("TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256")
+    )
   }
 
   property("validationErrorsNeverLeakSecrets") {

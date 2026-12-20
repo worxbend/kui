@@ -372,4 +372,31 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     assert(decode[Direction](""""sideways"""").isLeft)
     assert(decode[IsolationLevel](""""read_all"""").isLeft)
   }
+
+  test("SearchMode and SortOrder Circe decoding failures bound oversized values and escape control chars") {
+    val oversized = "m" * 4096
+    val withControls = "bad\r\n\u001bvalue"
+
+    decode[SearchMode](Json.fromString(oversized).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, s"'${"m" * 128}... (4096 chars)' is not a search mode")
+      case other => fail(s"expected DecodingFailure for oversized SearchMode, got $other")
+    }
+    decode[SearchMode](Json.fromString(withControls).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001bvalue' is not a search mode")
+      case other => fail(s"expected DecodingFailure for control-char SearchMode, got $other")
+    }
+
+    decode[SortOrder](Json.fromString(oversized).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, s"'${"m" * 128}... (4096 chars)' is not a sort order")
+      case other => fail(s"expected DecodingFailure for oversized SortOrder, got $other")
+    }
+    decode[SortOrder](Json.fromString(withControls).noSpaces) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001bvalue' is not a sort order")
+      case other => fail(s"expected DecodingFailure for control-char SortOrder, got $other")
+    }
+  }
 }

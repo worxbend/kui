@@ -15,7 +15,7 @@ import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRec
 import kui.security.rbac.RbacPolicy
 import kui.security.{Principal as SecurityPrincipal, PrincipalKind}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** What signing in with a password does, and — more importantly — what it refuses to do.
   *
@@ -236,6 +236,93 @@ final class LoginUseCaseSuite extends KuiIOSuite {
     } yield {
       assertEquals(entries.map(_.principal.name), List(Ada))
       assertEquals(entries.flatMap(_.detail.get("roles")), List("1"))
+    }
+  }
+
+  test("a failing audit sink does not turn login success, password-change challenge, or refusal into a 500") {
+    val brokenAudit = new AuthAuditSink[IO] {
+      def record(entry: AuthenticationRecord): IO[Unit] =
+        IO.raiseError(new IllegalStateException("audit sink unavailable"))
+    }
+    for {
+      users <- FakeDirectory.make(
+        List(
+          account(name = UserName.unsafe("ada"), mustChangePassword = false),
+          account(name = UserName.unsafe("grace"), mustChangePassword = true)
+        )
+      )
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, brokenAudit, logger)
+      signedIn <- login(Credentials("ada", Secret("correct horse battery staple")))
+      mustChange <- login(Credentials("grace", Secret("correct horse battery staple")))
+      refused <- login(Credentials("ada", Secret("wrong password")))
+    } yield {
+      assert(
+        signedIn.exists {
+          case LoginResult.SignedIn(p) => p.name.value == "ada"
+          case _ => false
+        },
+        signedIn.toString
+      )
+      assert(
+        mustChange.exists {
+          case LoginResult.MustChangePassword(_) => true
+          case _ => false
+        },
+        mustChange.toString
+      )
+      assertEquals(refused, Left(LoginUseCase.Refusal))
+    }
+  }
+
+  test("a failing logger on refusal still writes the audit record and returns the typed refusal") {
+    for {
+      users <- FakeDirectory.make(List(account()))
+      audit <- RecordingAudit.make
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      failingLogger = new FailingStructuredLogger[IO](new RuntimeException("log appender broken"))
+      login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, audit, failingLogger)
+      wrongPassword <- login(Credentials("ada", Secret("hunter2")))
+      unknownUser <- login(Credentials("ghost", Secret("hunter2")))
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(wrongPassword, Left(LoginUseCase.Refusal))
+      assertEquals(unknownUser, Left(LoginUseCase.Refusal))
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Refused, MutationOutcome.Refused))
+      assertEquals(entries.map(_.subject), List("ada", "ghost"))
+    }
+  }
+
+  test("a cancellation requested while recording a login audit entry still completes the audit write") {
+    for {
+      auditStarted <- Deferred[IO, Unit]
+      releaseAudit <- Deferred[IO, Unit]
+      auditCanceled <- Ref.of[IO, Boolean](false)
+      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+      users <- FakeDirectory.make(List(account()))
+      hasher <- FakeHasher.make
+      challenges <- SingleUseTokens.make[IO, UserName]()
+      logger <- FakeStructuredLogger[IO]
+      blockingAudit = new AuthAuditSink[IO] {
+        def record(entry: AuthenticationRecord): IO[Unit] =
+          (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+            .onCancel(auditCanceled.set(true))
+      }
+      login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, blockingAudit, logger)
+      running <- login(Credentials("ada", Secret("correct horse battery staple"))).start
+      _ <- auditStarted.get
+      cancelling <- running.cancel.start
+      _ <- IO.sleep(20.millis)
+      _ <- releaseAudit.complete(())
+      _ <- cancelling.joinWithNever
+      wasCanceled <- auditCanceled.get
+      entries <- records.get
+    } yield {
+      assertEquals(wasCanceled, false, "login audit write must be uncancelable")
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
     }
   }
 }

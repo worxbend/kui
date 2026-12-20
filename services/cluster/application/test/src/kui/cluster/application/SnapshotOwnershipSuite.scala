@@ -277,4 +277,94 @@ final class SnapshotOwnershipSuite extends munit.CatsEffectSuite {
       assert(warnings.exists(_.context.get("refresh.target").contains("capabilities")), warnings.toString)
     }
   }
+
+  test("requestRefreshFibersAreCancelledBeforeSweepAndTopologyCellsFinalize") {
+    val profile = ClusterProfileFixtures.plaintext("prod", "Production")
+
+    TestControl.executeEmbed(for {
+      clock <- FakeClock[IO]()
+      logger <- FakeStructuredLogger[IO]
+      store <- FakeClusterConfigStore.make[IO](List(profile))
+      blockSweep <- Ref.of[IO, Boolean](false)
+      cellsRef <- Ref.of[IO, Option[(SnapshotCell[IO, ClusterTopology], SnapshotCell[IO, TopicSweep])]](None)
+      sweepStarted <- Deferred[IO, Unit]
+      openAtCancel <- Deferred[IO, (Boolean, Boolean)]
+      admin = new ClusterAdmin[IO] {
+        def describeCluster(p: ClusterProfile): IO[Either[KuiError, ClusterDescription]] =
+          IO.pure(Right(TopologyFixtures.defaultDescription))
+        def detectVersion(p: ClusterProfile): IO[Either[KuiError, Option[KafkaVersion]]] =
+          IO.pure(Right(TopologyFixtures.defaultVersion))
+        def describeQuorum(p: ClusterProfile): IO[Either[KuiError, Option[QuorumInfo]]] =
+          IO.pure(Right(None))
+        def brokerConfigs(
+            p: ClusterProfile,
+            broker: BrokerId,
+            docs: Boolean
+        ): IO[Either[KuiError, List[ConfigEntry]]] =
+          IO.pure(Right(Nil))
+        def describeLogDirs(
+            p: ClusterProfile,
+            brokers: NonEmptyList[BrokerId]
+        ): IO[Either[KuiError, PartialResult[BrokerId, List[LogDir]]]] =
+          IO.pure(Right(PartialResult.empty[BrokerId, List[LogDir]]))
+        def sweepPartitions(p: ClusterProfile): IO[Either[KuiError, TopicSweep]] =
+          blockSweep.get.flatMap { blocking =>
+            if blocking then
+              sweepStarted.complete(()) >>
+                IO.never.onCancel {
+                  cellsRef.get.flatMap {
+                    case Some((topoCell, sweepCell)) =>
+                      for {
+                        topoOpen <- IO.race(topoCell.updates.compile.drain, IO.sleep(1.second)).map(_.isRight)
+                        sweepOpen <-
+                          IO.race(sweepCell.updates.compile.drain, IO.sleep(1.second)).map(_.isRight)
+                        _ <- openAtCancel.complete((topoOpen, sweepOpen))
+                      } yield ()
+                    case None =>
+                      openAtCancel.complete((false, false)).void
+                  }
+                }
+            else IO.pure(Right(TopicSweep.emptyCluster))
+          }
+        def capabilities(p: ClusterProfile): IO[ClusterFeatures] =
+          IO.pure(TopologyFixtures.allFeatures)
+      }
+      clockPort = new ClockPort[IO] {
+        def now: IO[Instant] = clock.now
+      }
+      _ <- ClusterRegistry.make[IO](Nil, store, clockPort, logger).use { registry =>
+        ClusterSnapshots
+          .resource[IO](registry, admin, CacheMetrics.noop[IO], ClusterRig.Tuning, logger)
+          .use { snapshots =>
+            for {
+              _ <- ClusterRig.eventually(
+                snapshots
+                  .partitionsOf(profile.id)
+                  .flatMap(_.fold(IO.pure(false))(_.get.map(_.status == SnapshotStatus.Online)))
+              )(identity)
+              topoCell <- snapshots.topologyOf(profile.id).map(_.get)
+              sweepCell <- snapshots.partitionsOf(profile.id).map(_.get)
+              _ <- cellsRef.set(Some((topoCell, sweepCell)))
+              _ <- blockSweep.set(true)
+              requested <- snapshots.requestRefresh(profile.id)
+              _ <- sweepStarted.get
+              _ <- store.setProfiles(Nil)
+              _ <- registry.reload
+              stateAtCancel <- openAtCancel.get
+              topoAfter <- topoCell.updates.compile.toList
+              sweepAfter <- sweepCell.updates.compile.toList
+            } yield {
+              assert(requested)
+              assertEquals(
+                stateAtCancel,
+                (true, true),
+                "requestRefresh fiber must be cancelled before topologyCell and sweepCell finalize"
+              )
+              assertEquals(topoAfter, Nil)
+              assertEquals(sweepAfter, Nil)
+            }
+          }
+      }
+    } yield ())
+  }
 }

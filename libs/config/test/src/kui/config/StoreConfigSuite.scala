@@ -318,4 +318,110 @@ final class StoreConfigSuite extends KuiSuite {
     )
     assertEquals(problems(load(List(yaml))).map(_.key), List("kui.store.minInSyncReplicas"))
   }
+
+  test("storeKafkaSecurityAcceptsYamlListsForEnabledProtocolsAndCipherSuites") {
+    val yaml = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    kafka:
+         |      bootstrapServers:
+         |        - "kafka-1:9092"
+         |      security:
+         |        protocol: SSL
+         |        ssl:
+         |          enabledProtocols:
+         |            - "TLSv1.3"
+         |            - "TLSv1.2"
+         |          cipherSuites:
+         |            - "TLS_AES_256_GCM_SHA384"
+         |            - "TLS_CHACHA20_POLY1305_SHA256"
+         |  clusters:
+         |    - name: Managed
+         |      bootstrapServers:
+         |        - "kafka-1:9092"
+         |      security:
+         |        protocol: SSL
+         |        ssl:
+         |          enabledProtocols:
+         |            - "TLSv1.3"
+         |            - "TLSv1.2"
+         |          cipherSuites:
+         |            - "TLS_AES_256_GCM_SHA384"
+         |            - "TLS_CHACHA20_POLY1305_SHA256"
+         |""".stripMargin
+    )
+
+    val config = loaded(load(List(yaml), Map("KUI_STORE_ENCRYPTIONKEY" -> keyMaterial)))
+    val storeSecurity = config.store.kafka.map(_.security).getOrElse(fail("store kafka missing"))
+    val clusterSecurity = config.clusters.head.security
+
+    assertEquals(storeSecurity, clusterSecurity)
+    storeSecurity match {
+      case ClusterSecurity.Ssl(tls) =>
+        assertEquals(tls.enabledProtocols, Some(List("TLSv1.3", "TLSv1.2")))
+        assertEquals(
+          tls.cipherSuites,
+          Some(List("TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"))
+        )
+      case other => fail(s"expected SSL security, got $other")
+    }
+  }
+
+  test("storeKafkaConfigRedactsPassphrasePasswdAndProxyAuthOverrides") {
+    val properties = Map(
+      "tls.passphrase" -> "passphrase-canary",
+      "my.passwd" -> "passwd-canary",
+      "proxy.auth" -> "auth-canary",
+      "client.id" -> "kui-store"
+    )
+    val kafka = StoreKafkaConfig(
+      kui.kernel.cluster.BootstrapServers.unsafe("kafka-1:9092"),
+      ClusterSecurity.Plaintext,
+      properties
+    )
+
+    assertEquals(ClientPropertyOverrides.isSecretKey("tls.passphrase"), true)
+    assertEquals(ClientPropertyOverrides.isSecretKey("my.passwd"), true)
+    assertEquals(ClientPropertyOverrides.isSecretKey("proxy.auth"), true)
+    assertEquals(
+      ClientPropertyOverrides.redact(properties),
+      Map(
+        "tls.passphrase" -> "***",
+        "my.passwd" -> "***",
+        "proxy.auth" -> "***",
+        "client.id" -> "kui-store"
+      )
+    )
+    assert(!kafka.toString.contains("passphrase-canary"), kafka.toString)
+    assert(!kafka.toString.contains("passwd-canary"), kafka.toString)
+    assert(!kafka.toString.contains("auth-canary"), kafka.toString)
+    assert(kafka.toString.contains("tls.passphrase=***"), kafka.toString)
+  }
+
+  test("storeKafkaPropertiesFromEnvironmentAreRejectedByName") {
+    val yaml = ConfigFixtures.yaml(
+      """|kui:
+         |  store:
+         |    kafka:
+         |      bootstrapServers: ["kafka-1:9092"]
+         |""".stripMargin
+    )
+
+    val found = problems(
+      load(
+        List(yaml),
+        env = Map(
+          "KUI_STORE_ENCRYPTIONKEY" -> keyMaterial,
+          "KUI_STORE_KAFKA_PROPERTIES_CLIENT_DNS_LOOKUP" -> "use_all_dns_ips",
+          "KUI_STORE_KAFKA_PROPERTIES_SSL_CIPHER_SUITES" -> "TLS_AES_256_GCM_SHA384"
+        )
+      )
+    )
+
+    assertEquals(found.map(_.key), List("kui.store.kafka.properties"))
+    assertEquals(found.head.source, ConfigSourceName.Env)
+    assert(found.head.problem.contains("KUI_STORE_KAFKA_PROPERTIES_CLIENT_DNS_LOOKUP"), found.head.problem)
+    assert(found.head.problem.contains("KUI_STORE_KAFKA_PROPERTIES_SSL_CIPHER_SUITES"), found.head.problem)
+    assert(found.head.problem.contains("env:NAME"), found.head.problem)
+  }
 }

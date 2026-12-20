@@ -106,7 +106,7 @@ object PrincipalClaims {
   private def kindFromWire(raw: String, cursor: HCursor): Decoder.Result[PrincipalKind] =
     PrincipalKind
       .fromWire(raw)
-      .toRight(DecodingFailure(s"'$raw' is not a principal kind", cursor.history))
+      .toRight(DecodingFailure(s"'${ValidationError.preview(raw)}' is not a principal kind", cursor.history))
 
   given CanEqual[PrincipalClaims, PrincipalClaims] = CanEqual.derived
 

@@ -226,4 +226,23 @@ final class MutationGuardSuite extends KuiIOSuite {
       assertEquals(logged.head.throwable, None)
     }
   }
+
+  test("a failing logger on read-only refusal still records Refused and returns KUI-READ-ONLY") {
+    for {
+      sink <- RecordingSink.create
+      mutations = MutationGuard.make[IO](
+        new Source(Map.empty),
+        sink,
+        new FailingStructuredLogger[IO](new RuntimeException("log appender unavailable"))
+      )
+      answer <- mutations.guard(caller, readOnlyCluster, payments, elastic, ConnectorOperation.Pause)(
+        IO.raiseError[Either[KuiError, Unit]](new AssertionError("operation ran on read-only cluster"))
+      )
+      written <- sink.written.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(written.map(_.outcome.label), List("refused"))
+      assertEquals(written.map(_.operation), List(ConnectorOperation.Pause))
+    }
+  }
 }

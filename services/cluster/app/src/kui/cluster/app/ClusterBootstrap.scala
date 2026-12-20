@@ -192,6 +192,9 @@ object ClusterBootstrap {
         logger,
         initial = storedVersions(resolved)
       )
+      // Catch up any store changes that arrived between `ClusterRegistry.make` and registering the
+      // change listener above so readiness reflects them immediately.
+      _ <- Resource.eval(registry.reload.void)
       topology = ClusterTopologyUseCase.make[F](registry, snapshots, logger)
       brokers = BrokerDetailUseCase.make[F](registry, snapshots, admin, logger)
       capabilities = CapabilityReportUseCase.make[F](registry, snapshots)

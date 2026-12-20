@@ -890,4 +890,22 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("visibilityFilter delegates to the route set's RbacGuard") {
+    withTestkit { (_, counter, logger) =>
+      val guard = RbacGuard.fromPolicy[IO](
+        topicPolicy(Some("payments\\..*"), Action.TopicView),
+        _ => ClusterFlags.Writable,
+        logger
+      )
+      val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger, guard)
+      val caller = Principal(UserName.unsafe("operator"), Set(ReaderRole), PrincipalKind.Session)
+      val visible = secured.visibilityFilter(caller, Cluster, Resource.Topic, Action.TopicView)
+
+      IO {
+        assert(visible("payments.orders"))
+        assert(!visible("secrets.payroll"))
+      }
+    }
+  }
 }

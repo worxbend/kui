@@ -178,15 +178,29 @@ object TopicConfigChange {
   val MaxConfigValueLength: Int = NewTopicSpec.MaxConfigValueLength
 
   def of(set: Map[String, String], remove: Set[String]): Either[KuiError, TopicConfigChange] =
+    fromSubmitted(set, remove, remove)
+
+  /** Validates raw submitted entries before deduplicating `remove`, enforcing [[MaxConfigEntries]] on the
+    * combined submitted count (`set.size + remove.size`).
+    */
+  def ofEntries(set: Map[String, String], remove: List[String]): Either[KuiError, TopicConfigChange] =
+    fromSubmitted(set, remove, remove.toSet)
+
+  private def fromSubmitted(
+      set: Map[String, String],
+      submittedRemove: Iterable[String],
+      dedupedRemove: => Set[String]
+  ): Either[KuiError, TopicConfigChange] =
     validateConfigEntries(
       set = set,
-      remove = remove,
+      remove = submittedRemove,
       maxEntries = MaxConfigEntries,
       maxKeyLength = MaxConfigKeyLength,
       maxValueLength = MaxConfigValueLength
     ) match {
       case Some(error) => Left(error)
       case None =>
+        val remove = dedupedRemove
         val overlap = set.keySet.intersect(remove)
         if overlap.nonEmpty then
           // Sending both to Kafka in one `incrementalAlterConfigs` is an error whose message names neither
@@ -212,7 +226,7 @@ object TopicConfigChange {
 
 private def validateConfigEntries(
     set: Map[String, String],
-    remove: Set[String],
+    remove: Iterable[String],
     maxEntries: Int,
     maxKeyLength: Int,
     maxValueLength: Int
@@ -220,7 +234,7 @@ private def validateConfigEntries(
   def refuse(rule: String, expected: String): Option[KuiError] =
     Some(DomainError.InvariantViolation(rule, List(FieldError.of("config", expected))))
 
-  if set.size.toLong + remove.size.toLong > maxEntries.toLong then
+  if set.size > maxEntries || remove.sizeIs > (maxEntries - set.size) then
     refuse(
       s"a configuration may specify at most $maxEntries entries",
       s"at most $maxEntries entries"

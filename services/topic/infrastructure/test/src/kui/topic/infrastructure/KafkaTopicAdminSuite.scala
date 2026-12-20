@@ -23,7 +23,6 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.{Node, TopicPartition, TopicPartitionInfo}
 
 import kui.kafka.KafkaClientConfigurationFailure
-import kui.kafka.admin.{LogDir, ReplicaInfo}
 import kui.kernel.error.InfrastructureError
 import kui.kernel.{BrokerId, PartitionId, TopicName}
 import kui.testkit.KuiSuite
@@ -141,30 +140,51 @@ final class KafkaTopicAdminSuite extends KuiSuite {
 
   // ---------------------------------------------------------------------------- size on disk
 
-  private def replica(partition: Int, sizeBytes: Long, isFuture: Boolean = false): ReplicaInfo =
-    ReplicaInfo(topic, PartitionId.unsafe(partition), sizeBytes, offsetLag = 0L, isFuture = isFuture)
+  private def kafkaDir(replicas: (TopicPartition, KafkaReplicaInfo)*): LogDirDescription =
+    new LogDirDescription(null, replicas.toMap.asJava, 10_000L, 9_000L)
 
-  private def dir(path: String, replicas: ReplicaInfo*): LogDir =
-    LogDir(path, error = None, totalBytes = None, usableBytes = None, replicas = replicas.toList)
+  test("replicaSizesFromLogDirs sums across log directories and excludes future replicas") {
+    val tp0 = new TopicPartition(topic.value, 0)
+    val tp1 = new TopicPartition(topic.value, 1)
 
-  test("a partition's size is the disk every copy of it occupies, across brokers and directories") {
-    // Each broker lists the same partition once per copy it stores. Summing is what turns "1 MB on each of
-    // three brokers" into the 3 MB the topic actually costs the cluster.
-    val sizes = KafkaTopicAdmin.sizesOf(
-      List(dir("/data/1", replica(0, 1000L), replica(1, 40L)), dir("/data/2", replica(0, 2000L)))
-    )
+    // Across directories on one broker, non-future replicas are summed while `isFuture = true` copies
+    // written by an in-progress `alterReplicaLogDirs` move are excluded so size is never doubled.
+    val dirs = Map(
+      "/data/1" -> kafkaDir(
+        tp0 -> new KafkaReplicaInfo(1000L, 0L, false),
+        tp1 -> new KafkaReplicaInfo(40L, 0L, false)
+      ),
+      "/data/2" -> kafkaDir(
+        tp0 -> new KafkaReplicaInfo(2000L, 0L, false)
+      ),
+      "/data/3" -> kafkaDir(
+        tp0 -> new KafkaReplicaInfo(900L, 0L, true),
+        tp1 -> new KafkaReplicaInfo(999L, 0L, true)
+      )
+    ).asJava
 
-    assertEquals(sizes.get(new TopicPartition(topic.value, 0)), Some(3000L))
-    assertEquals(sizes.get(new TopicPartition(topic.value, 1)), Some(40L))
+    val sizes = KafkaTopicAdmin.replicaSizesFromLogDirs(dirs)
+
+    assertEquals(sizes, Right(Map(tp0 -> 3000L, tp1 -> 40L)))
   }
 
-  test("a replica being moved between directories is not counted twice") {
-    // `alterReplicaLogDirs` writes a second copy, flagged `isFuture`, until the move finishes. Counting it
-    // would double a partition's reported size for the whole duration of a rebalance.
-    val sizes =
-      KafkaTopicAdmin.sizesOf(List(dir("/data/1", replica(0, 1000L), replica(0, 900L, isFuture = true))))
+  test("mergeSizes sums partition replica sizes across brokers and handles empty and single-broker inputs") {
+    val tp0 = new TopicPartition(topic.value, 0)
+    val tp1 = new TopicPartition(topic.value, 1)
+    val tp2 = new TopicPartition(topic.value, 2)
 
-    assertEquals(sizes.get(new TopicPartition(topic.value, 0)), Some(1000L))
+    assertEquals(KafkaTopicAdmin.mergeSizes(Nil), Map.empty[TopicPartition, Long])
+    assertEquals(KafkaTopicAdmin.mergeSizes(List(Map(tp0 -> 1000L))), Map(tp0 -> 1000L))
+    assertEquals(
+      KafkaTopicAdmin.mergeSizes(
+        List(
+          Map(tp0 -> 1000L, tp1 -> 40L),
+          Map(tp0 -> 2000L, tp2 -> 500L),
+          Map(tp0 -> 300L)
+        )
+      ),
+      Map(tp0 -> 3300L, tp1 -> 40L, tp2 -> 500L)
+    )
   }
 
   test("a partition with a replica on a broker that did not answer reports no size at all") {
@@ -369,8 +389,17 @@ final class KafkaTopicAdminSuite extends KuiSuite {
   }
 
   test(
-    "parseTopicName validates broker-supplied topic names and rejects null, reserved, and illegal values"
+    "validateTopicName and parseTopicName delegate to TopicName.from and reject null, reserved, and illegal values"
   ) {
+    assertEquals(KafkaTopicAdmin.validateTopicName("orders.v1"), Right(TopicName.unsafe("orders.v1")))
+    assertEquals(KafkaTopicAdmin.validateTopicName(null), Left("broker reported a null topic name"))
+    List("", ".", "..", "bad/topic", "bad topic", "a" * 250).foreach { invalid =>
+      assertEquals(
+        KafkaTopicAdmin.validateTopicName(invalid),
+        TopicName.from(invalid).left.map(_.message)
+      )
+    }
+
     assertEquals(KafkaTopicAdmin.parseTopicName("orders.v1"), Some(TopicName.unsafe("orders.v1")))
     assertEquals(KafkaTopicAdmin.parseTopicName(null), None)
     assertEquals(KafkaTopicAdmin.parseTopicName(""), None)

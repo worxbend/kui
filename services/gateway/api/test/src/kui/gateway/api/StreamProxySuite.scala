@@ -615,4 +615,33 @@ final class StreamProxySuite extends CatsEffectSuite {
       assert(withError.last.data.noSpaces.contains(envelope.code), withError.last.data.noSpaces)
     }
   }
+
+  test(
+    "TerminalWatch handles non-zero-offset slices, empty chunks, Discard fast-path, and post-terminal short-circuit"
+  ) {
+    val padded = chunkOf("IGNORED_PREFIXevent: message\ndata: " + "a" * 512)
+    val sliced = padded.drop("IGNORED_PREFIX".length)
+    val restOfDataAndDone = chunkOf("b" * 512 + "\nevent: done\ndata: trailing-after-done\n\n")
+
+    for {
+      watch <- StreamProxy.TerminalWatch[IO]
+      _ <- watch.observe(Chunk.empty[Byte])
+      _ <- watch.observe(sliced)
+      beforeDone <- watch.sawTerminal
+      _ <- watch.observe(chunkOf("c" * 256))
+      stillBeforeDone <- watch.sawTerminal
+      _ <- watch.observe(restOfDataAndDone)
+      afterDone <- watch.sawTerminal
+      // Subsequent chunks after terminal is seen short-circuit cleanly while keeping sawTerminal true.
+      _ <- watch.observe(chunkOf("event: message\ndata: {}\n\n"))
+      afterMore <- watch.sawTerminal
+      retained <- watch.retainedPayloadBytes
+    } yield {
+      assert(!beforeDone)
+      assert(!stillBeforeDone)
+      assert(afterDone)
+      assert(afterMore)
+      assertEquals(retained, 0)
+    }
+  }
 }

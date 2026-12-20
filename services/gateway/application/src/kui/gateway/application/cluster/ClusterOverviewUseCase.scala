@@ -3,6 +3,7 @@ package kui.gateway.application.cluster
 import java.time.Instant
 
 import scala.annotation.unused
+import scala.collection.immutable.TreeMap
 
 import cats.Parallel
 import cats.effect.kernel.{Async, Clock, Ref, Resource}
@@ -21,13 +22,7 @@ import kui.contracts.paging.PageDto
 import kui.contracts.topic.TopicRowDto
 import kui.gateway.application.capability.{CapabilityRegistry, CapabilitySignals}
 import kui.gateway.application.client.{CallContext, ServiceClient}
-import kui.gateway.contract.dto.{
-  ClusterOverviewDto,
-  ClusterOverviewRow,
-  GroupTotalsDto,
-  TopicMagnitudeDto,
-  TopicTotalsDto
-}
+import kui.gateway.contract.dto.{ClusterOverviewDto, ClusterOverviewRow, GroupTotalsDto, TopicTotalsDto}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{CorrelationId, PageRequest, PageSize, PositiveInt, SortOrder}
 import kui.security.Principal
@@ -130,30 +125,39 @@ object ClusterOverviewUseCase {
       maxEntries: Int
   ) {
     def get(principal: Principal): F[Option[(List[ClusterRowDto], Instant)]] =
-      ref.get.map(_.entries.get(principal))
+      ref.get.map(_.entries.get(principal).map(entry => (entry._2, entry._3)))
 
     def put(principal: Principal, rows: List[ClusterRowDto], at: Instant): F[Unit] =
       ref.update { state =>
-        val reordered = principal +: state.order.filterNot(_ == principal)
-        val trimmedOrder =
-          if reordered.size > maxEntries then reordered.take(maxEntries) else reordered
-        val evicted =
-          if reordered.size > maxEntries then reordered.drop(maxEntries) else Vector.empty
-        val updatedEntries =
-          evicted.foldLeft(state.entries.updated(principal, (rows, at)))(_ - _)
-        ScopedCache.State(updatedEntries, trimmedOrder)
+        val seq = state.nextSeq
+        val withoutOldOrder = state.entries.get(principal).fold(state.order)(entry => state.order - entry._1)
+        val withoutOldEntries = state.entries - principal
+        val bounded =
+          if withoutOldEntries.size >= maxEntries then
+            withoutOldOrder.headOption.fold((withoutOldEntries, withoutOldOrder)) {
+              case (oldestSeq, oldestPrincipal) =>
+                (withoutOldEntries - oldestPrincipal, withoutOldOrder - oldestSeq)
+            }
+          else (withoutOldEntries, withoutOldOrder)
+        ScopedCache.State(
+          entries = bounded._1.updated(principal, (seq, rows, at)),
+          order = bounded._2.updated(seq, principal),
+          nextSeq = seq + 1L
+        )
       }
   }
 
   private object ScopedCache {
     final case class State(
-        entries: Map[Principal, (List[ClusterRowDto], Instant)],
-        order: Vector[Principal]
+        entries: Map[Principal, (Long, List[ClusterRowDto], Instant)],
+        // Ordered by monotonic sequence number ascending so oldest-entry eviction is O(log N).
+        order: TreeMap[Long, Principal],
+        nextSeq: Long
     )
 
     def of[F[_]: Async](maxEntries: Int): F[ScopedCache[F]] =
       Ref
-        .of[F, State](State(Map.empty, Vector.empty))
+        .of[F, State](State(Map.empty, TreeMap.empty, 0L))
         .map(new ScopedCache[F](_, math.max(1, maxEntries)))
   }
 
@@ -332,12 +336,9 @@ object ClusterOverviewUseCase {
       }
 
     private def topicTotalsOf(page: PageDto[TopicRowDto]): TopicTotalsDto =
-      TopicTotalsDto.of(
-        page.items.map(topic => TopicMagnitudeDto(topic.name, topic.partitionCount)),
-        // A page that counted nothing is reported as holding exactly what arrived, which makes the
-        // partition total present when the page is the whole list and absent when it may not be.
-        page.page.totalItems.getOrElse(page.items.size.toLong)
-      )
+      // A page that counted nothing is reported as holding exactly what arrived, which makes the
+      // partition total present when the page is the whole list and absent when it may not be.
+      TopicTotalsDto.from(page.items, page.page.totalItems)(_.name, _.partitionCount)
 
     /** One cluster's consumer groups, by state.
       *
@@ -390,11 +391,7 @@ object ClusterOverviewUseCase {
       }
 
     private def groupTotalsOf(page: GroupPageDto): GroupTotalsDto =
-      GroupTotalsDto.of(
-        page.items.map(_.state),
-        page.items.map(_.totalLag),
-        page.page.totalItems.getOrElse(page.items.size.toLong)
-      )
+      GroupTotalsDto.from(page.items, page.page.totalItems)(_.state, _.totalLag)
 
     private def sectionOfError[A](error: KuiError, now: Instant): Section[A] =
       Section.fromEither[A](Left(error), now) match {

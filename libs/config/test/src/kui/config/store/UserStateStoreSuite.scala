@@ -4,13 +4,14 @@ import java.time.Instant
 
 import cats.effect.{IO, Ref}
 import fs2.Stream
-import io.circe.Json
 import io.circe.syntax.*
+import io.circe.{Decoder, Json}
+import org.scalacheck.{Gen, Prop}
 
-import kui.kernel.error.KuiError
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, RoleName, UserName}
 import kui.security.{Principal, PrincipalKind}
-import kui.testkit.KuiIOSuite
+import kui.testkit.{KuiIOSuite, KuiSuite}
 
 final class UserStateStoreSuite extends KuiIOSuite {
 
@@ -102,6 +103,118 @@ final class UserStateStoreSuite extends KuiIOSuite {
       _ = assert(restored.isLeft, restored)
       _ = assertEquals(restored.left.toOption.map(_.code.wire), Some("KUI-STORE-ENVELOPE"))
     } yield ()
+  }
+
+  test("putMessageBrowser rejects out-of-range pageSize without corrupting existing user state") {
+    for {
+      config <- RefStore.create
+      state = UserStateStore[IO](config)
+      _ <- state.putAppearance(cluster, alice, appearance)
+      _ <- state.markAlertsRead(cluster, alice, readAt)
+      tooSmall <- state.putMessageBrowser(cluster, alice, MessageBrowserSettings(0, MessageViewMode.Pages))
+      negative <- state.putMessageBrowser(
+        cluster,
+        alice,
+        MessageBrowserSettings(-5, MessageViewMode.Infinite)
+      )
+      tooLarge <- state.putMessageBrowser(
+        cluster,
+        alice,
+        MessageBrowserSettings(MessageBrowserSettings.MaxPageSize + 1, MessageViewMode.Pages)
+      )
+      _ = List(tooSmall, negative, tooLarge).foreach {
+        case Left(ApplicationError.Invalid(msg, fields)) =>
+          assert(msg.contains("pageSize"), msg)
+          assertEquals(fields, List(FieldError.of("pageSize", msg)))
+        case other => fail(s"expected ApplicationError.Invalid, got $other")
+      }
+      _ = List(tooSmall, negative, tooLarge).foreach { result =>
+        assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Validation))
+      }
+      // Existing fields remain readable and updatable after rejected writes.
+      restored <- state.get(cluster, alice)
+      _ = assertEquals(restored, Right(UserState(Some(appearance), None, Some(readAt))))
+      saved <- state.putMessageBrowser(cluster, alice, messageBrowser)
+      _ = assertEquals(saved, Right(messageBrowser))
+      updatedAppearance = appearance.copy(theme = UiTheme.Light)
+      _ <- state.putAppearance(cluster, alice, updatedAppearance)
+      later = readAt.plusSeconds(120)
+      _ <- state.markAlertsRead(cluster, alice, later)
+      finalState <- state.get(cluster, alice)
+      _ = assertEquals(
+        finalState,
+        Right(UserState(Some(updatedAppearance), Some(messageBrowser), Some(later)))
+      )
+    } yield ()
+  }
+
+  test("MessageBrowserSettings.from validates pageSize boundaries") {
+    assertEquals(
+      MessageBrowserSettings.from(MessageBrowserSettings.MinPageSize, MessageViewMode.Pages),
+      Right(MessageBrowserSettings(MessageBrowserSettings.MinPageSize, MessageViewMode.Pages))
+    )
+    assertEquals(
+      MessageBrowserSettings.from(MessageBrowserSettings.MaxPageSize, MessageViewMode.Infinite),
+      Right(MessageBrowserSettings(MessageBrowserSettings.MaxPageSize, MessageViewMode.Infinite))
+    )
+    assert(MessageBrowserSettings.from(0, MessageViewMode.Pages).isLeft)
+    assert(MessageBrowserSettings.from(-1, MessageViewMode.Pages).isLeft)
+    assert(MessageBrowserSettings.from(MessageBrowserSettings.MaxPageSize + 1, MessageViewMode.Pages).isLeft)
+  }
+}
+
+final class UserStateCodecSuite extends KuiSuite {
+
+  private val genTheme: Gen[UiTheme] = Gen.oneOf(UiTheme.values.toIndexedSeq)
+  private val genAccent: Gen[UiAccent] = Gen.oneOf(UiAccent.values.toIndexedSeq)
+  private val genDensity: Gen[UiDensity] = Gen.oneOf(UiDensity.values.toIndexedSeq)
+  private val genMode: Gen[MessageViewMode] = Gen.oneOf(MessageViewMode.values.toIndexedSeq)
+
+  private val genAppearance: Gen[UiAppearance] =
+    for {
+      theme <- genTheme
+      accent <- genAccent
+      density <- genDensity
+    } yield UiAppearance(theme, accent, density)
+
+  private val genMessageBrowser: Gen[MessageBrowserSettings] =
+    for {
+      pageSize <- Gen.chooseNum(MessageBrowserSettings.MinPageSize, MessageBrowserSettings.MaxPageSize)
+      mode <- genMode
+    } yield MessageBrowserSettings(pageSize, mode)
+
+  private val genInstant: Gen[Instant] =
+    Gen.chooseNum(0L, 4_102_444_800_000L).map(Instant.ofEpochMilli)
+
+  private val genUserState: Gen[UserState] =
+    for {
+      appearance <- Gen.option(genAppearance)
+      browser <- Gen.option(genMessageBrowser)
+      readAt <- Gen.option(genInstant)
+    } yield UserState(appearance, browser, readAt)
+
+  property("MessageBrowserSettings codec round-trips every valid pageSize and mode") {
+    Prop.forAll(genMessageBrowser) { settings =>
+      Decoder[MessageBrowserSettings].decodeJson(settings.asJson) == Right(settings)
+    }
+  }
+
+  property("MessageBrowserSettings codec rejects every out-of-range pageSize") {
+    val genOutOfRange = Gen.oneOf(
+      Gen.chooseNum(Int.MinValue, MessageBrowserSettings.MinPageSize - 1),
+      Gen.chooseNum(MessageBrowserSettings.MaxPageSize + 1, Int.MaxValue)
+    )
+    Prop.forAll(genOutOfRange, genMode) { (pageSize, mode) =>
+      val invalid = MessageBrowserSettings(pageSize, mode)
+      MessageBrowserSettings.from(pageSize, mode).isLeft &&
+      Decoder[MessageBrowserSettings].decodeJson(invalid.asJson).isLeft
+    }
+  }
+
+  property("UserState codec round-trips arbitrary valid states") {
+    Prop.forAll(genUserState) { state =>
+      Decoder[UserState].decodeJson(state.asJson) == Right(state)
+    }
   }
 }
 

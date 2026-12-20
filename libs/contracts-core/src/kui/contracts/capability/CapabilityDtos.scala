@@ -10,7 +10,7 @@ import kui.contracts.ErrorEnvelope.given
 import kui.contracts.KernelCodecs.given
 import kui.contracts.KernelSchemas.given
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, ServiceId}
+import kui.kernel.{ClusterId, ServiceId, ValidationError}
 
 /** Why a feature is not fully available.
   *
@@ -230,7 +230,12 @@ object CapabilityState {
             since <- cursor.get[Instant]("since")
           } yield Unavailable(reason, message, since)
         case other =>
-          Left(io.circe.DecodingFailure(s"'$other' is not a capability status", cursor.history))
+          Left(
+            io.circe.DecodingFailure(
+              s"'${ValidationError.preview(other)}' is not a capability status",
+              cursor.history
+            )
+          )
       },
     (state: CapabilityState) =>
       state match {

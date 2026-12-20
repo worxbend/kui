@@ -7,7 +7,7 @@ import sttp.tapir.server.ServerEndpoint
 import kui.http.principal.SecuredRoutes
 import kui.kernel.ClusterId
 import kui.kernel.browse.PollBudget
-import kui.kernel.error.KuiError
+import kui.kernel.error.{DomainError, FieldError, KuiError}
 import kui.message.application.{BrowseUseCase, TrackEvent, TrackUseCase}
 import kui.message.contract.{TrackEndpoints, TrackHitDto, TrackMatchDto, TrackQueryDto, TrackResultDto}
 import kui.message.domain.{CorrelationKey, MatchOperator, MatchSource, TrackMatch, TrackQuery}
@@ -130,19 +130,34 @@ object TrackRoutes {
 
   /** The request document, as the domain's bounded query. */
   private def queryFor(cluster: ClusterId, request: TrackQueryDto): Either[KuiError, TrackQuery] =
-    TrackQuery.of(
-      cluster = cluster,
-      topics = request.topics,
-      from = request.from,
-      until = request.to,
-      matcher = matcherFor(request.`match`),
-      limit = request.limit,
-      isolation = None,
-      // Correlation is ADR-029's *later* half: it groups hits that belong to one business event, and nothing
-      // asks for it yet. It is passed as absent rather than left out of the mapping so that the day the
-      // request grows the field, this line is where it lands.
-      correlationKey = Option.empty[CorrelationKey]
-    )
+    TrackQuery
+      .of(
+        cluster = cluster,
+        topics = request.topics,
+        from = request.from,
+        until = request.to,
+        matcher = matcherFor(request.`match`),
+        limit = request.limit,
+        isolation = None,
+        // Correlation is ADR-029's *later* half: it groups hits that belong to one business event, and nothing
+        // asks for it yet. It is passed as absent rather than left out of the mapping so that the day the
+        // request grows the field, this line is where it lands.
+        correlationKey = Option.empty[CorrelationKey]
+      )
+      .leftMap(normalizeWireFields)
+
+  private def normalizeWireFields(error: KuiError): KuiError =
+    error match {
+      case DomainError.InvariantViolation(rule, fields) =>
+        DomainError.InvariantViolation(
+          rule,
+          fields.map {
+            case FieldError(Some("until"), restrictions) => FieldError(Some("to"), restrictions)
+            case other => other
+          }
+        )
+      case other => other
+    }
 
   /** The wire's three words, as the domain's operators.
     *

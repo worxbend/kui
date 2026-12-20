@@ -8,6 +8,7 @@ import sttp.tapir.Schema
 
 import kui.contracts.ErrorEnvelope.given
 import kui.contracts.capability.ReasonCode
+import kui.kernel.ValidationError
 import kui.kernel.error.*
 
 /** One part of an aggregated response, which may have failed without failing the whole response.
@@ -71,7 +72,12 @@ object Section {
             since <- cursor.get[Option[Instant]]("since")
           } yield Unavailable(reason, message, since)
         case other =>
-          Left(io.circe.DecodingFailure(s"'$other' is not a section status", cursor.history))
+          Left(
+            io.circe.DecodingFailure(
+              s"'${ValidationError.preview(other)}' is not a section status",
+              cursor.history
+            )
+          )
       },
     (section: Section[A]) =>
       section match {

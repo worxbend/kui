@@ -67,6 +67,7 @@ final case class SeriesWindow[A] private (
 ) {
 
   private val stepMillis: Long = step.toMillis
+  private val stepNanos: Long = stepMillis * 1_000_000L
 
   /** The longest period the ring could ever answer, whatever the clock says.
     *
@@ -185,7 +186,7 @@ final case class SeriesWindow[A] private (
     Option.when(spans(period, now)) {
       val last = bucketStart(now)
       // Bounded by `maxSamples`, because `period` is bounded by `capacityMillis` above.
-      val count = Math.ceil(period.toMillis.toDouble / stepMillis.toDouble).toInt
+      val count = bucketCount(period)
       val firstStart = last.minusMillis((count - 1).toLong * stepMillis)
       val len = samples.length
       val builder = Vector.newBuilder[SeriesBucket[A]]
@@ -217,7 +218,7 @@ final case class SeriesWindow[A] private (
   def valuesOver(period: FiniteDuration, now: Instant): Option[Vector[A]] =
     Option.when(spans(period, now)) {
       val last = bucketStart(now)
-      val count = Math.ceil(period.toMillis.toDouble / stepMillis.toDouble).toInt
+      val count = bucketCount(period)
       val firstStart = last.minusMillis((count - 1).toLong * stepMillis)
       val len = samples.length
       val builder = Vector.newBuilder[A]
@@ -232,6 +233,14 @@ final case class SeriesWindow[A] private (
 
       loop(lowerBound(samples, firstStart))
     }
+
+  /** Exact integer ceiling `ceil(period / step)` at nanosecond resolution.
+    *
+    * Only called when [[spans]] is `true`, so `1L <= period.toNanos <= stepNanos * maxSamples` and the
+    * returned count is guaranteed to lie in `1..maxSamples` with no `Double` rounding or `Long` overflow.
+    */
+  private def bucketCount(period: FiniteDuration): Int =
+    (((period.toNanos - 1L) / stepNanos) + 1L).toInt
 
   private def horizonFor(newest: Instant): Instant = {
     val known = latest.fold(newest)(sample => if sample.at.isAfter(newest) then sample.at else newest)

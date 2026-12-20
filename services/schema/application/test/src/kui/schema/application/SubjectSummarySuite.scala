@@ -5,11 +5,13 @@ import scala.concurrent.duration.DurationInt
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 
-import kui.kernel.{PageRequest, PageSize, PositiveInt, RoleName, SortOrder, UserName}
+import kui.kernel.error.InfrastructureError
+import kui.kernel.{PageRequest, PageSize, PositiveInt, RoleName, SortOrder, Subject, UserName}
 import kui.schema.domain.*
 import kui.security.rbac.*
 import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What a subject list row costs, and what it says when it could not be filled in.
   *
@@ -326,6 +328,53 @@ final class SubjectSummarySuite extends KuiIOSuite {
       assertEquals(askedAfterHidden.sorted, List("orders-01-value", "orders-02-value"))
       // Only the non-empty visible page read global compatibility; the empty hidden page short-circuited.
       assertEquals(globalReads, 1)
+    }
+  }
+
+  test("operational warn logs sanitize control characters in upstream subjects and error messages") {
+    val dirtySubject = Subject.unsafe("orders\r\nforged\u001b[31m\u2028value")
+    val dirtyError = InfrastructureError.Remote(
+      kui.kernel.error.ErrorCode.UpstreamUnavailable,
+      "upstream\r\nforged\u001b[2J\u2029msg",
+      Nil
+    )
+
+    val port = new SchemaRegistryPort[IO] {
+      def subjects = IO.pure(Right(List(dirtySubject)))
+      def summary(subject: Subject) = IO.pure(Left(dirtyError))
+      def versions(subject: Subject) = IO.pure(Right(None))
+      def schema(subject: Subject, version: VersionSelector) = IO.pure(Right(None))
+      def globalCompatibility = IO.pure(Left(dirtyError))
+      def subjectCompatibility(subject: Subject) = IO.pure(Right(None))
+      def register(subject: Subject, proposed: ProposedSchema) = IO.pure(Left(dirtyError))
+      def setGlobalCompatibility(level: CompatibilityLevel) = IO.pure(Left(dirtyError))
+      def setSubjectCompatibility(subject: Subject, level: CompatibilityLevel) = IO.pure(Left(dirtyError))
+      def checkCompatibility(subject: Subject, version: VersionSelector, proposed: ProposedSchema) =
+        IO.pure(Left(dirtyError))
+    }
+
+    val registries = new FakeRegistries(SchemaRig.profiles, Map(SchemaRig.WithRegistry -> port))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      listUseCase = SubjectListUseCase.make[IO](registries, logger)
+      compatUseCase = CompatibilityReadUseCase.make[IO](registries, logger)
+      _ <- listUseCase.list(SchemaRig.WithRegistry, SubjectQuery.Default)
+      _ <- compatUseCase.forSubject(SchemaRig.WithRegistry, dirtySubject)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.size, 3)
+      entries.foreach { entry =>
+        assertEquals(entry.level, "warn")
+        assert(!entry.message.contains('\r') && !entry.message.contains('\n'), entry.message)
+        assert(!entry.message.contains('\u001b') && !entry.message.contains('\u2029'), entry.message)
+        assert(entry.message.contains("\\r\\n"), entry.message)
+        entry.context.get("subject").foreach { logged =>
+          assert(!logged.contains('\r') && !logged.contains('\n'), logged)
+          assert(!logged.contains('\u001b') && !logged.contains('\u2028'), logged)
+          assert(logged.contains("\\r\\n") && logged.contains("\\u001b"), logged)
+        }
+      }
     }
   }
 }

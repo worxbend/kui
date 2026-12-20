@@ -2,7 +2,7 @@ package kui.security.rbac
 
 import java.util.Locale
 
-import scala.annotation.nowarn
+import scala.annotation.{nowarn, tailrec}
 import scala.util.matching.Regex
 
 /** What a permission can be granted over.
@@ -399,20 +399,225 @@ object ResourcePattern {
 
   /** Patterns whose shape can take exponential time on a non-matching input.
     *
-    * A cheap syntactic check, not a decision procedure: it looks for a quantifier applied to a group that
-    * itself ends in a quantifier — `(a+)+`, `(a*)*`, `(a|a)*` — which is the shape behind essentially every
-    * reported regular-expression denial of service. It returns warnings rather than refusing the pattern,
-    * because the operator who wrote it is the only one who can say whether it was deliberate, and because a
-    * false positive that refused start-up would be worse than the risk it guards.
+    * A cheap syntactic check, not a decision procedure: it scans the pattern in a single linear pass for a
+    * repetition quantifier (`*`, `+`, or `{m,n}` with upper bound > 1 / unbounded) applied to a group that
+    * contains a variable repetition quantifier or overlapping alternation branches — `(a+)+`, `(a*)*`,
+    * `((a+))+`, `(a+b?)+`, `(a{1,5})+`, `(a|a)*` — while respecting backslash escapes and `[...]` character
+    * classes so literal characters like `(foo\+)+` or `([a-z+])+` do not false-positive. It returns warnings
+    * rather than refusing the pattern, because the operator who wrote it is the only one who can say whether
+    * it was deliberate, and because a false positive that refused start-up would be worse than the risk it
+    * guards.
     */
   def backtrackingWarnings(raw: String): List[String] =
-    if NestedQuantifier.findFirstIn(raw).isDefined then
+    if hasCatastrophicBacktracking(raw) then
       List(
         s"'$raw' nests one quantifier inside another, which can take exponential time to fail to match; " +
           "consider rewriting it, for example 'orders-.*' rather than '(orders-)+.*'"
       )
     else List.empty
 
-  /** `(`, anything, a quantifier, `)`, a quantifier. Deliberately crude — see the caller's comment. */
-  private val NestedQuantifier: Regex = """\((?:[^()]*[*+])\)[*+{]""".r
+  final private case class GroupFrame(
+      hasRiskyInner: Boolean,
+      branchStart: Int,
+      completedBranches: List[String]
+  )
+
+  private def hasCatastrophicBacktracking(raw: String): Boolean = {
+    val len = raw.length
+
+    @tailrec
+    def scan(index: Int, inCharClass: Boolean, classStart: Int, stack: List[GroupFrame]): Boolean =
+      if index >= len then false
+      else if inCharClass then
+        raw.charAt(index) match {
+          case '\\' => scan(skipEscape(raw, index), inCharClass = true, classStart, stack)
+          case '^' if index == classStart => scan(index + 1, inCharClass = true, classStart + 1, stack)
+          case ']' if index > classStart => scan(index + 1, inCharClass = false, -1, stack)
+          case _ => scan(index + 1, inCharClass = true, classStart, stack)
+        }
+      else
+        raw.charAt(index) match {
+          case '\\' => scan(skipEscape(raw, index), inCharClass = false, -1, stack)
+          case '[' => scan(index + 1, inCharClass = true, index + 1, stack)
+          case '(' =>
+            val bodyStart = skipGroupHeader(raw, index + 1)
+            val frame = GroupFrame(hasRiskyInner = false, branchStart = bodyStart, completedBranches = Nil)
+            scan(bodyStart, inCharClass = false, -1, frame :: stack)
+          case '|' =>
+            stack match {
+              case top :: rest =>
+                val branch = raw.substring(top.branchStart, index)
+                val updated =
+                  top.copy(branchStart = index + 1, completedBranches = branch :: top.completedBranches)
+                scan(index + 1, inCharClass = false, -1, updated :: rest)
+              case Nil =>
+                scan(index + 1, inCharClass = false, -1, Nil)
+            }
+          case ')' =>
+            stack match {
+              case Nil => scan(index + 1, inCharClass = false, -1, Nil)
+              case top :: rest =>
+                val branches =
+                  if top.completedBranches.isEmpty then Nil
+                  else raw.substring(top.branchStart, index) :: top.completedBranches
+                val groupRisky = top.hasRiskyInner || hasOverlappingBranches(branches)
+                parseQuantifier(raw, index + 1) match {
+                  case Some(quantifier) =>
+                    val nextIndex = quantifier._1
+                    val isInnerRep = quantifier._2
+                    val isOuterRep = quantifier._3
+                    if groupRisky && isOuterRep then true
+                    else {
+                      val updatedRest =
+                        if groupRisky || isInnerRep then markTopRisky(rest) else rest
+                      scan(nextIndex, inCharClass = false, -1, updatedRest)
+                    }
+                  case None =>
+                    val updatedRest = if groupRisky then markTopRisky(rest) else rest
+                    scan(index + 1, inCharClass = false, -1, updatedRest)
+                }
+            }
+          case '*' | '+' | '?' | '{' =>
+            parseQuantifier(raw, index) match {
+              case Some(quantifier) =>
+                val nextIndex = quantifier._1
+                val isInnerRep = quantifier._2
+                val updatedStack = if isInnerRep then markTopRisky(stack) else stack
+                scan(nextIndex, inCharClass = false, -1, updatedStack)
+              case None =>
+                scan(index + 1, inCharClass = false, -1, stack)
+            }
+          case _ =>
+            scan(index + 1, inCharClass = false, -1, stack)
+        }
+
+    scan(0, inCharClass = false, -1, Nil)
+  }
+
+  private def markTopRisky(stack: List[GroupFrame]): List[GroupFrame] =
+    stack match {
+      case top :: rest if !top.hasRiskyInner => top.copy(hasRiskyInner = true) :: rest
+      case other => other
+    }
+
+  private def skipEscape(raw: String, backslashIndex: Int): Int = {
+    val len = raw.length
+    if backslashIndex + 1 >= len then len
+    else if raw.charAt(backslashIndex + 1) == 'Q' then {
+      val endQuote = raw.indexOf("\\E", backslashIndex + 2)
+      if endQuote < 0 then len else endQuote + 2
+    } else backslashIndex + 2
+  }
+
+  private def skipGroupHeader(raw: String, afterParen: Int): Int = {
+    val len = raw.length
+    if afterParen >= len || raw.charAt(afterParen) != '?' then afterParen
+    else if afterParen + 1 >= len then afterParen
+    else
+      raw.charAt(afterParen + 1) match {
+        case ':' | '=' | '!' | '>' => afterParen + 2
+        case '<' =>
+          if afterParen + 2 < len && (raw.charAt(afterParen + 2) == '=' || raw.charAt(afterParen + 2) == '!')
+          then afterParen + 3
+          else {
+            @tailrec
+            def findClose(i: Int): Int =
+              if i >= len || raw.charAt(i) == ')' then afterParen
+              else if raw.charAt(i) == '>' then i + 1
+              else findClose(i + 1)
+            findClose(afterParen + 2)
+          }
+        case _ =>
+          @tailrec
+          def findFlagColon(i: Int): Int =
+            if i >= len then afterParen
+            else
+              raw.charAt(i) match {
+                case ':' => i + 1
+                case 'i' | 'd' | 'm' | 's' | 'u' | 'x' | 'U' | '-' => findFlagColon(i + 1)
+                case _ => afterParen
+              }
+          findFlagColon(afterParen + 1)
+      }
+  }
+
+  private def consumeQuantifierModifier(raw: String, index: Int): Int =
+    if index < raw.length && (raw.charAt(index) == '?' || raw.charAt(index) == '+') then index + 1
+    else index
+
+  /** Parses a quantifier at `index`, returning `(nextIndex, isInnerRepetition, isOuterRepetition)`. */
+  private def parseQuantifier(raw: String, index: Int): Option[(Int, Boolean, Boolean)] = {
+    val len = raw.length
+    if index >= len then None
+    else
+      raw.charAt(index) match {
+        case '*' | '+' =>
+          Some((consumeQuantifierModifier(raw, index + 1), true, true))
+        case '?' =>
+          Some((consumeQuantifierModifier(raw, index + 1), false, false))
+        case '{' =>
+          parseBraceQuantifier(raw, index + 1)
+        case _ =>
+          None
+      }
+  }
+
+  private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
+
+  @tailrec
+  private def parseCappedDigits(raw: String, index: Int, acc: Int): (Int, Int) =
+    if index < raw.length && isAsciiDigit(raw.charAt(index)) then {
+      val digit = raw.charAt(index) - '0'
+      val next =
+        if acc > (Int.MaxValue - digit) / 10 then Int.MaxValue
+        else acc * 10 + digit
+      parseCappedDigits(raw, index + 1, next)
+    } else (index, acc)
+
+  private def parseBraceQuantifier(raw: String, start: Int): Option[(Int, Boolean, Boolean)] = {
+    val len = raw.length
+    if start >= len || !isAsciiDigit(raw.charAt(start)) then None
+    else {
+      val first = parseCappedDigits(raw, start, 0)
+      val afterMin = first._1
+      val min = first._2
+      if afterMin >= len then None
+      else
+        raw.charAt(afterMin) match {
+          case '}' =>
+            Some((consumeQuantifierModifier(raw, afterMin + 1), false, min > 1))
+          case ',' =>
+            val afterComma = afterMin + 1
+            if afterComma >= len then None
+            else if raw.charAt(afterComma) == '}' then
+              Some((consumeQuantifierModifier(raw, afterComma + 1), true, true))
+            else if isAsciiDigit(raw.charAt(afterComma)) then {
+              val second = parseCappedDigits(raw, afterComma, 0)
+              val afterMax = second._1
+              val max = second._2
+              if afterMax < len && raw.charAt(afterMax) == '}' && max >= min then
+                Some((consumeQuantifierModifier(raw, afterMax + 1), max > 1 && max > min, max > 1))
+              else None
+            } else None
+          case _ =>
+            None
+        }
+    }
+  }
+
+  private def hasOverlappingBranches(branches: List[String]): Boolean =
+    if branches.size < 2 then false
+    else if branches.contains(".") then true
+    else {
+      val sorted = branches.sorted
+      @tailrec
+      def checkAdjacent(remaining: List[String]): Boolean =
+        remaining match {
+          case first :: second :: tail =>
+            if first == second || (first.nonEmpty && second.startsWith(first)) then true
+            else checkAdjacent(second :: tail)
+          case _ => false
+        }
+      checkAdjacent(sorted)
+    }
 }

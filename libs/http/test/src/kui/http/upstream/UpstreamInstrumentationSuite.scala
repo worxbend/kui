@@ -25,17 +25,14 @@ import kui.kernel.{PositiveInt, ServiceId}
 import kui.observability.{MetricNames, Telemetry, UpstreamInstrumentation, UpstreamOutcome}
 import kui.testkit.fakes.FakeStructuredLogger
 
-/** The client-side half of the observability standard, which had no suite anywhere.
+/** Integration coverage of [[UpstreamInstrumentation]] through [[UpstreamClient]].
   *
-  * `UpstreamInstrumentation` is constructed by exactly one caller — `UpstreamClient`, which is itself
-  * constructed by composition roots — and `UpstreamClientSuite` asserts what came *back* from a call rather
-  * than what the call left behind. Three rules the file argues for at length were therefore held by nothing:
-  * the six-value outcome, the span kind, and the caller's own `traceparent`. Each was reversed with
-  * `libs.http.test` at 150 of 150 and every other `libs` suite green.
-  *
-  * It lives in `libs/http/test` rather than beside its source because this is the module whose test
-  * dependencies already carry an sttp stub, an in-memory trace exporter and a cats `MonadError` — and
-  * `libs/http` is `libs/observability`'s consumer, so the dependency runs the right way.
+  * Direct unit coverage of `UpstreamInstrumentation` (`wrap`, `measureAttempts`, `outcomeOf`, `record`, and
+  * W3C `traceparent` handling) lives in `libs/observability/test`. This suite verifies the wiring between
+  * `UpstreamClient` and `UpstreamInstrumentation` — logical vs attempt duration histograms, deadline and
+  * circuit-open outcomes, logical spans spanning retries and external cancellation,
+  * `kui.upstream.circuit.state` gauge transitions, and `traceparent` preservation — using deterministic
+  * simulated time (`TestControl`) wherever retries, timeouts, or reset windows are exercised.
   */
 final class UpstreamInstrumentationSuite extends CatsEffectSuite {
 
@@ -118,14 +115,14 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
   }
 
   test("logical duration counts once and attempt duration counts each retry separately") {
-    MetricsTestkit.inMemory[IO]().use { testkit =>
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
       val telemetry = Telemetry.fromProviders(TracerProvider.noop[IO], testkit.meterProvider)
       for {
         stub <- UpstreamFixture.recording(ResponseKind.Refused)
         logger <- FakeStructuredLogger[IO]
         _ <- UpstreamClient
           .resource(
-            UpstreamFixture.single().copy(retryBase = 1.millisecond),
+            UpstreamFixture.single().copy(retryBase = 100.milliseconds),
             stub.backend,
             telemetry,
             ServiceId.unsafe("kui-schema"),
@@ -133,26 +130,28 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
           )
           .use(client => basicRequest.get(target).send(client.backend).attempt)
         metrics <- testkit.collectMetrics
-      } yield {
-        val counts = metrics
-          .filter(_.getType == MetricDataType.HISTOGRAM)
-          .map(m => m.getName -> m.getHistogramData.getPoints.asScala.map(_.getCount).sum)
-          .toMap
-        assertEquals(counts.get("kui.upstream.duration"), Some(1L))
-        assertEquals(counts.get("kui.upstream.attempt.duration"), Some(3L))
-      }
+      } yield metrics
+    }
+
+    TestControl.executeEmbed(program).map { metrics =>
+      val counts = metrics
+        .filter(_.getType == MetricDataType.HISTOGRAM)
+        .map(m => m.getName -> m.getHistogramData.getPoints.asScala.map(_.getCount).sum)
+        .toMap
+      assertEquals(counts.get("kui.upstream.duration"), Some(1L))
+      assertEquals(counts.get("kui.upstream.attempt.duration"), Some(3L))
     }
   }
 
   test("logical metrics retain deadline and circuit-open outcomes") {
-    MetricsTestkit.inMemory[IO]().use { testkit =>
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
       val telemetry = Telemetry.fromProviders(TracerProvider.noop[IO], testkit.meterProvider)
       for {
         stub <- UpstreamFixture.recording(ResponseKind.Never)
         logger <- FakeStructuredLogger[IO]
         config = UpstreamFixture
           .single()
-          .copy(callTimeout = 20.milliseconds, failureThreshold = kui.kernel.PositiveInt.unsafe(1))
+          .copy(callTimeout = 1.second, failureThreshold = PositiveInt.unsafe(1))
         _ <- UpstreamClient
           .resource(config, stub.backend, telemetry, ServiceId.unsafe("kui-schema"), logger)
           .use { client =>
@@ -160,28 +159,30 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
               basicRequest.get(target).send(client.backend).attempt
           }
         metrics <- testkit.collectMetrics
-      } yield {
-        val points = metrics
-          .filter(_.getName == "kui.upstream.duration")
-          .flatMap(_.getHistogramData.getPoints.asScala)
-        val key = io.opentelemetry.api.common.AttributeKey.stringKey("outcome")
-        assertEquals(
-          points.map(p => p.getAttributes.get(key) -> p.getCount).toMap,
-          Map("timeout" -> 1L, "circuit_open" -> 1L)
-        )
-      }
+      } yield metrics
+    }
+
+    TestControl.executeEmbed(program).map { metrics =>
+      val points = metrics
+        .filter(_.getName == "kui.upstream.duration")
+        .flatMap(_.getHistogramData.getPoints.asScala)
+      val key = AttributeKey.stringKey("outcome")
+      assertEquals(
+        points.map(p => p.getAttributes.get(key) -> p.getCount).toMap,
+        Map("timeout" -> 1L, "circuit_open" -> 1L)
+      )
     }
   }
 
   test("one logical span covers retries and records external cancellation") {
-    TracesTestkit.inMemory[IO]().use { testkit =>
+    val program = TracesTestkit.inMemory[IO]().use { testkit =>
       val telemetry = Telemetry.fromProviders(testkit.tracerProvider, MeterProvider.noop[IO])
       for {
         stub <- UpstreamFixture.recording(ResponseKind.Refused)
         logger <- FakeStructuredLogger[IO]
         _ <- UpstreamClient
           .resource(
-            UpstreamFixture.single().copy(retryBase = 1.millisecond),
+            UpstreamFixture.single().copy(retryBase = 100.milliseconds),
             stub.backend,
             telemetry,
             ServiceId.unsafe("kui-schema"),
@@ -190,7 +191,7 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
           .use(client => basicRequest.get(target).send(client.backend).attempt)
         entered <- Deferred[IO, Unit]
         hung = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
-          entered.complete(()).void >> IO.never[sttp.client4.Response[sttp.client4.testing.StubBody]]
+          entered.complete(()).void >> IO.never[Response[StubBody]]
         }
         _ <- UpstreamClient
           .resource(UpstreamFixture.single(), hung, telemetry, ServiceId.unsafe("kui-schema"), logger)
@@ -201,11 +202,13 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
             } yield ()
           }
         spans <- testkit.finishedSpans
-      } yield {
-        assertEquals(spans.size, 2)
-        val key = io.opentelemetry.api.common.AttributeKey.stringKey("outcome")
-        assertEquals(spans.map(_.getAttributes.get(key)), List("unreachable", "canceled"))
-      }
+      } yield spans
+    }
+
+    TestControl.executeEmbed(program).map { spans =>
+      assertEquals(spans.size, 2)
+      val key = AttributeKey.stringKey("outcome")
+      assertEquals(spans.map(_.getAttributes.get(key)), List("unreachable", "canceled"))
     }
   }
 

@@ -235,4 +235,121 @@ final class ConsumerRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("guard-less ConsumerRoutes overload enforces CONSUMER_GROUP:VIEW visibility from SecuredRoutes") {
+    import cats.effect.kernel.Ref
+    import org.typelevel.otel4s.metrics.MeterProvider
+    import sttp.client4.impl.cats.implicits.*
+    import sttp.client4.testing.BackendStub
+    import sttp.tapir.server.stub4.TapirStubInterpreter
+
+    import kui.consumer.application.{GroupListUseCase, GroupSnapshot, TopicConsumersView}
+    import kui.consumer.domain.TopicSubscription
+    import kui.http.principal.{PrincipalVerification, RbacGuard}
+    import kui.kernel.RoleName
+    import kui.observability.Telemetry
+    import kui.security.rbac.*
+    import kui.testkit.fakes.FakeStructuredLogger
+
+    val reader = RoleName.unsafe("reader")
+    val hiddenGroup = GroupId.unsafe("payroll-nightly")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = reader,
+          clusters = Set(Cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              Resource.ConsumerGroup,
+              Some(ResourcePattern.compile("order-.*").getOrElse(fail("invalid regex"))),
+              Set(Action.ConsumerGroupView)
+            ),
+            RbacPolicy.permission(
+              Resource.Topic,
+              Some(ResourcePattern.compile(".*").getOrElse(fail("invalid regex"))),
+              Set(Action.TopicView)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val held = GroupSnapshot(
+      version = 1L,
+      summaries = Vector(summary(Group, lag = Some(9L)), summary(hiddenGroup, lag = Some(5_000L))),
+      groups = Map.empty,
+      paceSamples = Map.empty,
+      incompleteCoordinators = 0,
+      takenAt = At
+    )
+    val sub = TopicSubscription(topic = Topic, partitions = Nil)
+    val topicView = TopicConsumersView(
+      topic = Topic,
+      groups = List(summary(Group, lag = Some(9L)), summary(hiddenGroup, lag = Some(5_000L))),
+      freshness = Fresh,
+      computedAt = At,
+      subscriptions = Map(Group -> sub, hiddenGroup -> sub)
+    )
+    val lagUpdates = List(
+      LagUpdate(Group, totalLag = Some(9L), pace = None, state = GroupState.Stable, memberCount = 1),
+      LagUpdate(hiddenGroup, totalLag = Some(5_000L), pace = None, state = GroupState.Stable, memberCount = 1)
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      meter <- MeterProvider.noop[IO].get("kui.consumer")
+      rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+      interceptors <- ConsumerApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+      asked <- Ref.of[IO, List[GroupId]](Nil)
+      snapshots = new StubSnapshots(held)
+      guard = RbacGuard.fromPolicy[IO](policy, _ => ClusterFlags.Writable, logger)
+      secured = ConsumerApi.Securing[IO](codec, rejections, logger, guard)
+      // Built through the 6-arg overload without passing `guard` a second time.
+      routes = ConsumerRoutes[IO](
+        GroupListUseCase.make[IO](snapshots),
+        new StubDetail(detailView(Group), asked),
+        new StubLag(lagView(lagUpdates, gone = List(Group, hiddenGroup))),
+        new StubForTopic(topicView),
+        snapshots,
+        secured
+      )
+      backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+        .whenServerEndpointsRunLogic(routes)
+        .backend()
+      listPath = path("/consumer-groups")
+      lagPath = path("/consumer-groups/lag")
+      topicPath = path(s"/topics/${Topic.value}/consumer-groups")
+      listToken <- token(listPath, roles = Set(reader))
+      lagToken <- token(lagPath, roles = Set(reader))
+      topicToken <- token(topicPath, roles = Set(reader))
+      listResp <- basicRequest
+        .get(uri"${uri(listPath)}")
+        .header(kui.contracts.KuiEndpoint.PrincipalHeader, listToken.value)
+        .response(asStringAlways)
+        .send(backend)
+      lagResp <- basicRequest
+        .get(uri"${uri(lagPath)}")
+        .header(kui.contracts.KuiEndpoint.PrincipalHeader, lagToken.value)
+        .response(asStringAlways)
+        .send(backend)
+      topicResp <- basicRequest
+        .get(uri"${uri(topicPath)}")
+        .header(kui.contracts.KuiEndpoint.PrincipalHeader, topicToken.value)
+        .response(asStringAlways)
+        .send(backend)
+    } yield {
+      assertEquals(listResp.code, StatusCode.Ok, listResp.body)
+      assert(listResp.body.contains(Group.value), listResp.body)
+      assert(!listResp.body.contains(hiddenGroup.value), s"hidden group leaked in list: ${listResp.body}")
+
+      assertEquals(lagResp.code, StatusCode.Ok, lagResp.body)
+      assert(lagResp.body.contains(Group.value), lagResp.body)
+      assert(!lagResp.body.contains(hiddenGroup.value), s"hidden group leaked in lag: ${lagResp.body}")
+
+      assertEquals(topicResp.code, StatusCode.Ok, topicResp.body)
+      assert(topicResp.body.contains(Group.value), topicResp.body)
+      assert(!topicResp.body.contains(hiddenGroup.value), s"hidden group leaked in topic: ${topicResp.body}")
+    }
+  }
 }

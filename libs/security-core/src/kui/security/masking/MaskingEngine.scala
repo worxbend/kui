@@ -163,11 +163,96 @@ object MaskingEngine {
       kind match {
         case PayloadKind.Text => maskTextApplicable(applicable, text)
         case PayloadKind.Json =>
-          parser.parse(text) match {
-            case Right(json) => maskJsonApplicable(applicable, json).noSpaces
-            case Left(_) => maskTextApplicable(applicable, text)
+          try
+            parser.parse(text) match {
+              case Right(json) => renderNoSpaces(maskJsonApplicable(applicable, json))
+              case Left(_) => maskTextApplicable(applicable, text)
+            }
+          catch {
+            case _: StackOverflowError => maskTextApplicable(applicable, text)
           }
       }
+
+  private enum RenderStep {
+    case Emit(json: Json)
+    case ArrayNext(values: Vector[Json], index: Int)
+    case ObjectNext(entries: Vector[(String, Json)], index: Int)
+  }
+
+  /** Stack-safe compact JSON serializer matching Circe's `Json.noSpaces` byte for byte.
+    *
+    * Circe 0.14's `Printer.noSpaces` recurses directly on the JVM call stack for nested arrays and objects,
+    * which throws `StackOverflowError` on documents nested several thousand levels deep. Leaf encoding still
+    * delegates to Circe so string escaping and number formatting stay identical.
+    */
+  private[masking] def renderNoSpaces(root: Json): String = {
+    val sb = new java.lang.StringBuilder()
+
+    @tailrec
+    def loop(stack: List[RenderStep]): Unit =
+      stack match {
+        case Nil => ()
+        case RenderStep.Emit(json) :: rest =>
+          val next = json.fold(
+            jsonNull = {
+              val _ = sb.append("null")
+              rest
+            },
+            jsonBoolean = flag => {
+              val _ = sb.append(if flag then "true" else "false")
+              rest
+            },
+            jsonNumber = _ => {
+              val _ = sb.append(json.noSpaces)
+              rest
+            },
+            jsonString = _ => {
+              val _ = sb.append(json.noSpaces)
+              rest
+            },
+            jsonArray = values =>
+              if values.isEmpty then {
+                val _ = sb.append("[]")
+                rest
+              } else {
+                val _ = sb.append('[')
+                RenderStep.Emit(values(0)) :: RenderStep.ArrayNext(values, 1) :: rest
+              },
+            jsonObject = obj => {
+              val entries = obj.toVector
+              if entries.isEmpty then {
+                val _ = sb.append("{}")
+                rest
+              } else {
+                val first = entries(0)
+                val _ = sb.append('{').append(Json.fromString(first._1).noSpaces).append(':')
+                RenderStep.Emit(first._2) :: RenderStep.ObjectNext(entries, 1) :: rest
+              }
+            }
+          )
+          loop(next)
+        case RenderStep.ArrayNext(values, index) :: rest =>
+          if index >= values.length then {
+            val _ = sb.append(']')
+            loop(rest)
+          } else {
+            val _ = sb.append(',')
+            loop(RenderStep.Emit(values(index)) :: RenderStep.ArrayNext(values, index + 1) :: rest)
+          }
+        case RenderStep.ObjectNext(entries, index) :: rest =>
+          if index >= entries.length then {
+            val _ = sb.append('}')
+            loop(rest)
+          } else {
+            val entry = entries(index)
+            val _ = sb.append(',').append(Json.fromString(entry._1).noSpaces).append(':')
+            loop(RenderStep.Emit(entry._2) :: RenderStep.ObjectNext(entries, index + 1) :: rest)
+          }
+      }
+
+    loop(List(RenderStep.Emit(root)))
+    sb.toString
+  }
 
   private def maskHeadersApplicable(
       applicable: List[MaskingRule],

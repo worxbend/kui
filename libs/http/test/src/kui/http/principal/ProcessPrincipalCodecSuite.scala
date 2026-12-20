@@ -13,7 +13,7 @@ import munit.CatsEffectSuite
 
 import kui.config.PrincipalKeyConfig
 import kui.kernel.{Secret, ServiceId, UserName}
-import kui.security.{PrincipalClaims, PrincipalKind, RequestDigest}
+import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The three answers a starting service process can give about who it will believe, and the refusal.
@@ -44,10 +44,34 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
     }
   }
 
+  private def roundTrip(codec: PrincipalCodec[IO], at: Instant): IO[Principal] = {
+    val service = ServiceId.unsafe("topic")
+    val digest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
+    val claims = PrincipalClaims(
+      subject = UserName.unsafe("operator"),
+      roles = Set.empty,
+      kind = PrincipalKind.Session,
+      sessionRef = None,
+      issuedAt = at,
+      expiresAt = at.plusSeconds(60L),
+      audience = service,
+      requestDigest = digest
+    )
+    for {
+      token <- codec.sign(claims)
+      verified <- codec.verify(token, service, digest, at)
+    } yield verified.fold(err => fail(s"expected verified principal, got $err"), identity)
+  }
+
   test("aLongEnoughKeyBuildsACodec") {
-    FakeStructuredLogger[IO].map { logger =>
+    val expected = Principal(UserName.unsafe("operator"), Set.empty, PrincipalKind.Session)
+    FakeStructuredLogger[IO].flatMap { logger =>
       val key = PrincipalKeyConfig("ok", Secret("x" * 32), Instant.EPOCH)
-      assert(ProcessPrincipalCodec.make[IO](List(key), Map.empty, logger).isRight)
+      val codecResource = ProcessPrincipalCodec
+        .make[IO](List(key), Map.empty, logger)
+        .fold(err => fail(s"expected signed codec, got refusal: $err"), identity)
+
+      codecResource.use(roundTrip(_, Instant.EPOCH)).map(assertEquals(_, expected))
     }
   }
 
@@ -102,17 +126,34 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
         PrincipalKeyConfig("k1", Secret("b" * 32), Instant.EPOCH.plusSeconds(60L))
       )
       val hatch = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
-      assert(ProcessPrincipalCodec.make[IO](keys, hatch, logger).isLeft)
+      val built = ProcessPrincipalCodec.make[IO](keys, hatch, logger)
+      assertEquals(
+        built.left.toOption,
+        Some(ProcessPrincipalCodec.duplicateKeyIdsRefusal(NonEmptyList.one("k1")))
+      )
     }
   }
 
   test("distinct key ids across a rotation build a codec") {
-    FakeStructuredLogger[IO].map { logger =>
+    val expected = Principal(UserName.unsafe("operator"), Set.empty, PrincipalKind.Session)
+    FakeStructuredLogger[IO].flatMap { logger =>
       val keys = List(
         PrincipalKeyConfig("k-2025", Secret("a" * 32), Instant.EPOCH),
         PrincipalKeyConfig("k-2026", Secret("b" * 32), Instant.parse("2026-01-01T00:00:00Z"))
       )
-      assert(ProcessPrincipalCodec.make[IO](keys, Map.empty, logger).isRight)
+      val codecResource = ProcessPrincipalCodec
+        .make[IO](keys, Map.empty, logger)
+        .fold(err => fail(s"expected rotation codec, got refusal: $err"), identity)
+
+      codecResource.use { codec =>
+        for {
+          beforeRotation <- roundTrip(codec, Instant.EPOCH)
+          afterRotation <- roundTrip(codec, Instant.parse("2026-06-01T00:00:00Z"))
+        } yield {
+          assertEquals(beforeRotation, expected)
+          assertEquals(afterRotation, expected)
+        }
+      }
     }
   }
 
@@ -178,7 +219,10 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
       } yield {
         assertEquals(stderrOutput, "", "constructing unsigned Resource must not write to Console.err")
         assertEquals(entriesBeforeUse, Nil, "constructing unsigned Resource must not log until acquired")
-        assert(verified.isRight, verified.toString)
+        assertEquals(
+          verified,
+          Right(Principal(UserName.unsafe("operator"), Set.empty, PrincipalKind.Session))
+        )
         assertEquals(
           entriesAfterUse.count(e => e.level == "warn" && e.message == ProcessPrincipalCodec.UnsignedWarning),
           1

@@ -6858,7 +6858,8 @@
           "headers",
           "keySize",
           "valueSize",
-          "headersSize"
+          "headersSize",
+          "deserializeErrors"
         ],
         "properties" : {
           "partition" : {
@@ -7361,6 +7362,9 @@
         "title" : "ProduceResultDto",
         "description" : "Where every record this request wrote landed",
         "type" : "object",
+        "required" : [
+          "records"
+        ],
         "properties" : {
           "records" : {
             "type" : "array",
@@ -7543,6 +7547,9 @@
         "title" : "PurgeResultDto",
         "description" : "What a purge deleted, and which partitions refused it",
         "type" : "object",
+        "required" : [
+          "purged"
+        ],
         "properties" : {
           "purged" : {
             "type" : "array",
@@ -7836,7 +7843,8 @@
         "description" : "Copy offset ranges into another topic, byte for byte",
         "type" : "object",
         "required" : [
-          "toTopic"
+          "toTopic",
+          "ranges"
         ],
         "properties" : {
           "toTopic" : {
@@ -8790,13 +8798,23 @@
         ],
         "properties" : {
           "source" : {
-            "type" : "string"
+            "type" : "string",
+            "enum" : [
+              "value",
+              "key",
+              "header"
+            ]
           },
           "header" : {
             "type" : "string"
           },
           "operator" : {
-            "type" : "string"
+            "type" : "string",
+            "enum" : [
+              "equals",
+              "contains",
+              "matches"
+            ]
           },
           "value" : {
             "type" : "string"
@@ -8808,6 +8826,7 @@
         "description" : "Find one value across several topics inside a closed time window",
         "type" : "object",
         "required" : [
+          "topics",
           "match",
           "from",
           "to"
@@ -8842,6 +8861,7 @@
         "description" : "What a track found, how much it read, and whether it stopped early",
         "type" : "object",
         "required" : [
+          "hits",
           "scanned",
           "matched",
           "truncated"

@@ -1511,6 +1511,89 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
 
     TestControl.executeEmbed(program)
   }
+
+  test("childStreamSendSelfCancellationTriggersBackoffReconnectInsteadOfKillingSubscriptionLoop") {
+    TestControl.executeEmbed(
+      for {
+        attempts <- Ref.of[IO, Int](0)
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = silent))
+        selfCancelingBackend =
+          new sttp.client4.wrappers.DelegateBackend[IO, sttp.capabilities.fs2.Fs2Streams[IO]](
+            fake.backend
+          ) with sttp.client4.StreamBackend[IO, sttp.capabilities.fs2.Fs2Streams[IO]] {
+            override def send[T](
+                request: sttp.client4.GenericRequest[
+                  T,
+                  sttp.capabilities.fs2.Fs2Streams[IO] & sttp.capabilities.Effect[IO]
+                ]
+            ): IO[sttp.client4.Response[T]] =
+              if request.uri.path.endsWith(List("stream")) then
+                attempts.updateAndGet(_ + 1).flatMap { attempt =>
+                  if attempt == 1 then IO.canceled *> fake.backend.send(request)
+                  else fake.backend.send(request)
+                }
+              else fake.backend.send(request)
+          }
+        logger <- kui.testkit.fakes.FakeStructuredLogger[IO]
+        outcome <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            selfCancelingBackend,
+            kui.security.PrincipalCodec.inProcess[IO],
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            logger
+          )
+          .use { profiles =>
+            for {
+              // First attempt self-cancels; after reconnect backoff (~1s) the second attempt connects.
+              _ <- IO.sleep(3.seconds)
+              health <- profiles.health
+              warnings <- logger.entries.map(_.filter(_.level == "warn"))
+              totalAttempts <- attempts.get
+            } yield (health, warnings, totalAttempts)
+          }
+      } yield {
+        assertEquals(outcome._1.subscribed, true, "subscriptionLoop must stay alive and reconnect")
+        assertEquals(outcome._2.size, 1, s"expected one disconnect warning, got ${outcome._2}")
+        assertEquals(outcome._3, 2, "expected second stream open attempt after self-cancellation")
+      }
+    )
+  }
+
+  test("failingLoggerOnStreamDisconnectDoesNotKillSubscriptionLoop") {
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = None))
+        failingLogger = new kui.testkit.fakes.FailingStructuredLogger[IO](
+          new RuntimeException("log sink down")
+        )
+        healthAfterRecovery <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            fake.backend,
+            kui.security.PrincipalCodec.inProcess[IO],
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            failingLogger
+          )
+          .use { profiles =>
+            for {
+              _ <- IO.sleep(2.seconds)
+              _ <- fake.update(_.copy(events = silent))
+              _ <- IO.sleep(5.seconds)
+              health <- profiles.health
+            } yield health
+          }
+      } yield assertEquals(
+        healthAfterRecovery.subscribed,
+        true,
+        "subscriptionLoop must recover even when disconnect logging fails"
+      )
+    )
+  }
 }
 
 /** The backoff curve, on its own.

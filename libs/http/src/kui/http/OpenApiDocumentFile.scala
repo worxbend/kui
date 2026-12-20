@@ -14,35 +14,65 @@ import java.nio.file.{Files, Path}
   */
 object OpenApiDocumentFile {
 
+  private[http] val UsageMessage: String =
+    "usage: OpenApiDocument <path to openapi.json> [--check]"
+
   /** `OpenApiDocument <path> [--check]`, for a service that commits one document. `module` is the Mill module
     * whose `openApi` command regenerates it, named in the failure so the fix is one copy-paste away.
     */
-  def main(args: Array[String], module: String, render: => String): Unit = {
-    val path = args.headOption.getOrElse {
-      Console.err.println("usage: OpenApiDocument <path to openapi.json> [--check]")
-      sys.exit(2)
-    }
-    emit(path, render, args.contains("--check"), module)
-  }
+  def main(args: Array[String], module: String, render: => String): Unit =
+    finish(run(args, module, render))
 
   /** Writes `expected` to `target`, or checks that `target` already holds exactly `expected`, exiting 1 when
     * it is missing or stale.
     */
-  def emit(target: String, expected: String, check: Boolean, module: String): Unit = {
-    val file = Path.of(target)
+  def emit(target: String, expected: String, check: Boolean, module: String): Unit =
+    finish(execute(Path.of(target), expected, check, module))
+
+  private[http] def run(
+      args: Array[String],
+      module: String,
+      render: => String
+  ): Either[(Int, String), Option[String]] =
+    args.headOption match {
+      case None => Left((2, UsageMessage))
+      case Some(path) => execute(Path.of(path), render, args.contains("--check"), module)
+    }
+
+  private[http] def execute(
+      target: Path,
+      expected: String,
+      check: Boolean,
+      module: String
+  ): Either[(Int, String), Option[String]] = {
+    val label = target.toString
     if !check then {
-      Option(file.getParent).foreach(Files.createDirectories(_))
-      Files.writeString(file, expected)
-      println(s"wrote $target")
-    } else if !Files.exists(file) then {
-      Console.err.println(s"$target does not exist; run ./mill $module.openApi")
-      sys.exit(1)
-    } else if Files.readString(file) != expected then {
-      Console.err.println(
-        s"$target is out of date with the endpoints it is generated from; " +
-          s"run ./mill $module.openApi and commit the result"
+      Option(target.getParent).foreach { parent =>
+        val _ = Files.createDirectories(parent)
+      }
+      val _ = Files.writeString(target, expected)
+      Right(Some(s"wrote $label"))
+    } else if !Files.exists(target) then {
+      Left((1, s"$label does not exist; run ./mill $module.openApi"))
+    } else if Files.readString(target) != expected then {
+      Left(
+        (
+          1,
+          s"$label is out of date with the endpoints it is generated from; " +
+            s"run ./mill $module.openApi and commit the result"
+        )
       )
-      sys.exit(1)
+    } else {
+      Right(None)
     }
   }
+
+  private def finish(outcome: Either[(Int, String), Option[String]]): Unit =
+    outcome match {
+      case Right(Some(message)) => println(message)
+      case Right(None) => ()
+      case Left((code, message)) =>
+        Console.err.println(message)
+        sys.exit(code)
+    }
 }

@@ -1,5 +1,7 @@
 package kui.schema.api
 
+import cats.syntax.all.*
+
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{PageRequest, PageSize, PositiveInt, Subject}
 import kui.schema.contract.dto.*
@@ -186,6 +188,74 @@ object SchemaMapping {
           Nil
         )
       )
+
+  /** Validates every schema reference in a request body instead of silently dropping malformed entries. */
+  def references(dtos: List[SchemaReferenceDto]): Either[KuiError, List[SchemaReference]] =
+    dtos.zipWithIndex.traverse { case (reference, index) =>
+      val fieldPrefix = s"references[$index]"
+      val nameResult: Either[KuiError, String] =
+        if reference.name.trim.isEmpty then
+          Left(
+            ApplicationError.Invalid(
+              s"$fieldPrefix.name must not be blank",
+              List(FieldError.of(s"$fieldPrefix.name", "must not be blank"))
+            )
+          )
+        else if reference.name.exists(ch => ch <= 0x1f || ch == 0x7f) then
+          Left(
+            ApplicationError.Invalid(
+              s"$fieldPrefix.name must not contain control characters",
+              List(FieldError.of(s"$fieldPrefix.name", "must not contain control characters"))
+            )
+          )
+        else Right(reference.name)
+
+      val subjectResult: Either[KuiError, Subject] =
+        subject(reference.subject).left.map {
+          case invalid: ApplicationError.Invalid =>
+            invalid.copy(fields =
+              invalid.fields.map(detail => detail.copy(field = Some(s"$fieldPrefix.subject")))
+            )
+          case other => other
+        }
+
+      val versionResult: Either[KuiError, SchemaVersion] =
+        SchemaVersion
+          .from(reference.version)
+          .left
+          .map(_ =>
+            ApplicationError.Invalid(
+              s"$fieldPrefix.version must be a positive integer",
+              List(FieldError.of(s"$fieldPrefix.version", "must be a positive integer"))
+            )
+          )
+
+      for {
+        validName <- nameResult
+        validSubject <- subjectResult
+        validVersion <- versionResult
+      } yield SchemaReference(validName, validSubject, validVersion)
+    }
+
+  /** Validating counterpart to [[toRegister]] that refuses malformed references with `400 KUI-VALIDATION`. */
+  def validateToRegister(request: RegisterSchemaRequest): Either[KuiError, ProposedSchema] =
+    references(request.references).map(validReferences =>
+      ProposedSchema(
+        format = SchemaFormat.fromRegistry(Some(request.schemaType)),
+        definition = request.definition,
+        references = validReferences
+      )
+    )
+
+  /** Validating counterpart to [[proposed]] that refuses malformed references with `400 KUI-VALIDATION`. */
+  def validateProposed(request: CompatibilityCheckRequest): Either[KuiError, ProposedSchema] =
+    references(request.references).map(validReferences =>
+      ProposedSchema(
+        format = SchemaFormat.fromRegistry(Some(request.schemaType)),
+        definition = request.definition,
+        references = validReferences
+      )
+    )
 
   /** A proposed schema from the browser.
     *

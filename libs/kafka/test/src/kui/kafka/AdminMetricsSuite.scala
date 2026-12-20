@@ -1,5 +1,6 @@
 package kui.kafka
 
+import java.time.Instant
 import java.util.concurrent.{
   CompletionException,
   ExecutionException,
@@ -13,10 +14,12 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO}
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.sdk.metrics.data.MetricData
+import org.apache.kafka.common.config.ConfigException
 import org.apache.kafka.common.errors.*
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
 import kui.kernel.ClusterId
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, InfrastructureError, KuiError}
 import kui.observability.{MetricNames, Telemetry, UpstreamOutcome}
 import kui.testkit.KuiIOSuite
 
@@ -110,6 +113,70 @@ final class AdminMetricsSuite extends KuiIOSuite {
       AdminMetrics.outcomeOf(Left(new CompletionException(new IllegalStateException("unexpected")))),
       UpstreamOutcome.ServerError
     )
+  }
+
+  test(
+    "outcomeOf aligns RetriableException, AuthenticationException, ConfigException, and UnknownServerException with KafkaErrorMapper"
+  ) {
+    val unreachableErrors: List[Throwable] = List(
+      new ConfigException("bootstrap.servers", "bad:host", "invalid"),
+      new AuthenticationException("custom auth failure"),
+      new DisconnectException("disconnected"),
+      new NetworkException("network broken"),
+      new CoordinatorNotAvailableException("coordinator unavailable"),
+      new LeaderNotAvailableException("leader unavailable"),
+      new NotLeaderOrFollowerException("not leader"),
+      new NotEnoughReplicasException("not enough replicas")
+    )
+    unreachableErrors.foreach { failure =>
+      assertEquals(AdminMetrics.outcomeOf(Left(failure)), UpstreamOutcome.Unreachable, failure.toString)
+    }
+
+    assertEquals(
+      AdminMetrics.outcomeOf(Left(new UnknownServerException("broker 500"))),
+      UpstreamOutcome.ServerError
+    )
+    assertEquals(
+      AdminMetrics.outcomeOf(Left(new CompletionException(new UnknownServerException("wrapped 500")))),
+      UpstreamOutcome.ServerError
+    )
+
+    // AdminInvalidation.reconnectClasses remains the closed four-class set.
+    assertEquals(
+      AdminInvalidation.reconnectClasses,
+      Set[Class[? <: Throwable]](
+        classOf[TimeoutException],
+        classOf[SaslAuthenticationException],
+        classOf[SslAuthenticationException],
+        classOf[BrokerNotAvailableException]
+      )
+    )
+  }
+
+  test("outcomeOf classifies KafkaClientConfigurationFailure algebraically across every KuiError branch") {
+    val cases: List[(KuiError, UpstreamOutcome)] = List(
+      InfrastructureError.Timeout("admin", 5000L) -> UpstreamOutcome.Timeout,
+      InfrastructureError.Unreachable("kafka", "cannot reach") -> UpstreamOutcome.Unreachable,
+      InfrastructureError.AuthFailed("kafka") -> UpstreamOutcome.Unreachable,
+      InfrastructureError.CircuitOpen("kafka", Instant.EPOCH) -> UpstreamOutcome.Unreachable,
+      InfrastructureError.Upstream("kafka", 502) -> UpstreamOutcome.ServerError,
+      InfrastructureError.Remote(ErrorCode.UpstreamUnavailable, "remote down", Nil) ->
+        UpstreamOutcome.ServerError,
+      InfrastructureError.SerdeUnavailable("SchemaRegistry", "down") -> UpstreamOutcome.ServerError,
+      ApplicationError.Unsupported("aws-msk-iam") -> UpstreamOutcome.ClientError,
+      ApplicationError.Invalid("bad config", Nil) -> UpstreamOutcome.ClientError,
+      DomainError.InvariantViolation("bad property", Nil) -> UpstreamOutcome.ClientError
+    )
+
+    cases.foreach { (error, expected) =>
+      val wrapped = KafkaClientConfigurationFailure(error)
+      assertEquals(AdminMetrics.outcomeOf(Left(wrapped)), expected, error.toString)
+      assertEquals(
+        AdminMetrics.outcomeOf(Left(new CompletionException(wrapped))),
+        expected,
+        s"wrapped $error"
+      )
+    }
   }
 
   // ---------------------------------------------------------------- noop

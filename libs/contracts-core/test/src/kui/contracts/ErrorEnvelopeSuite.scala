@@ -158,4 +158,31 @@ final class ErrorEnvelopeSuite extends FunSuite {
       Right(Instant.parse("2026-09-03T10:11:12Z"))
     )
   }
+
+  test("malformed timestamp decoding failures bound oversized values and escape control characters") {
+    val oversized = "x" * 4096
+    val oversizedDoc =
+      GoldenDocuments.errorEnvelopeUpstream.replace("2026-09-03T10:11:12.000Z", oversized)
+    decode[ErrorEnvelope](oversizedDoc) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(
+          failure.message,
+          s"'${"x" * 128}... (4096 chars)' is not an RFC 3339 instant"
+        )
+      case other => fail(s"expected DecodingFailure for oversized timestamp, got $other")
+    }
+
+    val withControls = "2026\r\n\u001b[31minjected"
+    val controlJson =
+      ErrorEnvelope.of(upstream, correlationId, at).asJson.mapObject(_.add("timestamp", withControls.asJson))
+    controlJson.as[ErrorEnvelope] match {
+      case Left(failure) =>
+        assertEquals(
+          failure.message,
+          "'2026\\r\\n\\u001b[31minjected' is not an RFC 3339 instant"
+        )
+        assert(!failure.message.contains("\r") && !failure.message.contains("\n"), failure.message)
+      case other => fail(s"expected DecodingFailure for control-char timestamp, got $other")
+    }
+  }
 }

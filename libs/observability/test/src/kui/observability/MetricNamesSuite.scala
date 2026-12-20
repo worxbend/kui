@@ -237,7 +237,53 @@ final class MetricNamesSuite extends FunSuite {
     }.toMap
   }
 
+  test("external repository files read by this suite are stamped in KUI_OBSERVABILITY_DOC_INPUTS") {
+    val stamps = sys.env.getOrElse(ObservabilityDocInputsEnv, "")
+    assert(
+      stamps.nonEmpty,
+      clue = s"$ObservabilityDocInputsEnv is unset: libs.observability.test no longer declares external " +
+        "files this suite reads, so `libs.observability.test.testCached` can return stale results."
+    )
+
+    val unstamped = stamps.split(' ').filter(entry => !entry.contains('@') || entry.endsWith("@")).toList
+    assertEquals(
+      unstamped,
+      Nil,
+      clue = s"$ObservabilityDocInputsEnv carries an entry without a content hash: $unstamped"
+    )
+
+    assertEquals(declaredDocInputs, Set("docs/operations/observability.md"))
+  }
+
+  private val ObservabilityDocInputsEnv: String = "KUI_OBSERVABILITY_DOC_INPUTS"
+
+  private lazy val declaredDocInputs: Set[String] = {
+    val raw = sys.env.getOrElse(
+      ObservabilityDocInputsEnv,
+      fail(
+        s"$ObservabilityDocInputsEnv is not set, so build.mill no longer declares the external files " +
+          "MetricNamesSuite reads as inputs of libs.observability.test. Restore " +
+          "`observabilityDocInputs` and the `forkEnv` override on libs.observability.test."
+      )
+    )
+    val entries = raw.split(' ').filter(_.nonEmpty)
+    entries.foreach { entry =>
+      if !entry.contains('@') || entry.endsWith("@") then
+        fail(s"$ObservabilityDocInputsEnv entry '$entry' is missing its '@<sig>' content hash")
+    }
+    entries.map(_.takeWhile(_ != '@')).toSet
+  }
+
   private def resolve(relative: String): Path = {
+    if !relative.startsWith("libs/observability/") then {
+      assert(
+        declaredDocInputs.contains(relative),
+        clue = s"$relative is outside libs/observability and is not declared in " +
+          s"$ObservabilityDocInputsEnv (${declaredDocInputs.toList.sorted.mkString(", ")}); " +
+          "add it to libs.observability.test.observabilityDocInputs in build.mill so testCached invalidates."
+      )
+    }
+
     val start = Path.of("").toAbsolutePath
     val root = Iterator
       .iterate(Option(start))(_.flatMap(path => Option(path.getParent)))

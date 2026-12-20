@@ -205,6 +205,9 @@ object EndpointAuthorization {
   def pathParameters(endpoint: AnyEndpoint): Set[String] =
     slots(endpoint.input).collect { case Slot.Capture(Some(name)) => name }.toSet
 
+  private def endpointLabel(endpoint: AnyEndpoint): String =
+    endpoint.info.name.getOrElse(endpoint.showShort)
+
   /** The value of one of the endpoint's path parameters, read out of a concrete request's path.
     *
     * The request's segments are aligned with the endpoint's **from the end**, not from the start. A gateway
@@ -219,8 +222,12 @@ object EndpointAuthorization {
     * fixed segment disagrees. A caller must treat that as a refusal, never as "no name required": a decision
     * taken over the wrong name, or over none, is the one outcome worse than a wrong refusal.
     */
-  def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] =
-    pathValueFrom(slots(endpoint.input), param, requestSegments)
+  def pathValue(endpoint: AnyEndpoint, param: String, requestSegments: List[String]): Option[String] = {
+    val declared = slots(endpoint.input)
+    val index = captureIndex(declared, param)
+    if index < 0 then None
+    else alignSegments(declared, normalizeSegments(requestSegments)).flatMap(_.lift(index))
+  }
 
   private def normalizeSegments(requestSegments: List[String]): List[String] =
     if requestSegments.exists(_.isEmpty) then requestSegments.filter(_.nonEmpty) else requestSegments
@@ -244,27 +251,33 @@ object EndpointAuthorization {
     loop(0, aligned)
   }
 
-  private def pathValueFrom(
-      declared: Vector[Slot],
-      param: String,
-      requestSegments: List[String]
-  ): Option[String] = {
-    val index = declared.indexWhere {
+  private def alignSegments(declared: Vector[Slot], normalized: List[String]): Option[Vector[String]] = {
+    val segLen = normalized.length
+    if segLen < declared.length then None
+    else {
+      val aligned = normalized.drop(segLen - declared.length)
+      Option.when(fixedSegmentsMatch(declared, aligned))(aligned.toVector)
+    }
+  }
+
+  private def captureIndex(declared: Vector[Slot], param: String): Int =
+    declared.indexWhere {
       case Slot.Capture(Some(name)) => name == param
       case _ => false
     }
 
-    if index < 0 then None
-    else {
-      val normalized = normalizeSegments(requestSegments)
-      val segLen = normalized.length
-      if segLen < declared.length then None
-      else {
-        val aligned = normalized.drop(segLen - declared.length)
-        if fixedSegmentsMatch(declared, aligned) then aligned.drop(index).headOption
-        else None
-      }
-    }
+  private def captureAt(declared: Vector[Slot], aligned: Vector[String], param: String): Option[String] = {
+    val index = captureIndex(declared, param)
+    if index < 0 then None else aligned.lift(index)
+  }
+
+  final private class PathContext(endpoint: AnyEndpoint, requestSegments: List[String]) {
+    private lazy val declared: Vector[Slot] = slots(endpoint.input)
+    private lazy val aligned: Option[Vector[String]] =
+      alignSegments(declared, normalizeSegments(requestSegments))
+
+    def capture(param: String): Option[String] =
+      aligned.flatMap(captureAt(declared, _, param))
   }
 
   final private[rbac] case class ResolvedAuthorization(
@@ -276,7 +289,7 @@ object EndpointAuthorization {
       endpoint: AnyEndpoint,
       requirement: ResourceRequirement
   ): Either[String, Unit] = {
-    val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+    val endpointName = endpointLabel(endpoint)
     if requirement.actions.isEmpty then
       Left(
         s"$endpointName declares a ${requirement.resource.wire} requirement with no actions, " +
@@ -302,7 +315,7 @@ object EndpointAuthorization {
     of(endpoint) match {
       case None =>
         Left(
-          s"${endpoint.info.name.getOrElse(endpoint.showShort)} declares no authorization requirement, " +
+          s"${endpointLabel(endpoint)} declares no authorization requirement, " +
             "so no permission check can be run for it"
         )
 
@@ -328,11 +341,8 @@ object EndpointAuthorization {
       cluster: Option[ClusterId],
       requestSegments: List[String]
   ): Either[String, ResolvedAuthorization] = {
-    lazy val declared = slots(endpoint.input)
-    val normalized = normalizeSegments(requestSegments)
-    buildRequest(endpoint, cluster)(requirement =>
-      access(endpoint, declared, requirement, normalized).map(List(_))
-    )
+    val path = new PathContext(endpoint, requestSegments)
+    buildRequest(endpoint, cluster)(requirement => access(endpoint, path, requirement).map(List(_)))
   }
 
   private[rbac] def resolveForDecisionWithBody(
@@ -341,11 +351,8 @@ object EndpointAuthorization {
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
   ): Either[String, ResolvedAuthorization] = {
-    lazy val declared = slots(endpoint.input)
-    val normalized = normalizeSegments(requestSegments)
-    buildRequest(endpoint, cluster)(requirement =>
-      accessWithBody(endpoint, declared, requirement, normalized, bodyResources)
-    )
+    val path = new PathContext(endpoint, requestSegments)
+    buildRequest(endpoint, cluster)(requirement => accessWithBody(endpoint, path, requirement, bodyResources))
   }
 
   /** The authorization question this request asks, ready for `Rbac.decide`.
@@ -385,16 +392,29 @@ object EndpointAuthorization {
     }
   }
 
+  private def namedResourceAccess(
+      requirement: ResourceRequirement,
+      value: String,
+      malformedConnectorError: => String
+  ): Either[String, ResourceAccess] =
+    if requirement.resource == Resource.Connector then
+      parseConnectorName(value) match {
+        case Some((connect, connector)) =>
+          Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
+        case None =>
+          Left(malformedConnectorError)
+      }
+    else Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
+
   private def accessWithBody(
       endpoint: AnyEndpoint,
-      declared: => Vector[Slot],
+      path: PathContext,
       requirement: ResourceRequirement,
-      requestSegments: List[String],
       bodyResources: Map[String, List[String]]
   ): Either[String, List[ResourceAccess]] =
     requirement.name match {
       case NameSource.RequestBody(field) =>
-        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+        val endpointName = endpointLabel(endpoint)
         bodyResources.get(field) match {
           case Some(names) if names.nonEmpty =>
             if names.exists(_.trim.isEmpty) then
@@ -402,22 +422,13 @@ object EndpointAuthorization {
                 s"$endpointName names its resource with the body " +
                   s"field '$field', which contained a blank resource name"
               )
-            else if requirement.resource == Resource.Connector then
-              names.traverse { value =>
-                parseConnectorName(value) match {
-                  case Some((connect, connector)) =>
-                    Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
-                  case None =>
-                    Left(
-                      s"$endpointName names its connector with the body field '$field', " +
-                        "which must have '<connect>/<connector>' form"
-                    )
-                }
-              }
             else
-              Right(
-                names.map(value =>
-                  ResourceAccess(requirement.resource, Some(value), requirement.actions, None)
+              names.traverse(value =>
+                namedResourceAccess(
+                  requirement,
+                  value,
+                  s"$endpointName names its connector with the body field '$field', " +
+                    "which must have '<connect>/<connector>' form"
                 )
               )
           case _ =>
@@ -428,34 +439,29 @@ object EndpointAuthorization {
         }
 
       case _ =>
-        access(endpoint, declared, requirement, requestSegments).map(List(_))
+        access(endpoint, path, requirement).map(List(_))
     }
 
   private def access(
       endpoint: AnyEndpoint,
-      declared: => Vector[Slot],
-      requirement: ResourceRequirement,
-      requestSegments: List[String]
+      path: PathContext,
+      requirement: ResourceRequirement
   ): Either[String, ResourceAccess] =
     requirement.name match {
       case NameSource.Unnamed =>
         Right(ResourceAccess(requirement.resource, None, requirement.actions, None))
 
       case NameSource.Fixed(value) =>
-        val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
+        val endpointName = endpointLabel(endpoint)
         if value.trim.isEmpty then
           Left(s"$endpointName declares a blank fixed name for ${requirement.resource.wire}")
-        else if requirement.resource == Resource.Connector then
-          parseConnectorName(value) match {
-            case Some((connect, connector)) =>
-              Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
-            case None =>
-              Left(
-                s"$endpointName declares fixed connector '$value', " +
-                  "which must have '<connect>/<connector>' form"
-              )
-          }
-        else Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
+        else
+          namedResourceAccess(
+            requirement,
+            value,
+            s"$endpointName declares fixed connector '$value', " +
+              "which must have '<connect>/<connector>' form"
+          )
 
       // The gateway has no decoded body, so emit a coarse any-named access. That keeps the cluster gate,
       // the read-only gate (preserving altering actions) and the coarse resource gate inside one `Rbac`
@@ -464,42 +470,38 @@ object EndpointAuthorization {
         Right(ResourceAccess.anyNamed(requirement.resource, requirement.actions.toSeq*))
 
       case NameSource.PathParam(param) =>
-        pathValueFrom(declared, param, requestSegments) match {
+        path.capture(param) match {
           case Some(value) =>
             Right(ResourceAccess(requirement.resource, Some(value), requirement.actions, None))
           case None =>
             Left(
-              s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its resource with the path " +
+              s"${endpointLabel(endpoint)} names its resource with the path " +
                 s"parameter '$param', which this request's path does not carry"
             )
         }
 
       case NameSource.ConnectorPath(connectParam, connectorParam) =>
+        val endpointName = endpointLabel(endpoint)
         if requirement.resource != Resource.Connector then
           Left(
-            s"${endpoint.info.name.getOrElse(endpoint.showShort)} uses ConnectorPath " +
+            s"$endpointName uses ConnectorPath " +
               s"for non-connector resource ${requirement.resource.wire}"
           )
-        else {
-          val slots = declared
-          (
-            pathValueFrom(slots, connectParam, requestSegments),
-            pathValueFrom(slots, connectorParam, requestSegments)
-          ) match {
+        else
+          (path.capture(connectParam), path.capture(connectorParam)) match {
             case (Some(connect), Some(connector)) =>
               Right(ResourceAccess.connector(connect, connector, requirement.actions.toSeq*))
             case (None, _) =>
               Left(
-                s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connect cluster with the " +
+                s"$endpointName names its connect cluster with the " +
                   s"path parameter '$connectParam', which this request's path does not carry"
               )
             case (_, None) =>
               Left(
-                s"${endpoint.info.name.getOrElse(endpoint.showShort)} names its connector with the path " +
+                s"$endpointName names its connector with the path " +
                   s"parameter '$connectorParam', which this request's path does not carry"
               )
           }
-        }
     }
 
   given CanEqual[EndpointAuthorization, EndpointAuthorization] = CanEqual.derived

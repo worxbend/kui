@@ -56,6 +56,47 @@ final class BootstrapServersSuite extends KuiSuite {
     assertEquals(parsed("a:9092,a:9092"), Left("bootstrapServers"))
   }
 
+  test("rejectsLeadingZeroPortsAsFormatWhileKeepingZeroPortAsRange") {
+    List(
+      "broker-1:09092",
+      "broker-1:0000009092",
+      "broker-1:00",
+      "broker-1:9092,broker-1:09092"
+    ).foreach { raw =>
+      BootstrapServers.from(raw) match {
+        case Left(ValidationError.Format("bootstrapServers", _, _)) => ()
+        case other => fail(s"expected Format error on bootstrapServers for '$raw', got $other")
+      }
+    }
+
+    BootstrapServers.from("broker-1:0") match {
+      case Left(ValidationError.Range("bootstrapServers", Some("1"), Some("65535"), "0")) => ()
+      case other => fail(s"expected Range error for port 0, got $other")
+    }
+  }
+
+  test("rejectsCaseInsensitiveDuplicateHostsWhilePreservingOriginalSpelling") {
+    assertEquals(parsed("Broker-1:9092,Broker-2:9093"), Right("Broker-1:9092,Broker-2:9093"))
+
+    BootstrapServers.from("Broker-1:9092,broker-1:9092") match {
+      case Left(ValidationError.Invariant("bootstrapServers", rule)) =>
+        assert(rule.contains("broker-1:9092"), rule)
+      case other => fail(s"expected Invariant duplicate error, got $other")
+    }
+
+    BootstrapServers.from("Broker-A:9092,Broker-B:9093,BROKER-B:9093,broker-a:9092,broker-b:9093") match {
+      case Left(ValidationError.Invariant("bootstrapServers", rule)) =>
+        assertEquals(rule, "the same broker is listed more than once: BROKER-B:9093, broker-a:9092")
+      case other =>
+        fail(s"expected Invariant duplicate error preserving first-seen duplicate order, got $other")
+    }
+
+    BootstrapServers.from("[2001:DB8::1]:9092,[2001:db8::1]:9092") match {
+      case Left(ValidationError.Invariant("bootstrapServers", _)) => ()
+      case other => fail(s"expected Invariant duplicate error for mixed-case IPv6 literal, got $other")
+    }
+  }
+
   test("acceptsABracketedIpv6Literal") {
     assertEquals(hosts("[::1]:9092"), Right(List("[::1]:9092")))
     assertEquals(hosts("[::1]:9092,broker:9092"), Right(List("[::1]:9092", "broker:9092")))

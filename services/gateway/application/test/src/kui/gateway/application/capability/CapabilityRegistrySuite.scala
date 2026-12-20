@@ -605,4 +605,58 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       assertEquals(changes.map(_.entry.state), List(CapabilityState.Available))
     }
   }
+
+  test("overflow across multiple backlogged subscribers logs at most one aggregated warning per transition") {
+    val config = RegistryConfig.Default.copy(subscriberQueueSize = 1)
+
+    val program = registry(config).flatMap { (resource, logger) =>
+      resource.use { reg =>
+        for {
+          // Five stalled subscribers that never drain their 1-slot mailboxes.
+          stalled <- List.fill(5)(reg.changes.evalMap(_ => IO.sleep(1.day)).compile.drain.start).sequence
+          _ <- IO.sleep(1.second)
+          // First key fills every mailbox (0 drops).
+          _ <- reg.report(CapabilityKey(ServiceId.unsafe("svc-1"), None), CapabilityState.Available)
+          // Second distinct key overflows all 5 mailboxes (1 drop per subscriber = 5 total drops),
+          // but must emit only ONE aggregated warning line for this transition.
+          _ <- reg.report(CapabilityKey(ServiceId.unsafe("svc-2"), None), CapabilityState.Available)
+          warnings <- logger.entries.map(_.filter(_.level == "warn"))
+          _ <- stalled.traverse_(_.cancel)
+        } yield warnings
+      }
+    }
+
+    TestControl.executeEmbed(program).map { warnings =>
+      assertEquals(warnings.size, 1, s"expected 1 aggregated drop warning, got $warnings")
+      assertEquals(warnings.head.context.get("dropped"), Some("5"))
+      assertEquals(warnings.head.context.get("affectedSubscribers"), Some("5"))
+    }
+  }
+
+  test("closing a backlogged subscriber terminates cleanly without spurious drop warnings") {
+    val config = RegistryConfig.Default.copy(subscriberQueueSize = 1)
+
+    val program = registry(config).flatMap { (resource, logger) =>
+      resource.use { reg =>
+        for {
+          allocated <- reg.subscribe.allocated
+          stream = allocated._1
+          release = allocated._2
+          // Fill the 1-slot mailbox without reading.
+          _ <- reg.report(cluster, CapabilityState.Available)
+          // Release (close) the backlogged subscriber; must not block or warn.
+          _ <- release
+          // Subsequent reports must not warn about the closed subscriber.
+          _ <- reg.report(topic, CapabilityState.Available)
+          remaining <- stream.compile.toList
+          warnings <- logger.entries.map(_.filter(_.level == "warn"))
+        } yield (remaining, warnings)
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (remaining, warnings) =>
+      assertEquals(remaining.map(_.entry.key), List(cluster))
+      assertEquals(warnings, Nil)
+    }
+  }
 }

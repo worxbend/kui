@@ -26,7 +26,6 @@ import org.apache.kafka.common.errors.{
 import org.apache.kafka.common.{Node, TopicCollection, TopicPartition, TopicPartitionInfo}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kafka.admin.LogDir
 import kui.kafka.{AdminClientPool, KafkaClientConfigurationFailure, KafkaErrorMapper, KafkaFutures}
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.{BrokerId, ClusterId, PartitionId, TopicName, ValidationError}
@@ -173,14 +172,14 @@ final class KafkaTopicAdmin[F[_]: Async](
       }
       .flatMap { listings =>
         val valid = Map.newBuilder[TopicName, Boolean]
-        val malformed = List.newBuilder[Option[String]]
+        val malformed = List.newBuilder[(Option[String], String)]
         listings.foreach { listing =>
           val rawName = Option(listing).flatMap(entry => Option(entry.name))
-          rawName.flatMap(TopicName.from(_).toOption) match {
-            case Some(name) =>
+          validateOptionalTopicName(rawName) match {
+            case Right(name) =>
               val _ = valid.addOne(name -> listing.isInternal)
-            case None =>
-              val _ = malformed.addOne(rawName)
+            case Left(reason) =>
+              val _ = malformed.addOne(rawName -> reason)
           }
         }
         val result = valid.result()
@@ -211,8 +210,8 @@ final class KafkaTopicAdmin[F[_]: Async](
                 admin.describeTopics(TopicCollection.ofTopicNames(batch.map(_.value).asJava))
               Option(result.topicNameValues).map(_.asScala.toList).getOrElse(Nil)
             } { (raw, future) =>
-              parseTopicName(raw) match {
-                case Some(name) =>
+              validateTopicName(raw) match {
+                case Right(name) =>
                   KafkaFutures
                     .fromNullableFuture(Async[F].pure(future))
                     .map(_.map(name -> _))
@@ -225,8 +224,8 @@ final class KafkaTopicAdmin[F[_]: Async](
                           .as(None)
                       else Async[F].raiseError(failure)
                     }
-                case None =>
-                  warnMalformedTopicNames(connection.id, "describeTopics", List(Option(raw)))
+                case Left(reason) =>
+                  warnMalformedTopicNames(connection.id, "describeTopics", List(Option(raw) -> reason))
                     .as(Option.empty[(TopicName, TopicDescription)])
               }
             }
@@ -243,27 +242,17 @@ final class KafkaTopicAdmin[F[_]: Async](
           )
         )
 
-      Async[F].uncancelable { poll =>
-        Async[F]
-          .delay {
-            val result = admin.describeTopics(TopicCollection.ofTopicNames(List(topic.value).asJava))
-            Option(result).flatMap(r => Option(r.topicNameValues)).flatMap(m => Option(m.get(topic.value)))
-          }
-          .flatMap {
+      KafkaAdminSupport
+        .awaitOptionalFuture {
+          val result = admin.describeTopics(TopicCollection.ofTopicNames(List(topic.value).asJava))
+          Option(result).flatMap(r => Option(r.topicNameValues)).flatMap(m => Option(m.get(topic.value)))
+        }
+        .flatMap { result =>
+          result.flatMap(Option(_)) match {
+            case Some(description) => description.pure[F]
             case None => missingTopic
-            case Some(future) =>
-              poll(KafkaFutures.fromNullableFuture(Async[F].pure(future)))
-                .onCancel(Async[F].delay {
-                  if !future.isDone then {
-                    val _ = future.cancel(true)
-                  }
-                })
-                .flatMap {
-                  case Some(description) => description.pure[F]
-                  case None => missingTopic
-                }
           }
-      }
+        }
     }
 
   /** The earliest and latest offset of every partition given, in one round trip per bound.
@@ -339,97 +328,71 @@ final class KafkaTopicAdmin[F[_]: Async](
       connection: ClusterConnection,
       descriptions: Iterable[TopicDescription]
   ): F[ReplicaSizes] = {
-    val brokerIds = Set.newBuilder[Int]
-    descriptions.iterator.foreach { description =>
-      Option(description.partitions).foreach { partitions =>
-        partitions.asScala.iterator.foreach { info =>
-          Option(info).flatMap(i => Option(i.replicas)).foreach { replicas =>
-            replicas.asScala.iterator.foreach { node =>
-              Option(node).foreach { present =>
-                val id = present.id
-                if id >= 0 then {
-                  val _ = brokerIds.addOne(id)
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    val brokers = brokerIds.result().toList.sorted.map(BrokerId.unsafe)
-
+    val brokers = extractBrokerIds(descriptions)
     if brokers.isEmpty then ReplicaSizes.unavailable.pure[F]
     else {
       val parallelism = math.max(1, connection.admin.parallelism)
       val waves = brokers.grouped(parallelism).toList
+      runLogDirWaves(connection, waves, parallelism).flatMap { case (collected, unreadable, abortCause) =>
+        warnUnreadableBrokers(connection.id, unreadable, abortCause)
+          .as(ReplicaSizes(mergeSizes(collected), unreadable))
+      }
+    }
+  }
 
-      (waves, List.empty[Map[TopicPartition, Long]], Set.empty[BrokerId], Option.empty[Throwable])
-        .tailRecM {
-          case (Nil, collected, unreadable, abortCause) =>
-            Right((collected, unreadable, abortCause)).pure[F]
-
-          case (wave :: rest, collected, unreadable, _) =>
-            wave
-              .parTraverseN(parallelism) { broker =>
-                logDirsOf(connection, broker).attempt.map {
-                  case Right(Right(sizes)) => broker -> BrokerLogDirOutcome.Readable(sizes)
-                  case Right(Left(reason)) => broker -> BrokerLogDirOutcome.Unreadable(reason)
-                  case Left(failure) => broker -> BrokerLogDirOutcome.Failed(failure)
-                }
-              }
-              .map { outcomes =>
-                val waveSizes = outcomes.collect { case (_, BrokerLogDirOutcome.Readable(sizes)) => sizes }
-                val waveUnreadable = outcomes.collect {
-                  case (broker, BrokerLogDirOutcome.Unreadable(_) | BrokerLogDirOutcome.Failed(_)) => broker
-                }
-                val permanentAbort = outcomes.collectFirst {
-                  case (_, BrokerLogDirOutcome.Failed(failure))
-                      if KafkaAdminSupport.isClusterWidePermanent(failure) =>
-                    failure
-                }
-                val allWaveReconnectOrTimeout =
-                  outcomes.nonEmpty && outcomes.forall {
-                    case (_, BrokerLogDirOutcome.Failed(failure)) =>
-                      KafkaAdminSupport.isReconnectOrTimeout(failure)
-                    case _ => false
-                  }
-                val reconnectAbort =
-                  if allWaveReconnectOrTimeout then
-                    outcomes.collectFirst { case (_, BrokerLogDirOutcome.Failed(failure)) => failure }
-                  else None
-                val abortFailure = permanentAbort.orElse(reconnectAbort)
-
-                val nextCollected = collected ++ waveSizes
-                val nextUnreadable = unreadable ++ waveUnreadable
-
-                abortFailure match {
-                  case Some(cause) if rest.nonEmpty =>
-                    val skippedBrokers = rest.flatten
-                    Right((nextCollected, nextUnreadable ++ skippedBrokers, Some(cause)))
-                  case _ =>
-                    Left((rest, nextCollected, nextUnreadable, None))
-                }
-              }
+  private def runLogDirWaves(
+      connection: ClusterConnection,
+      waves: List[List[BrokerId]],
+      parallelism: Int
+  ): F[(List[Map[TopicPartition, Long]], Set[BrokerId], Option[Throwable])] =
+    (waves, List.empty[Map[TopicPartition, Long]], Set.empty[BrokerId], Option.empty[Throwable]).tailRecM {
+      case (Nil, collected, unreadable, abortCause) =>
+        Right((collected, unreadable, abortCause)).pure[F]
+      case (wave :: rest, collected, unreadable, _) =>
+        wave.parTraverseN(parallelism)(queryBrokerLogDirs(connection, _)).map { outcomes =>
+          val waveSizes = outcomes.collect { case (_, BrokerLogDirOutcome.Readable(sizes)) => sizes }
+          val waveUnreadable = outcomes.collect {
+            case (broker, BrokerLogDirOutcome.Unreadable(_) | BrokerLogDirOutcome.Failed(_)) => broker
+          }
+          val nextCollected = collected ++ waveSizes
+          val nextUnreadable = unreadable ++ waveUnreadable
+          classifyWaveAbort(outcomes) match {
+            case Some(cause) if rest.nonEmpty =>
+              Right((nextCollected, nextUnreadable ++ rest.flatten, Some(cause)))
+            case _ =>
+              Left((rest, nextCollected, nextUnreadable, None))
+          }
         }
-        .flatMap { case (collected, unreadable, abortCause) =>
-          val warn =
-            abortCause match {
-              case Some(cause) =>
-                logger.warn(KafkaFutures.unwrap(cause))(
-                  s"cluster ${connection.id.value} aborted describeLogDirs after a cluster-wide failure; " +
-                    s"brokers ${unreadable.toList.map(_.value).sorted.mkString(", ")} will report no size"
-                )
-              case None if unreadable.nonEmpty =>
-                logger.warn(
-                  s"cluster ${connection.id.value} did not report log directories for brokers " +
-                    s"${unreadable.toList.map(_.value).sorted.mkString(", ")}; the topics stored there " +
-                    "will report no size"
-                )
-              case None => Async[F].unit
-            }
+    }
 
-          warn.as(ReplicaSizes(mergeSizes(collected), unreadable))
-        }
+  private def queryBrokerLogDirs(
+      connection: ClusterConnection,
+      broker: BrokerId
+  ): F[(BrokerId, BrokerLogDirOutcome)] =
+    logDirsOf(connection, broker).attempt.map {
+      case Right(Right(sizes)) => broker -> BrokerLogDirOutcome.Readable(sizes)
+      case Right(Left(reason)) => broker -> BrokerLogDirOutcome.Unreadable(reason)
+      case Left(failure) => broker -> BrokerLogDirOutcome.Failed(failure)
+    }
+
+  private def warnUnreadableBrokers(
+      cluster: ClusterId,
+      unreadable: Set[BrokerId],
+      abortCause: Option[Throwable]
+  ): F[Unit] = {
+    def brokerList: String = unreadable.toList.map(_.value).sorted.mkString(", ")
+    abortCause match {
+      case Some(cause) =>
+        logger.warn(KafkaFutures.unwrap(cause))(
+          s"cluster ${cluster.value} aborted describeLogDirs after a cluster-wide failure; " +
+            s"brokers $brokerList will report no size"
+        )
+      case None if unreadable.nonEmpty =>
+        logger.warn(
+          s"cluster ${cluster.value} did not report log directories for brokers " +
+            s"$brokerList; the topics stored there will report no size"
+        )
+      case None => Async[F].unit
     }
   }
 
@@ -445,27 +408,16 @@ final class KafkaTopicAdmin[F[_]: Async](
       broker: BrokerId
   ): F[Either[String, Map[TopicPartition, Long]]] =
     pool.run(connection, "describeLogDirs") { admin =>
-      Async[F].uncancelable { poll =>
-        Async[F]
-          .delay {
-            val brokerId = Integer.valueOf(broker.value)
-            val result =
-              admin.describeLogDirs(List(brokerId).asJava, new DescribeLogDirsOptions())
-            Option(result).flatMap(r => Option(r.descriptions)).flatMap(map => Option(map.get(brokerId)))
-          }
-          .flatMap {
-            case Some(future) =>
-              poll(KafkaFutures.fromFuture(Async[F].pure(future)))
-                .onCancel(Async[F].delay {
-                  if !future.isDone then {
-                    val _ = future.cancel(true)
-                  }
-                })
-                .map(replicaSizesFromLogDirs)
-            case None =>
-              Async[F].pure(Left("broker was omitted from describeLogDirs response"))
-          }
-      }
+      KafkaAdminSupport
+        .awaitOptionalFuture {
+          val brokerId = Integer.valueOf(broker.value)
+          val result = admin.describeLogDirs(List(brokerId).asJava, new DescribeLogDirsOptions())
+          Option(result).flatMap(r => Option(r.descriptions)).flatMap(map => Option(map.get(brokerId)))
+        }
+        .map {
+          case Some(raw) => replicaSizesFromLogDirs(raw)
+          case None => Left("broker was omitted from describeLogDirs response")
+        }
     }
 
   private def describeConfigs(
@@ -524,8 +476,8 @@ final class KafkaTopicAdmin[F[_]: Async](
                 Option(result.values).map(_.asScala.toList).getOrElse(Nil)
               } { (resource, future) =>
                 val rawName = Option(resource).flatMap(r => Option(r.name))
-                rawName.flatMap(TopicName.from(_).toOption) match {
-                  case Some(name) =>
+                validateOptionalTopicName(rawName) match {
+                  case Right(name) =>
                     KafkaFutures
                       .fromFuture(Async[F].pure(future))
                       .map(config => cleanupPolicyOf(config).map(name -> _))
@@ -538,8 +490,8 @@ final class KafkaTopicAdmin[F[_]: Async](
                             )
                             .as(None)
                       }
-                  case None =>
-                    warnMalformedTopicNames(connection.id, "describeConfigs.batch", List(rawName))
+                  case Left(reason) =>
+                    warnMalformedTopicNames(connection.id, "describeConfigs.batch", List(rawName -> reason))
                       .as(Option.empty[(TopicName, String)])
                 }
               }
@@ -588,16 +540,16 @@ final class KafkaTopicAdmin[F[_]: Async](
   private def warnMalformedTopicNames(
       cluster: ClusterId,
       operation: String,
-      malformed: List[Option[String]]
+      malformed: List[(Option[String], String)]
   ): F[Unit] =
-    malformed.traverse_ { raw =>
+    malformed.traverse_ { case (raw, reason) =>
       logger.warn(
         Map(
           "cluster.id" -> cluster.value,
           "operation" -> operation,
           "topic.raw" -> sanitizeTopicDiagnostic(raw)
         )
-      )(s"dropping malformed topic name reported by broker: ${malformedTopicReason(raw)}")
+      )(s"dropping malformed topic name reported by broker: $reason")
     }
 
   /** Resolves the cluster, runs the call, logs the original exception with its stack trace, and turns
@@ -642,8 +594,18 @@ object KafkaTopicAdmin {
     "this topic could not be described; KUI may not be authorized to read it, or it was deleted during " +
       "the scrape"
 
+  private val NullTopicNameReason: String = "broker reported a null topic name"
+
+  private[infrastructure] def validateTopicName(raw: String): Either[String, TopicName] =
+    Option(raw)
+      .toRight(NullTopicNameReason)
+      .flatMap(TopicName.from(_).left.map(_.message))
+
+  private def validateOptionalTopicName(raw: Option[String]): Either[String, TopicName] =
+    raw.toRight(NullTopicNameReason).flatMap(validateTopicName)
+
   private[infrastructure] def parseTopicName(raw: String): Option[TopicName] =
-    Option(raw).flatMap(TopicName.from(_).toOption)
+    validateTopicName(raw).toOption
 
   private def sanitizeTopicDiagnostic(raw: Option[String]): String =
     raw match {
@@ -651,16 +613,6 @@ object KafkaTopicAdmin {
       case Some(value) =>
         val cleaned = value.map(ch => if Character.isISOControl(ch) then '?' else ch)
         if cleaned.length <= 128 then cleaned else s"${cleaned.take(128)}...(${cleaned.length} chars)"
-    }
-
-  private def malformedTopicReason(raw: Option[String]): String =
-    raw match {
-      case None => "broker reported a null topic name"
-      case Some(value) if value.isEmpty => "topic name must not be empty"
-      case Some(value) if value == "." || value == ".." => "topic name must not be '.' or '..'"
-      case Some(value) if value.length > 249 =>
-        s"topic name length (${value.length}) exceeds 249 characters"
-      case Some(_) => "topic name contains characters outside [a-zA-Z0-9._-]"
     }
 
   /** @param topic
@@ -763,6 +715,35 @@ object KafkaTopicAdmin {
     views.result()
   }
 
+  private def extractBrokerIds(descriptions: Iterable[TopicDescription]): List[BrokerId] = {
+    val ids = for {
+      description <- descriptions.iterator
+      partitions <- Option(description.partitions).iterator
+      info <- partitions.asScala.iterator
+      replicas <- Option(info).flatMap(i => Option(i.replicas)).iterator
+      node <- replicas.asScala.iterator
+      present <- Option(node).iterator
+      if present.id >= 0
+    } yield present.id
+    ids.toSet.toList.sorted.map(BrokerId.unsafe)
+  }
+
+  private def classifyWaveAbort(outcomes: List[(BrokerId, BrokerLogDirOutcome)]): Option[Throwable] = {
+    val permanent = outcomes.collectFirst {
+      case (_, BrokerLogDirOutcome.Failed(failure)) if KafkaAdminSupport.isClusterWidePermanent(failure) =>
+        failure
+    }
+    permanent.orElse {
+      val allReconnectOrTimeout = outcomes.nonEmpty && outcomes.forall {
+        case (_, BrokerLogDirOutcome.Failed(failure)) => KafkaAdminSupport.isReconnectOrTimeout(failure)
+        case _ => false
+      }
+      if allReconnectOrTimeout then
+        outcomes.collectFirst { case (_, BrokerLogDirOutcome.Failed(failure)) => failure }
+      else None
+    }
+  }
+
   private[infrastructure] def replicaSizesFromLogDirs(
       raw: java.util.Map[String, LogDirDescription]
   ): Either[String, Map[TopicPartition, Long]] =
@@ -776,56 +757,74 @@ object KafkaTopicAdmin {
         def visitDirs(): Either[String, Map[TopicPartition, Long]] =
           if !dirIter.hasNext then Right(totals.toMap)
           else
-            Option(dirIter.next()) match {
-              case None => Left("broker reported a null log-directory description")
-              case Some(description) =>
-                Option(description.error) match {
-                  case Some(dirError) =>
-                    Left(
-                      s"broker reported an unreadable log directory (${KafkaAdminSupport.describe(dirError)})"
-                    )
-                  case None =>
-                    Option(description.replicaInfos) match {
-                      case None => visitDirs()
-                      case Some(replicas) =>
-                        visitReplicas(replicas.entrySet.iterator) match {
-                          case Left(reason) => Left(reason)
-                          case Right(()) => visitDirs()
-                        }
-                    }
-                }
-            }
-
-        @tailrec
-        def visitReplicas(
-            repIter: java.util.Iterator[java.util.Map.Entry[TopicPartition, ReplicaInfo]]
-        ): Either[String, Unit] =
-          if !repIter.hasNext then Right(())
-          else
-            Option(repIter.next()) match {
-              case None => Left("broker reported a null replica entry in log directory")
-              case Some(entry) =>
-                (Option(entry.getKey), Option(entry.getValue)) match {
-                  case (None, _) => Left("broker reported a null partition key in log directory")
-                  case (_, None) => Left("broker reported a null replica info in log directory")
-                  case (Some(partition), Some(info)) =>
-                    if info.isFuture then visitReplicas(repIter)
-                    else if info.size < 0L then Left("broker reported a negative replica size")
-                    else {
-                      val current = totals.get(partition) match {
-                        case Some(existing) => existing
-                        case None => 0L
-                      }
-                      totals(partition) = current + info.size
-                      visitReplicas(repIter)
-                    }
-                }
+            addLogDir(totals, dirIter.next()) match {
+              case Left(reason) => Left(reason)
+              case Right(()) => visitDirs()
             }
 
         visitDirs()
     }
 
-  private def mergeSizes(
+  private def addLogDir(
+      totals: mutable.HashMap[TopicPartition, Long],
+      rawDescription: LogDirDescription
+  ): Either[String, Unit] =
+    Option(rawDescription) match {
+      case None => Left("broker reported a null log-directory description")
+      case Some(description) =>
+        Option(description.error) match {
+          case Some(dirError) =>
+            Left(s"broker reported an unreadable log directory (${KafkaAdminSupport.describe(dirError)})")
+          case None =>
+            Option(description.replicaInfos) match {
+              case None => Right(())
+              case Some(replicas) => addReplicaEntries(totals, replicas.entrySet.iterator)
+            }
+        }
+    }
+
+  @tailrec
+  private def addReplicaEntries(
+      totals: mutable.HashMap[TopicPartition, Long],
+      repIter: java.util.Iterator[java.util.Map.Entry[TopicPartition, ReplicaInfo]]
+  ): Either[String, Unit] =
+    if !repIter.hasNext then Right(())
+    else
+      addReplicaEntry(totals, repIter.next()) match {
+        case Left(reason) => Left(reason)
+        case Right(()) => addReplicaEntries(totals, repIter)
+      }
+
+  private def addReplicaEntry(
+      totals: mutable.HashMap[TopicPartition, Long],
+      rawEntry: java.util.Map.Entry[TopicPartition, ReplicaInfo]
+  ): Either[String, Unit] =
+    Option(rawEntry) match {
+      case None => Left("broker reported a null replica entry in log directory")
+      case Some(entry) =>
+        (Option(entry.getKey), Option(entry.getValue)) match {
+          case (None, _) => Left("broker reported a null partition key in log directory")
+          case (_, None) => Left("broker reported a null replica info in log directory")
+          case (Some(partition), Some(info)) =>
+            if info.isFuture then Right(())
+            else if info.size < 0L then Left("broker reported a negative replica size")
+            else {
+              addReplicaBytes(totals, partition, info.size)
+              Right(())
+            }
+        }
+    }
+
+  private def addReplicaBytes(
+      totals: mutable.HashMap[TopicPartition, Long],
+      partition: TopicPartition,
+      bytes: Long
+  ): Unit = {
+    val current = totals.getOrElse(partition, 0L)
+    totals(partition) = current + bytes
+  }
+
+  private[infrastructure] def mergeSizes(
       perBroker: Iterable[Map[TopicPartition, Long]]
   ): Map[TopicPartition, Long] = {
     val iter = perBroker.iterator
@@ -841,64 +840,40 @@ object KafkaTopicAdmin {
         }
         while iter.hasNext do
           iter.next().foreach { case (partition, bytes) =>
-            val current = totals.get(partition) match {
-              case Some(existing) => existing
-              case None => 0L
-            }
-            totals(partition) = current + bytes
+            addReplicaBytes(totals, partition, bytes)
           }
         totals.toMap
       }
     }
   }
 
-  /** Sums the replica entries of every directory by topic-partition.
-    *
-    * Future replicas are excluded. A `isFuture` entry is a second copy being written by an in-progress
-    * `alterReplicaLogDirs` move, and counting it would report a partition as twice its size for as long as
-    * the move runs.
-    */
-  private[infrastructure] def sizesOf(dirs: List[LogDir]): Map[TopicPartition, Long] = {
-    val totals = mutable.HashMap.empty[TopicPartition, Long]
-    dirs.iterator.foreach { dir =>
-      dir.replicas.iterator.foreach { replica =>
-        if !replica.isFuture then {
-          val key = new TopicPartition(replica.topic.value, replica.partition.value)
-          val current = totals.get(key) match {
-            case Some(existing) => existing
-            case None => 0L
-          }
-          totals(key) = current + replica.sizeBytes
-        }
-      }
-    }
-    totals.toMap
-  }
-
   /** The partitions of a topic that have a leader, as Kafka's own key type. */
-  private[infrastructure] def leadPartitions(description: TopicDescription): List[TopicPartition] =
-    Option(description.partitions).toList.flatMap(
-      _.asScala.iterator
-        .filter(info => Option(info).exists(i => leaderOf(i).isDefined))
-        .map(info => new TopicPartition(description.name, info.partition))
-        .toList
-    )
+  private[infrastructure] def leadPartitions(description: TopicDescription): List[TopicPartition] = {
+    val out = List.newBuilder[TopicPartition]
+    appendLeadPartitions(description, out)
+    out.result()
+  }
 
   private def collectLeadPartitions(descriptions: Iterable[TopicDescription]): List[TopicPartition] = {
     val out = List.newBuilder[TopicPartition]
-    descriptions.iterator.foreach { description =>
-      val topic = description.name
-      Option(description.partitions).foreach { partitions =>
-        val iter = partitions.iterator
-        while iter.hasNext do
-          Option(iter.next()).foreach { info =>
-            if leaderOf(info).isDefined then {
-              val _ = out.addOne(new TopicPartition(topic, info.partition))
-            }
-          }
-      }
-    }
+    descriptions.iterator.foreach(appendLeadPartitions(_, out))
     out.result()
+  }
+
+  private def appendLeadPartitions(
+      description: TopicDescription,
+      out: mutable.Builder[TopicPartition, List[TopicPartition]]
+  ): Unit = {
+    val topic = description.name
+    Option(description.partitions).foreach { partitions =>
+      val iter = partitions.iterator
+      while iter.hasNext do
+        Option(iter.next()).foreach { info =>
+          if leaderOf(info).isDefined then {
+            val _ = out.addOne(new TopicPartition(topic, info.partition))
+          }
+        }
+    }
   }
 
   /** A partition's leader, with Kafka's two ways of saying "there isn't one" folded into `None`.

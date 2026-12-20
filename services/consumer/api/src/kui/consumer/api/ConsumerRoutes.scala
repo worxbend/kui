@@ -46,21 +46,21 @@ import kui.security.rbac.{Action, Resource}
   */
 object ConsumerRoutes {
 
-  /** The routes with no visibility filtering: every group is visible to every caller.
-    *
-    * Kept so that callers built against it still compile. The per-request permission check still runs inside
-    * `secured`, but a list built this way returns groups the caller may not see. Serve the routes through the
-    * overload that takes the service's [[RbacGuard]], as [[ConsumerApi.routes]] does.
+  /** The routes, deriving row-level `CONSUMER_GROUP:VIEW` visibility from `secured`'s own [[RbacGuard]] so
+    * that route-level permission checks and multi-group row filtering always enforce the same policy
+    * (ADR-021).
     */
   def apply[F[_]: Async](
       list: GroupListUseCase[F],
       detail: GroupDetailUseCase[F],
       lag: LagPollUseCase[F],
       forTopic: GroupsForTopicUseCase[F],
-      snapshots: GroupSnapshots[F],
+      @unused snapshots: GroupSnapshots[F],
       secured: ConsumerApi.Securing[F]
   ): List[ServerEndpoint[Any, F]] =
-    apply[F](list, detail, lag, forTopic, snapshots, secured, RbacGuard.allowAll[F])
+    build[F](list, detail, lag, forTopic, secured)((principal, cluster) =>
+      secured.visibilityFilter(principal, cluster, Resource.ConsumerGroup, Action.ConsumerGroupView)
+    )
 
   /** The routes, with the rows of every multi-group answer filtered to what the caller may see.
     *
@@ -77,14 +77,25 @@ object ConsumerRoutes {
       secured: ConsumerApi.Securing[F],
       guard: RbacGuard[F]
   ): List[ServerEndpoint[Any, F]] =
+    build[F](list, detail, lag, forTopic, secured)((principal, cluster) =>
+      guard.visibilityFilter(principal, cluster, Resource.ConsumerGroup, Action.ConsumerGroupView)
+    )
+
+  private def build[F[_]: Async](
+      list: GroupListUseCase[F],
+      detail: GroupDetailUseCase[F],
+      lag: LagPollUseCase[F],
+      forTopic: GroupsForTopicUseCase[F],
+      secured: ConsumerApi.Securing[F]
+  )(visibleFor: (Principal, ClusterId) => String => Boolean): List[ServerEndpoint[Any, F]] =
     // `lagPoll` before `groupDetail`, for the reason `ConsumerEndpoints.all` records at length: both match
     // `/consumer-groups/lag`, and the detail route answers it with a fabricated dead group rather than an
     // error, so getting this order wrong produces a well-formed 200 and a lag column that silently stops.
     List(
-      listGroups(list, secured, guard),
-      lagPoll(lag, secured, guard),
+      listGroups(list, secured, visibleFor),
+      lagPoll(lag, secured, visibleFor),
       groupDetail(detail, secured),
-      topicConsumers(forTopic, secured, guard)
+      topicConsumers(forTopic, secured, visibleFor)
     )
 
   /** One page of a cluster's consumer groups, cut out of the 30-second snapshot.
@@ -96,10 +107,10 @@ object ConsumerRoutes {
   private def listGroups[F[_]: Async](
       list: GroupListUseCase[F],
       secured: ConsumerApi.Securing[F],
-      guard: RbacGuard[F]
+      visibleFor: (Principal, ClusterId) => String => Boolean
   ): ServerEndpoint[Any, F] =
     secured(ConsumerEndpoints.list) { principal => (cluster, params) =>
-      val visible = visibleGroups(guard, principal, cluster)
+      val visible = visibleFor(principal, cluster)
 
       list
         .list(cluster, queryOf(params), visible)
@@ -138,10 +149,10 @@ object ConsumerRoutes {
   private def lagPoll[F[_]: Async](
       lag: LagPollUseCase[F],
       secured: ConsumerApi.Securing[F],
-      guard: RbacGuard[F]
+      visibleFor: (Principal, ClusterId) => String => Boolean
   ): ServerEndpoint[Any, F] =
     secured(ConsumerEndpoints.lag) { principal => (cluster, groups, since) =>
-      val visible = visibleGroups(guard, principal, cluster)
+      val visible = visibleFor(principal, cluster)
 
       // Filtered after the poll rather than by narrowing `groups` before it: an empty set means "every
       // group" to the use case, so a request naming only hidden groups would be widened to the whole
@@ -174,10 +185,10 @@ object ConsumerRoutes {
   private def topicConsumers[F[_]: Async](
       forTopic: GroupsForTopicUseCase[F],
       secured: ConsumerApi.Securing[F],
-      guard: RbacGuard[F]
+      visibleFor: (Principal, ClusterId) => String => Boolean
   ): ServerEndpoint[Any, F] =
     secured(ConsumerEndpoints.forTopic) { principal => (cluster, topic) =>
-      val visible = visibleGroups(guard, principal, cluster)
+      val visible = visibleFor(principal, cluster)
 
       // Seeing the topic is what lets the caller in; seeing each group that reads it is a separate
       // permission, so the rows and their subscriptions are both narrowed to the groups the caller may see.
@@ -192,14 +203,6 @@ object ConsumerRoutes {
           )
         })
     }
-
-  /** Whether the caller may see the consumer group with this id on `cluster`. */
-  private def visibleGroups[F[_]](
-      guard: RbacGuard[F],
-      principal: Principal,
-      cluster: ClusterId
-  ): String => Boolean =
-    guard.visibilityFilter(principal, cluster, Resource.ConsumerGroup, Action.ConsumerGroupView)
 
   /** The wire query as the use case's, which is where the two `GroupSortField` enums meet.
     *

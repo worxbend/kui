@@ -172,6 +172,24 @@ final class PrincipalCodecSuite extends FunSuite {
         case other => fail(s"expected PrincipalError.Malformed for $label, got $other")
       }
     }
+
+    val oversizedKind = "k" * 4096
+    io.circe.parser.decode[PrincipalClaims](
+      mutate("kind", io.circe.Json.fromString(oversizedKind)).value
+    ) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, s"'${"k" * 128}... (4096 chars)' is not a principal kind")
+      case other => fail(s"expected DecodingFailure for oversized kind, got $other")
+    }
+
+    val controlKind = "bad\r\n\u001bkind"
+    io.circe.parser.decode[PrincipalClaims](
+      mutate("kind", io.circe.Json.fromString(controlKind)).value
+    ) match {
+      case Left(failure: io.circe.DecodingFailure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001bkind' is not a principal kind")
+      case other => fail(s"expected DecodingFailure for control-char kind, got $other")
+    }
   }
 
   test("an empty header is not a token") {

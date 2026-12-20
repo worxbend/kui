@@ -26,8 +26,8 @@ import kui.identity.infrastructure.{
   UnconfiguredOidcProvider
 }
 import kui.kernel.UserName
-import kui.observability.Telemetry
 import kui.observability.audit.LoggingAuthAuditSink
+import kui.observability.{Telemetry, UpstreamInstrumentation}
 import kui.security.PrincipalCodec
 import kui.security.rbac.RbacPolicy
 
@@ -101,17 +101,18 @@ object IdentityWiring {
       _ <- Resource.eval(announce[F](config, logger))
       audit = LoggingAuthAuditSink.make[F](logger)
       hasher <- Resource.eval(Pbkdf2PasswordHasher.bounded[F]())
-      configured <- Resource.eval(ConfiguredUserDirectory.make[F](auth.users, logger))
       users <- auth.authType match {
         case AuthType.Form =>
-          configStoreOf[F](store, logger).map(metadata =>
-            StoredUserDirectory.make[F](configured, metadata, logger)
-          )
-        case AuthType.Disabled | AuthType.Oidc => Resource.pure[F, UserDirectory[F]](configured)
+          for {
+            configured <- Resource.eval(ConfiguredUserDirectory.make[F](auth.users, logger))
+            metadata <- configStoreOf[F](store, logger)
+          } yield StoredUserDirectory.make[F](configured, metadata, logger)
+        case AuthType.Disabled | AuthType.Oidc =>
+          Resource.pure[F, UserDirectory[F]](ConfiguredUserDirectory.fromRecords[F](Nil))
       }
       challenges <- Resource.eval(SingleUseTokens.make[F, UserName]())
       pending <- Resource.eval(SingleUseTokens.make[F, PendingLogin]())
-      oidc <- oidcOf[F](auth, policy, logger)
+      oidc <- oidcOf[F](auth, policy, telemetry, logger)
       interceptors <- Resource.eval(IdentityApi.interceptors[F](telemetry, rejections, logger))
     } yield IdentityServer(
       routes = IdentityApi.routes[F](
@@ -187,15 +188,28 @@ object IdentityWiring {
       policy: UrlPolicy,
       logger: StructuredLogger[F]
   ): Resource[F, OidcProviderPort[F]] =
+    oidcOf[F](auth, policy, Telemetry.noop[F], logger)
+
+  private[app] def oidcOf[F[_]: Async](
+      auth: AuthConfig,
+      policy: UrlPolicy,
+      telemetry: Telemetry[F],
+      logger: StructuredLogger[F]
+  ): Resource[F, OidcProviderPort[F]] =
     auth.authType match {
       case AuthType.Oidc =>
         auth.oidc match {
           case Some(provider) =>
             // The HTTP client exists only when OIDC is active and a provider is configured. A KUI in
-            // disabled or form mode opens no connection pool it will never use.
-            HttpTls
-              .resource[F](HttpTlsConfig.Default, policy)
-              .flatMap(backend => OidcRelyingParty.resource[F](provider, backend, logger))
+            // disabled or form mode opens no connection pool it will never use, and OIDC only issues finite
+            // JSON/form calls so it allocates a finite-only Blaze pool rather than a streaming pool.
+            for {
+              backend <- HttpTls.finiteResource[F](HttpTlsConfig.Default, policy)
+              instrumented <- Resource.eval(
+                UpstreamInstrumentation.wrap[F](backend, telemetry, IdentityApi.Id.value, "oidc")
+              )
+              relyingParty <- OidcRelyingParty.resource[F](provider, instrumented, logger)
+            } yield relyingParty
           case None => Resource.pure[F, OidcProviderPort[F]](UnconfiguredOidcProvider[F])
         }
       case AuthType.Disabled | AuthType.Form =>

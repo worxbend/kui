@@ -26,17 +26,18 @@ import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.http.principal.{PrincipalVerification, RbacGuard}
 import kui.http.sse.Sse
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
-import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.serde.{PayloadKind, SerdeName, SerdeUse, Target}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName, UserName}
 import kui.message.application.cursor.CursorCodec
 import kui.message.application.{BrowseEnd, BrowseEvent, BrowseUseCase, RawRecord, RecordMasking, RecordSource}
+import kui.message.contract.MessageEndpoints
 import kui.message.domain.ports.{BrowseCluster, ClusterProfileSource, FilterSource, SerdeChoice, SerdeSource}
-import kui.message.domain.{BrowseLimits, BrowseRequest, Decoded, TimestampType}
+import kui.message.domain.{BrowseLimits, BrowseRequest, Decoded, FilterRef, TimestampType}
 import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.*
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FakeStructuredLogger, LogEntry}
 
 final class MessageRoutesSuite extends KuiIOSuite {
 
@@ -112,7 +113,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
       logger <- FakeStructuredLogger[IO]
       backend <- backendFor(unusedBrowse, logger)
       pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
-      principal <- principalFor(pathWithQuery)
+      principal <- principalFor(basePath)
       response <- basicRequest
         .get(uri"${s"http://message$pathWithQuery"}")
         .header(KuiEndpoint.PrincipalHeader, principal)
@@ -397,5 +398,312 @@ final class MessageRoutesSuite extends KuiIOSuite {
         assertEquals(eventCounts.get(SseEventName.Done), Some(3L))
       }
     }
+  }
+
+  test("non-canonical seekTo and partition integers return 400 KUI-VALIDATION end to end") {
+    List(
+      "seekTo=offset::-0",
+      "seekTo=offset::+10",
+      "seekTo=timestamp::-0",
+      "seekTo=00::1",
+      "partition=-0",
+      "partition=00",
+      "partition=01",
+      "partition=%D9%A0" // UTF-8 encoding of Arabic-Indic digit zero (U+0660)
+    ).traverse_ { query =>
+      requestStream(query).map { response =>
+        assertEquals(response.code.code, 400, s"query '$query': ${response.body}")
+        val envelope = decode[ErrorEnvelope](response.body).fold(
+          err => fail(s"expected ErrorEnvelope JSON for '$query', got ${response.body}: $err"),
+          identity
+        )
+        assertEquals(envelope.code, ErrorCode.Validation.wire, s"query '$query'")
+      }
+    }
+  }
+
+  test(
+    "cursor resume validates filterId format and reconciles it against the cursor before opening a stream"
+  ) {
+    val filterA = "0123456789abcdef"
+    val filterB = "fedcba9876543210"
+
+    def resumedRequest(filterId: Option[String]): BrowseRequest =
+      BrowseRequest
+        .of(
+          cluster = cluster,
+          topic = topic,
+          seek = SeekMode.AtOffsets(Map(PartitionId.unsafe(0) -> Offset.unsafe(5L))),
+          direction = Some(Direction.Forward),
+          partitions = Some(Set(PartitionId.unsafe(0))),
+          limit = Some(10),
+          isolation = None,
+          keySerde = None,
+          valueSerde = None,
+          stringFilter = None,
+          filter = filterId.map(id => FilterRef.of(id, None).getOrElse(fail(s"invalid id $id"))),
+          live = false
+        )
+        .getOrElse(fail("valid resumed request"))
+
+    def runWith(
+        cursorFilter: Option[String],
+        query: String
+    ): IO[(Response[String], Int, Int)] =
+      for {
+        resumeCalls <- Ref.of[IO, Int](0)
+        browseCalls <- Ref.of[IO, Int](0)
+        useCase = new BrowseUseCase[IO] {
+          def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+            Stream.eval(browseCalls.update(_ + 1)) >>
+              Stream.emit(BrowseEvent.Finished(BrowseEnd.Exhausted, None))
+
+          def resume(
+              cluster: ClusterId,
+              topic: TopicName,
+              cursor: String,
+              stringFilter: Option[String],
+              limits: BrowseLimits,
+              filterSource: Option[String]
+          ): IO[Either[KuiError, BrowseRequest]] =
+            resumeCalls.update(_ + 1).as(Right(resumedRequest(cursorFilter)))
+        }
+        logger <- FakeStructuredLogger[IO]
+        backend <- backendFor(useCase, logger)
+        pathWithQuery = s"$basePath?$query"
+        principal <- principalFor(basePath)
+        response <- basicRequest
+          .get(uri"${s"http://message$pathWithQuery"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .response(asStream(Fs2Streams[IO])(_.through(fs2.text.utf8.decode).compile.string))
+          .send(backend)
+        body = response.body.merge
+        resumes <- resumeCalls.get
+        browses <- browseCalls.get
+      } yield (response.copy(body = body), resumes, browses)
+
+    for {
+      malformed <- runWith(Some(filterA), "cursor=tok&filterId=not-a-kui-filter-id")
+      unfilteredCursorWithFilter <- runWith(None, s"cursor=tok&filterId=$filterA")
+      mismatchedFilter <- runWith(Some(filterA), s"cursor=tok&filterId=$filterB")
+      matchingFilter <- runWith(Some(filterA), s"cursor=tok&filterId=$filterA")
+      omittedWithFilteredCursor <- runWith(Some(filterA), "cursor=tok")
+      omittedWithUnfilteredCursor <- runWith(None, "cursor=tok")
+    } yield {
+      // Malformed filterId fails pre-stream before calling resume or browse.
+      assertEquals(malformed._1.code.code, 400, malformed._1.body)
+      assertEquals(malformed._2, 0)
+      assertEquals(malformed._3, 0)
+      val malformedEnv = decode[ErrorEnvelope](malformed._1.body).toOption.get
+      assertEquals(malformedEnv.code, ErrorCode.Validation.wire)
+      assertEquals(malformedEnv.details.flatMap(_.field), List(MessageEndpoints.FilterIdParam))
+
+      // Valid filterId against an unfiltered cursor is refused pre-stream.
+      assertEquals(unfilteredCursorWithFilter._1.code.code, 400, unfilteredCursorWithFilter._1.body)
+      assertEquals(unfilteredCursorWithFilter._2, 1)
+      assertEquals(unfilteredCursorWithFilter._3, 0)
+      val unfilteredEnv = decode[ErrorEnvelope](unfilteredCursorWithFilter._1.body).toOption.get
+      assertEquals(unfilteredEnv.code, ErrorCode.Validation.wire)
+      assertEquals(unfilteredEnv.details.flatMap(_.field), List(MessageEndpoints.FilterIdParam))
+
+      // Valid filterId disagreeing with the cursor's filterId is refused pre-stream.
+      assertEquals(mismatchedFilter._1.code.code, 400, mismatchedFilter._1.body)
+      assertEquals(mismatchedFilter._2, 1)
+      assertEquals(mismatchedFilter._3, 0)
+      val mismatchedEnv = decode[ErrorEnvelope](mismatchedFilter._1.body).toOption.get
+      assertEquals(mismatchedEnv.code, ErrorCode.Validation.wire)
+      assertEquals(mismatchedEnv.details.flatMap(_.field), List(MessageEndpoints.FilterIdParam))
+
+      // Matching filterId (sent by the browser) and omitted filterId remain allowed.
+      assertEquals(matchingFilter._1.code.code, 200, matchingFilter._1.body)
+      assertEquals(matchingFilter._3, 1)
+      assertEquals(omittedWithFilteredCursor._1.code.code, 200, omittedWithFilteredCursor._1.body)
+      assertEquals(omittedWithFilteredCursor._3, 1)
+      assertEquals(omittedWithUnfilteredCursor._1.code.code, 200, omittedWithUnfilteredCursor._1.body)
+      assertEquals(omittedWithUnfilteredCursor._3, 1)
+    }
+  }
+
+  test("typed BrowseEvent.Failed logs under correlationId at error for 5xx and warn for 4xx") {
+    def runTypedFailure(
+        correlation: String,
+        error: KuiError
+    ): IO[(Response[Stream[IO, Byte]], String, List[LogEntry])] = {
+      val failing: BrowseUseCase[IO] = new BrowseUseCase[IO] {
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+          Stream.emits(List(BrowseEvent.Phase("seeking"), BrowseEvent.Failed(error)))
+
+        def resume(
+            cluster: ClusterId,
+            topic: TopicName,
+            cursor: String,
+            stringFilter: Option[String],
+            limits: BrowseLimits,
+            filterSource: Option[String]
+        ): IO[Either[KuiError, BrowseRequest]] =
+          IO.raiseError(new AssertionError("resume should not be invoked"))
+      }
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        backend <- backendFor(failing, logger)
+        principal <- principalFor(basePath)
+        response <- basicRequest
+          .get(uri"${s"http://message$basePath"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .header(Correlation.HeaderName, correlation)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- response.body.through(fs2.text.utf8.decode).compile.string
+        entries <- logger.entries
+      } yield (response, wire, entries)
+    }
+
+    val err5xx = InfrastructureError.Unreachable("kafka", "broker secret-cause")
+    val err4xx = ApplicationError.NotFound("topic", topic.value, ErrorCode.TopicNotFound)
+
+    for {
+      (resp5xx, wire5xx, logs5xx) <- runTypedFailure("corr-typed-5xx", err5xx)
+      (resp4xx, wire4xx, logs4xx) <- runTypedFailure("corr-typed-4xx", err4xx)
+    } yield {
+      assertEquals(resp5xx.code.code, 200, wire5xx)
+      assert(wire5xx.contains("event: error\n"), wire5xx)
+      assert(wire5xx.contains(ErrorCode.UpstreamUnavailable.wire), wire5xx)
+      assert(wire5xx.contains("corr-typed-5xx"), wire5xx)
+
+      val fiveXxEntries =
+        logs5xx.filter(e =>
+          e.level != "debug" && e.context.get(ContextKeys.CorrelationId).contains("corr-typed-5xx")
+        )
+      assertEquals(fiveXxEntries.size, 1, logs5xx.mkString("\n"))
+      assertEquals(fiveXxEntries.head.level, "error")
+      assertEquals(fiveXxEntries.head.context.get("error.code"), Some(ErrorCode.UpstreamUnavailable.wire))
+      assertEquals(fiveXxEntries.head.context.get(MetricNames.Attr.Stream), Some(MessageRoutes.StreamName))
+      assert(!fiveXxEntries.head.message.contains("secret-cause"), fiveXxEntries.head.message)
+
+      assertEquals(resp4xx.code.code, 200, wire4xx)
+      assert(wire4xx.contains("event: error\n"), wire4xx)
+      assert(wire4xx.contains(ErrorCode.TopicNotFound.wire), wire4xx)
+      assert(wire4xx.contains("corr-typed-4xx"), wire4xx)
+
+      val fourXxEntries =
+        logs4xx.filter(e =>
+          e.level != "debug" && e.context.get(ContextKeys.CorrelationId).contains("corr-typed-4xx")
+        )
+      assertEquals(fourXxEntries.size, 1, logs4xx.mkString("\n"))
+      assertEquals(fourXxEntries.head.level, "warn")
+      assertEquals(fourXxEntries.head.context.get("error.code"), Some(ErrorCode.TopicNotFound.wire))
+      assertEquals(fourXxEntries.head.context.get(MetricNames.Attr.Stream), Some(MessageRoutes.StreamName))
+    }
+  }
+
+  test("a failing logger never suppresses the terminal SSE error frame for BrowseEvent.Failed") {
+    val correlation = "corr-broken-logger"
+    val typedErr = InfrastructureError.Timeout("browse", 5000L)
+    val failingBrowse: BrowseUseCase[IO] = new BrowseUseCase[IO] {
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+        Stream.emit(BrowseEvent.Failed(typedErr))
+
+      def resume(
+          cluster: ClusterId,
+          topic: TopicName,
+          cursor: String,
+          stringFilter: Option[String],
+          limits: BrowseLimits,
+          filterSource: Option[String]
+      ): IO[Either[KuiError, BrowseRequest]] =
+        IO.raiseError(new AssertionError("resume should not be invoked"))
+    }
+
+    def brokenLogger(syncThrow: Boolean): org.typelevel.log4cats.StructuredLogger[IO] = {
+      def failLog: IO[Unit] =
+        if syncThrow then throw new RuntimeException("sync logger failure")
+        else IO.raiseError(new RuntimeException("async logger failure"))
+
+      new org.typelevel.log4cats.StructuredLogger[IO] {
+        def error(ctx: Map[String, String])(msg: => String): IO[Unit] = failLog
+        def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = failLog
+        def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = failLog
+        def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = failLog
+        def info(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = IO.unit
+        def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = IO.unit
+        def error(message: => String): IO[Unit] = failLog
+        def error(t: Throwable)(message: => String): IO[Unit] = failLog
+        def warn(message: => String): IO[Unit] = failLog
+        def warn(t: Throwable)(message: => String): IO[Unit] = failLog
+        def info(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def debug(message: => String): IO[Unit] = IO.unit
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
+    }
+
+    List(false, true).traverse_ { syncThrow =>
+      for {
+        meter <- MeterProvider.noop[IO].get("kui.message")
+        rejections <- PrincipalVerification.rejectionCounter[IO](meter)
+        logger = brokenLogger(syncThrow)
+        interceptors <- MessageApi.interceptors[IO](Telemetry.noop[IO], rejections, logger)
+        routes = MessageRoutes[IO](
+          browse = failingBrowse,
+          principals = codec,
+          rejections = rejections,
+          logger = logger,
+          telemetry = Telemetry.noop[IO],
+          guard = RbacGuard.allowAll[IO]
+        )
+        backend = TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+          .whenServerEndpointsRunLogic(routes)
+          .backend()
+        principal <- principalFor(basePath)
+        response <- basicRequest
+          .get(uri"${s"http://message$basePath"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .header(Correlation.HeaderName, correlation)
+          .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+          .send(backend)
+        wire <- response.body.through(fs2.text.utf8.decode).compile.string
+      } yield {
+        assertEquals(response.code.code, 200, wire)
+        assert(wire.contains("event: error\n"), wire)
+        assert(wire.contains(ErrorCode.Timeout.wire), wire)
+        assert(wire.contains(correlation), wire)
+      }
+    }
+  }
+
+  test("live browse with offset seek maps domain 'seek' field error to wire 'seekTo' name") {
+    requestStream("live=true&seekTo=offset::10").map { response =>
+      assertEquals(response.code.code, 400, response.body)
+      val envelope = decode[ErrorEnvelope](response.body).fold(
+        err => fail(s"expected ErrorEnvelope JSON, got ${response.body}: $err"),
+        identity
+      )
+      assertEquals(envelope.code, ErrorCode.Validation.wire)
+      assertEquals(envelope.details.flatMap(_.field), List(MessageEndpoints.SeekParam))
+    }
+  }
+
+  test(
+    "MessageRoutes.normalizeWireFields remaps domain 'partitions' and 'seek' to public query param names"
+  ) {
+    val domainErr = DomainError.InvariantViolation(
+      "invalid",
+      List(
+        FieldError.of("seek", "beginning or latest"),
+        FieldError.of("partitions", "at least one")
+      )
+    )
+    val normalized = MessageRoutes.normalizeWireFields(domainErr)
+    assertEquals(
+      normalized.details.flatMap(_.field),
+      List(MessageEndpoints.SeekParam, MessageEndpoints.PartitionParam)
+    )
   }
 }

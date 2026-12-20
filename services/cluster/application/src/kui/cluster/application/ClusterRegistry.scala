@@ -216,13 +216,16 @@ object ClusterRegistry {
     def firstLoad: F[Unit] =
       reload.flatMap { resolved =>
         signal.update(_.map(_ => resolved)) >>
-          logger.info(
-            context ++ Map(
-              "cluster.count" -> resolved.size.toString,
-              "store.health" -> healthLabel(resolved.storeHealth),
-              "registry.version" -> resolved.version.tag
-            )
-          )(s"resolved ${resolved.size} configured cluster(s)")
+          logger
+            .info(
+              context ++ Map(
+                "cluster.count" -> resolved.size.toString,
+                "store.health" -> healthLabel(resolved.storeHealth),
+                "registry.version" -> resolved.version.tag
+              )
+            )(s"resolved ${resolved.size} configured cluster(s)")
+            .attempt
+            .void
       }
 
     def reload: F[RegistrySnapshot] =
@@ -241,26 +244,30 @@ object ClusterRegistry {
       for {
         health <- storeHealth(stored)
         now <- clock.now
-        change <- state.modify { previous =>
-          // A store that could not be read takes nothing away. Recomputing the overlay from an
-          // empty stored list would delete every cluster the store contributed the moment the
-          // store went away, which is the opposite of "clusters keep resolving from last known
-          // state"; so a failed read replays the records the last successful one produced. Static
-          // configuration is applied either way, which is what makes the very first resolution
-          // succeed against a store that was already down.
-          val records = stored.getOrElse(lastStored(previous))
-          val resolved = overlay(static, records)
+        committed <- Concurrent[F].uncancelable { _ =>
+          state
+            .modify { previous =>
+              // A store that could not be read takes nothing away. Recomputing the overlay from an
+              // empty stored list would delete every cluster the store contributed the moment the
+              // store went away, which is the opposite of "clusters keep resolving from last known
+              // state"; so a failed read replays the records the last successful one produced. Static
+              // configuration is applied either way, which is what makes the very first resolution
+              // succeed against a store that was already down.
+              val records = stored.getOrElse(lastStored(previous))
+              val resolved = overlay(static, records)
 
-          val changed = previous.profiles != resolved
-          val version = if changed then previous.version.next else previous.version
-          val updated = RegistrySnapshot(resolved, version, health, now)
+              val changed = previous.profiles != resolved
+              val version = if changed then previous.version.next else previous.version
+              val updated = RegistrySnapshot(resolved, version, health, now)
 
-          (updated, (changed, previous, updated))
+              (updated, (changed, previous, updated))
+            }
+            .flatTap { case (changed, _, updated) =>
+              if changed then signal.update(_.map(_ => updated)) else Concurrent[F].unit
+            }
         }
-        (changed, previous, updated) = change
-        _ <- logChange(changed, previous, updated)
-        _ <- if changed then signal.update(_.map(_ => updated)) else Concurrent[F].unit
-      } yield updated
+        _ <- logChange(committed._1, committed._2, committed._3).attempt.void
+      } yield committed._3
 
     /** The store's own verdict, unless reading it failed — in which case the failure *is* the verdict, and
       * the store's answer to `health` cannot be trusted either.
@@ -273,9 +280,12 @@ object ClusterRegistry {
             now <- clock.now
             // WARN and never ERROR: the product is designed to serve through this, and an ERROR
             // here would page someone for a state that has a documented, tested behaviour.
-            _ <- logger.warn(
-              context ++ Map("store.health" -> "degraded", "error.code" -> error.code.wire)
-            )(s"the metadata store could not be read: ${error.message}")
+            _ <- logger
+              .warn(
+                context ++ Map("store.health" -> "degraded", "error.code" -> error.code.wire)
+              )(s"the metadata store could not be read: ${error.message}")
+              .attempt
+              .void
           } yield StoreHealth.Degraded(error.message, now)
       }
 

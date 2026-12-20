@@ -1,16 +1,18 @@
 package kui.identity.application
 
+import scala.concurrent.duration.DurationInt
+
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref}
 
 import kui.identity.application.IdentityFixtures.*
 import kui.identity.domain.{AuthMode, Identity}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{RoleName, Secret, UserName}
-import kui.security.audit.AuthenticationEvent
+import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord, MutationOutcome}
 import kui.security.rbac.*
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The provider sign-in, and the four rules W11-A1 found nothing asserting.
   *
@@ -214,6 +216,88 @@ final class OidcLoginUseCaseSuite extends KuiIOSuite {
     assertEquals(pendingLogin.toString, "PendingLogin(***,***)")
     assert(!pendingLogin.toString.contains("secret-nonce-value"), pendingLogin.toString)
     assert(!pendingLogin.toString.contains("secret-pkce-verifier"), pendingLogin.toString)
+  }
+
+  test("a failing audit sink does not turn OIDC success, provider failure, or bad-state refusal into a 500") {
+    val brokenAudit = new AuthAuditSink[IO] {
+      def record(entry: AuthenticationRecord): IO[Unit] =
+        IO.raiseError(new IllegalStateException("audit sink unavailable"))
+    }
+    val failingProvider = new OidcProviderPort[IO] {
+      def start(state: String): IO[Either[KuiError, (String, PendingLogin)]] =
+        IO.pure(Right(("https://accounts.example.com/authorize", waiting)))
+      def complete(code: String, pending: PendingLogin): IO[Either[KuiError, Identity]] =
+        IO.pure(Left(ApplicationError.Invalid("provider rejected code", Nil)))
+    }
+
+    for {
+      port <- provider
+      tokens <- SingleUseTokens.make[IO, PendingLogin]()
+      logger <- FakeStructuredLogger[IO]
+      useCase = new OidcLoginUseCase[IO](oidcConfig(), port, tokens, brokenAudit, logger)
+      badState <- useCase.complete("code", Secret("unknown-state"))
+      started <- useCase.start()
+      state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+      succeeded <- useCase.complete("good-code", state)
+
+      tokens2 <- SingleUseTokens.make[IO, PendingLogin]()
+      failingUseCase = new OidcLoginUseCase[IO](oidcConfig(), failingProvider, tokens2, brokenAudit, logger)
+      started2 <- failingUseCase.start()
+      state2 = started2.toOption.map(_.state).getOrElse(fail("start refused"))
+      providerFailed <- failingUseCase.complete("bad-code", state2)
+    } yield {
+      assertEquals(badState, Left(OidcLoginUseCase.Refusal))
+      assertEquals(succeeded.toOption.map(_.name.value), Some("ada@example.com"))
+      assertEquals(providerFailed.left.toOption.map(_.message), Some("provider rejected code"))
+    }
+  }
+
+  test("a failing logger on invalid OIDC state still writes the audit record and returns the typed refusal") {
+    for {
+      port <- provider
+      tokens <- SingleUseTokens.make[IO, PendingLogin]()
+      audit <- RecordingAudit.make
+      failingLogger = new FailingStructuredLogger[IO](new RuntimeException("log appender broken"))
+      useCase = new OidcLoginUseCase[IO](oidcConfig(), port, tokens, audit, failingLogger)
+      result <- useCase.complete("forged-code", Secret("unissued-state"))
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(result, Left(OidcLoginUseCase.Refusal))
+      assertEquals(entries.map(_.event), List(AuthenticationEvent.OidcCallback))
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Refused))
+    }
+  }
+
+  test("a cancellation requested while recording an OIDC callback audit entry still completes the write") {
+    for {
+      auditStarted <- Deferred[IO, Unit]
+      releaseAudit <- Deferred[IO, Unit]
+      auditCanceled <- Ref.of[IO, Boolean](false)
+      records <- Ref.of[IO, List[AuthenticationRecord]](Nil)
+      port <- provider
+      tokens <- SingleUseTokens.make[IO, PendingLogin]()
+      logger <- FakeStructuredLogger[IO]
+      blockingAudit = new AuthAuditSink[IO] {
+        def record(entry: AuthenticationRecord): IO[Unit] =
+          (auditStarted.complete(()) >> releaseAudit.get >> records.update(_ :+ entry))
+            .onCancel(auditCanceled.set(true))
+      }
+      useCase = new OidcLoginUseCase[IO](oidcConfig(), port, tokens, blockingAudit, logger)
+      started <- useCase.start()
+      state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+      running <- useCase.complete("good-code", state).start
+      _ <- auditStarted.get
+      cancelling <- running.cancel.start
+      _ <- IO.sleep(20.millis)
+      _ <- releaseAudit.complete(())
+      _ <- cancelling.joinWithNever
+      wasCanceled <- auditCanceled.get
+      entries <- records.get
+    } yield {
+      assertEquals(wasCanceled, false, "OIDC audit write must be uncancelable")
+      assertEquals(entries.map(_.event), List(AuthenticationEvent.OidcCallback))
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
   }
 
   /** Runs an assertion over every row of a table, in order, so a failure names the row that failed. */

@@ -8,9 +8,9 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
-import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties}
+import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, PropertyValue}
 import kui.kernel.serde.SerdeName
-import kui.kernel.{ClusterId, ConnectName}
+import kui.kernel.{ClusterId, ConnectName, Secret}
 import kui.security.masking.MaskingRule
 
 /** Decodes `kui.clusters[]`: the static base of the cluster registry (ADR-022, ADR-031) along with each
@@ -114,7 +114,14 @@ private[config] object ClusterConfigSection {
       ksql <- decodeKsql[F](layers, s"$prefix.ksql", policy)
       serde <- decodeClusterSerde[F](layers, s"$prefix.serde")
       masking <- decodeMasking[F](layers, s"$prefix.masking")
-      properties = ClientProperties.fromRaw(propertiesUnder(layers, s"$prefix.properties"))
+      properties = ClientProperties.fromMap(
+        propertiesUnder(layers, s"$prefix.properties").map { (key, value) =>
+          key -> (
+            if ClientPropertyOverrides.isSecretKey(key) then PropertyValue.Sensitive(Secret(value))
+            else PropertyValue.Plain(value)
+          )
+        }
+      )
     } yield (name, servers, readOnly, security, admin, registry, connect, ksql, serde, masking).tupled
       .andThen {
         (

@@ -89,6 +89,22 @@ final class CapabilityDtosSuite extends FunSuite {
     assert(decode[CapabilityState]("""{"status":"rebooting"}""").isLeft)
   }
 
+  test("invalid CapabilityState status decoding failures bound oversized values and escape control chars") {
+    val oversized = "c" * 4096
+    io.circe.Json.obj("status" -> oversized.asJson).as[CapabilityState] match {
+      case Left(failure) =>
+        assertEquals(failure.message, s"'${"c" * 128}... (4096 chars)' is not a capability status")
+      case other => fail(s"expected DecodingFailure for oversized capability status, got $other")
+    }
+
+    val withControls = "bad\r\n\u001bstatus"
+    io.circe.Json.obj("status" -> withControls.asJson).as[CapabilityState] match {
+      case Left(failure) =>
+        assertEquals(failure.message, "'bad\\r\\n\\u001bstatus' is not a capability status")
+      case other => fail(s"expected DecodingFailure for control-char capability status, got $other")
+    }
+  }
+
   test("a change encodes to the golden document, byte for byte") {
     val change = CapabilityChange(
       CapabilityEntry(

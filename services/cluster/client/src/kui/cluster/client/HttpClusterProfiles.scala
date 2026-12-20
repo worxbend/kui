@@ -232,9 +232,12 @@ object HttpClusterProfiles {
       refreshAll.handleErrorWith { failure =>
         val error = unreachable(failure)
         recordListFailure(error) *>
-          logger.warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
-            "cluster profile refresh raised an unexpected error; keeping the last known set"
-          )
+          logger
+            .warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
+              "cluster profile refresh raised an unexpected error; keeping the last known set"
+            )
+            .attempt
+            .void
       }
 
     private def refreshAllLocked: F[Unit] =
@@ -411,9 +414,12 @@ object HttpClusterProfiles {
         .modify(current => (current.copy(disconnectLogged = true), current.disconnectLogged))
         .flatMap(alreadyLogged =>
           Async[F].unlessA(alreadyLogged)(
-            logger.warn(Map("reason" -> reason))(
-              "the cluster change stream closed; falling back to polling until it reconnects"
-            )
+            logger
+              .warn(Map("reason" -> reason))(
+                "the cluster change stream closed; falling back to polling until it reconnects"
+              )
+              .attempt
+              .void
           )
         )
     }
@@ -425,7 +431,7 @@ object HttpClusterProfiles {
             health = current.health.copy(subscribed = open),
             disconnectLogged = if open then false else current.disconnectLogged
           )
-        ) *> metrics.subscribed.add(if open then 1L else -1L)
+        ) *> metrics.subscribed.add(if open then 1L else -1L).attempt.void
       }
 
     private def handle(event: kui.http.sse.SseEvent): F[Unit] =
@@ -662,15 +668,11 @@ object HttpClusterProfiles {
                       case Outcome.Succeeded(fb) => fb
                       case Outcome.Errored(error) => Async[F].raiseError(error)
                       case Outcome.Canceled() =>
-                        poll(Async[F].canceled) *> Async[F].raiseError(
-                          new CancellationException("stream open canceled")
-                        )
+                        Async[F].raiseError(new CancellationException("stream open canceled"))
                     }
                   case Outcome.Errored(error) => Async[F].raiseError(error)
                   case Outcome.Canceled() =>
-                    poll(Async[F].canceled) *> Async[F].raiseError(
-                      new CancellationException("stream open canceled")
-                    )
+                    Async[F].raiseError(new CancellationException("stream open canceled"))
                 })
               case Right((joinFiber, _)) =>
                 joinFiber.cancel *> cleanupSend *> Async[F].raiseError(

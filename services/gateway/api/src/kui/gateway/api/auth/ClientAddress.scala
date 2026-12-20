@@ -11,14 +11,27 @@ import kui.config.IpLiteral
 /** Trust X-Forwarded-For only across an explicitly configured chain, walking from the socket inward. */
 private[auth] object ClientAddress {
 
+  /** Pre-canonicalizes a static `trustedProxies` set once at startup/interceptor construction so hot paths do
+    * not re-parse every configured proxy IP on each request.
+    */
+  private[auth] def canonicalize(configured: Set[String]): Set[String] =
+    configured.flatMap(IpLiteral.canonical)
+
   /** The client's own address, exactly: what a log line or an audit record names. */
-  def of(request: ServerRequest, trustedProxies: Set[String]): String = {
+  def of(request: ServerRequest, trustedProxies: Set[String]): String =
+    ofCanonical(request, canonicalize(trustedProxies))
+
+  private[auth] def ofCanonical(request: ServerRequest, canonicalTrusted: Set[String]): String = {
     val peer = request.connectionInfo.remote
       .flatMap(remote => Option(remote.getAddress))
       .map(_.getHostAddress)
       .getOrElse("unknown")
-    val headers = request.headers.filter(_.is("X-Forwarded-For")).map(_.value)
-    resolve(peer, headers.toList, trustedProxies)
+    val remote = IpLiteral.canonical(peer).getOrElse("unknown")
+    if !canonicalTrusted.contains(remote) then remote
+    else {
+      val headers = request.headers.filter(_.is("X-Forwarded-For")).map(_.value)
+      resolveCanonical(remote, headers.toList, canonicalTrusted)
+    }
   }
 
   /** The key a per-client rate limit is charged to: [[of]], widened to the network one client controls.
@@ -36,6 +49,9 @@ private[auth] object ClientAddress {
     */
   private[auth] def bucketOf(request: ServerRequest, trustedProxies: Set[String]): String =
     bucket(of(request, trustedProxies))
+
+  private[auth] def bucketOfCanonical(request: ServerRequest, canonicalTrusted: Set[String]): String =
+    bucket(ofCanonical(request, canonicalTrusted))
 
   /** [[bucketOf]] over an address already resolved, so the rule can be asserted without a request.
     *
@@ -60,8 +76,11 @@ private[auth] object ClientAddress {
   private val PrefixBytes: Int = PrefixBits / 8
 
   private[auth] def resolve(peer: String, forwarded: List[String], configured: Set[String]): String = {
-    val trusted = configured.flatMap(IpLiteral.canonical)
     val remote = IpLiteral.canonical(peer).getOrElse("unknown")
+    resolveCanonical(remote, forwarded, canonicalize(configured))
+  }
+
+  private def resolveCanonical(remote: String, forwarded: List[String], trusted: Set[String]): String =
     if !trusted.contains(remote) || forwarded.size != 1 then remote
     else {
       val raw = forwarded.head.split(",", -1).toList.map(_.trim)
@@ -73,5 +92,4 @@ private[auth] object ClientAddress {
           .headOption
           .getOrElse(parsed.flatten.headOption.getOrElse(remote))
     }
-  }
 }

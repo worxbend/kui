@@ -9,8 +9,9 @@ import scala.util.Try
 import scala.util.matching.Regex
 
 import cats.data.NonEmptyList
+import cats.syntax.all.*
 
-import kui.kafka.auth.Jaas.JaasValue
+import kui.kafka.auth.Jaas.{JaasFlag, JaasValue}
 import kui.kernel.cluster.*
 import kui.kernel.{Secret, ValidationError}
 
@@ -129,27 +130,75 @@ object ClientPropertyRenderer {
       renderKeyStore(_, materialized.get(StoreRole.KeyStore))
     )
 
-    val fixed = ClientProperties.fromMap(
-      Map(
-        // Rendered explicitly in both directions. Relying on the client's default for the "on"
-        // case is how a hostname check silently disappears in a client upgrade, and an empty
-        // value is what turns it off.
-        "ssl.endpoint.identification.algorithm" ->
-          PropertyValue.Plain(if tls.verifyHostname then "https" else "")
-      ) ++
-        tls.enabledProtocols.map(list =>
-          "ssl.enabled.protocols" -> PropertyValue.Plain(list.mkString(","))
-        ) ++
-        tls.cipherSuites.map(list => "ssl.cipher.suites" -> PropertyValue.Plain(list.mkString(",")))
-    )
+    val protocols = validateCsvList(tls.enabledProtocols, "ssl.enabled.protocols")
+    val ciphers = validateCsvList(tls.cipherSuites, "ssl.cipher.suites")
 
-    (truststore, keystore) match {
-      case (Right(t), Right(k)) => Right(fixed ++ t ++ k)
-      case (Left(left), Left(right)) => Left(left ++ right.toList)
-      case (Left(left), _) => Left(left)
-      case (_, Left(right)) => Left(right)
-    }
+    (truststore.toValidated, keystore.toValidated, protocols.toValidated, ciphers.toValidated).mapN {
+      (t, k, maybeProtocols, maybeCiphers) =>
+        val fixed = ClientProperties.fromMap(
+          Map(
+            // Rendered explicitly in both directions. Relying on the client's default for the "on"
+            // case is how a hostname check silently disappears in a client upgrade, and an empty
+            // value is what turns it off.
+            "ssl.endpoint.identification.algorithm" ->
+              PropertyValue.Plain(if tls.verifyHostname then "https" else "")
+          ) ++
+            maybeProtocols.map(value => "ssl.enabled.protocols" -> PropertyValue.Plain(value)) ++
+            maybeCiphers.map(value => "ssl.cipher.suites" -> PropertyValue.Plain(value))
+        )
+        fixed ++ t ++ k
+    }.toEither
   }
+
+  private def validateCsvList(
+      values: Option[List[String]],
+      field: String
+  ): Either[NonEmptyList[ValidationError], Option[String]] =
+    values match {
+      case None => Right(None)
+      case Some(Nil) =>
+        Left(
+          NonEmptyList.one(
+            ValidationError.Invariant(field, "must contain at least one entry when configured")
+          )
+        )
+      case Some(entries) =>
+        val hasInvalidEntry = entries.exists { entry =>
+          entry.isBlank || entry.contains(',') || entry.exists(Jaas.forbiddenCharacters.contains)
+        }
+        if hasInvalidEntry then
+          Left(
+            NonEmptyList.one(
+              ValidationError.Format(
+                field,
+                "a non-empty list of non-blank entries without commas or control characters",
+                "<the configured value>"
+              )
+            )
+          )
+        else Right(Some(entries.mkString(",")))
+    }
+
+  private def validateStoreLocation(
+      location: String,
+      field: String
+  ): Either[NonEmptyList[ValidationError], String] =
+    if location.exists(Jaas.forbiddenCharacters.contains) then
+      Left(
+        NonEmptyList.one(
+          ValidationError.Invariant(
+            field,
+            "must not contain a control character (a line break or a tab)"
+          )
+        )
+      )
+    else if location.isBlank then
+      Left(
+        NonEmptyList.one(
+          ValidationError.Invariant(field, "must not be blank")
+        )
+      )
+    else Right(location)
 
   private def renderTrustStore(
       ref: TrustStoreRef,
@@ -171,14 +220,14 @@ object ClientPropertyRenderer {
         )
 
       case (storeType, StoreSource.FromPath(location)) =>
-        Right(
+        validateStoreLocation(location, "ssl.truststore.location").map { validLocation =>
           ClientProperties.fromMap(
             Map(
               "ssl.truststore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.truststore.location" -> PropertyValue.Plain(location)
+              "ssl.truststore.location" -> PropertyValue.Plain(validLocation)
             ) ++ password
           )
-        )
+        }
 
       case (storeType, StoreSource.Inline(_)) =>
         path.toRight(missingPath("ssl.truststore.location")).map { location =>
@@ -214,14 +263,14 @@ object ClientPropertyRenderer {
         )
 
       case (storeType, StoreSource.FromPath(location)) =>
-        Right(
+        validateStoreLocation(location, "ssl.keystore.location").map { validLocation =>
           ClientProperties.fromMap(
             Map(
               "ssl.keystore.type" -> PropertyValue.Plain(storeType.wireName),
-              "ssl.keystore.location" -> PropertyValue.Plain(location)
+              "ssl.keystore.location" -> PropertyValue.Plain(validLocation)
             ) ++ passwords
           )
-        )
+        }
 
       case (storeType, StoreSource.Inline(_)) =>
         path.toRight(missingPath("ssl.keystore.location")).map { location =>
@@ -387,7 +436,7 @@ object ClientPropertyRenderer {
     }
 
     val jaas: Either[NonEmptyList[ValidationError], Secret[String]] =
-      jaasFor(mechanism).left.map(NonEmptyList.one)
+      jaasFor(mechanism)
 
     (extra, jaas) match {
       case (Right(extraProperties), Right(jaasValue)) =>
@@ -415,6 +464,12 @@ object ClientPropertyRenderer {
             "sasl.kerberos.service.name",
             "must not contain a control character (a line break or a tab)"
           )
+        )
+      )
+    else if serviceName.isBlank then
+      Left(
+        NonEmptyList.one(
+          ValidationError.Invariant("sasl.kerberos.service.name", "must not be blank")
         )
       )
     else Right(serviceName)
@@ -473,33 +528,33 @@ object ClientPropertyRenderer {
   private def azureDefaultEndpoint(namespace: String): String =
     s"https://login.microsoftonline.com/$namespace/oauth2/v2.0/token"
 
-  private def jaasFor(mechanism: SaslMechanism): Either[ValidationError, Secret[String]] =
+  private def jaasFor(mechanism: SaslMechanism): Either[NonEmptyList[ValidationError], Secret[String]] =
     mechanism match {
       case SaslMechanism.Plain(username, password) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.Plain,
-          "required",
+          JaasFlag.Required,
           List("username" -> JaasValue.Plain(username), "password" -> JaasValue.Hidden(password))
         )
 
       case SaslMechanism.ScramSha256(username, password) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.Scram,
-          "required",
+          JaasFlag.Required,
           List("username" -> JaasValue.Plain(username), "password" -> JaasValue.Hidden(password))
         )
 
       case SaslMechanism.ScramSha512(username, password) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.Scram,
-          "required",
+          JaasFlag.Required,
           List("username" -> JaasValue.Plain(username), "password" -> JaasValue.Hidden(password))
         )
 
       case SaslMechanism.Gssapi(_, principal, keyTab, useTicketCache, storeKey) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.Gssapi,
-          "required",
+          JaasFlag.Required,
           List(
             "useKeyTab" -> JaasValue.Plain(keyTab.isDefined.toString),
             "storeKey" -> JaasValue.Plain(storeKey.toString),
@@ -510,9 +565,9 @@ object ClientPropertyRenderer {
         )
 
       case SaslMechanism.OAuthBearer(_, clientId, clientSecret, scope) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.OAuthBearer,
-          "required",
+          JaasFlag.Required,
           List(
             "clientId" -> JaasValue.Plain(clientId),
             "clientSecret" -> JaasValue.Hidden(clientSecret)
@@ -520,9 +575,9 @@ object ClientPropertyRenderer {
         )
 
       case SaslMechanism.AwsMskIam(profile, roleArn, stsRegion) =>
-        Jaas.module(
+        Jaas.moduleAll(
           LoginModules.AwsMskIam,
-          "required",
+          JaasFlag.Required,
           profile.map(p => "awsProfileName" -> JaasValue.Plain(p)).toList ++
             roleArn.map(r => "awsRoleArn" -> JaasValue.Plain(r)).toList ++
             stsRegion.map(r => "awsStsRegion" -> JaasValue.Plain(r)).toList
@@ -531,9 +586,9 @@ object ClientPropertyRenderer {
       // Both vendor handlers obtain the token themselves from the ambient credential, so the login
       // module carries no options at all. Rendering one anyway would be inventing a contract.
       case SaslMechanism.AzureEntra(_, _) =>
-        Jaas.module(LoginModules.OAuthBearer, "required", Nil)
+        Jaas.moduleAll(LoginModules.OAuthBearer, JaasFlag.Required, Nil)
 
       case SaslMechanism.GcpManagedKafka =>
-        Jaas.module(LoginModules.GcpManagedKafka, "required", Nil)
+        Jaas.moduleAll(LoginModules.GcpManagedKafka, JaasFlag.Required, Nil)
     }
 }

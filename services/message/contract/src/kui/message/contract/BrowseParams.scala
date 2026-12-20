@@ -217,20 +217,30 @@ object BrowseParams {
       case at => entry.substring(at + Separator.length)
     }
 
+  private def isCanonicalNonNegative(raw: String): Boolean =
+    raw == "0" || (raw.nonEmpty && raw.charAt(0) >= '1' && raw.charAt(0) <= '9' && raw.forall(c =>
+      c >= '0' && c <= '9'
+    ))
+
   private def isPair(entry: String): Boolean =
-    prefixOf(entry).exists(prefix => prefix.nonEmpty && prefix.forall(_.isDigit))
+    prefixOf(entry).exists(isCanonicalNonNegative)
 
   private def nonNegativeInt(entry: String, raw: String): DecodeResult[Int] =
-    raw.toIntOption match {
-      case Some(value) if value >= 0 => DecodeResult.Value(value)
-      case _ => failure(entry, s"'$raw' is not a partition number (a whole number from 0)")
-    }
+    if !isCanonicalNonNegative(raw) then
+      failure(entry, s"'$raw' is not a partition number (a whole number from 0)")
+    else
+      raw.toIntOption match {
+        case Some(value) if value >= 0 => DecodeResult.Value(value)
+        case _ => failure(entry, s"'$raw' is not a partition number (a whole number from 0)")
+      }
 
   private def nonNegativeLong(entry: String, raw: String): DecodeResult[Long] =
-    raw.toLongOption match {
-      case Some(value) if value >= 0 => DecodeResult.Value(value)
-      case _ => failure(entry, s"'$raw' is not a whole number from 0")
-    }
+    if !isCanonicalNonNegative(raw) then failure(entry, s"'$raw' is not a whole number from 0")
+    else
+      raw.toLongOption match {
+        case Some(value) if value >= 0 => DecodeResult.Value(value)
+        case _ => failure(entry, s"'$raw' is not a whole number from 0")
+      }
 
   private def failure[A](raw: String, why: String): DecodeResult[A] =
     DecodeResult.Error(raw, new IllegalArgumentException(why))

@@ -463,4 +463,60 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "resourceWithTimeoutHook logs a sanitized warning when onScrapeTimeout fails and still surfaces Timeout"
+  ) {
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        hangingAdmin = new TopicAdmin[IO] {
+          def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.never
+          def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+            IO.raiseError(new UnsupportedOperationException("detail"))
+          def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+            IO.raiseError(new UnsupportedOperationException("config"))
+        }
+        offline <- LiveTopicSnapshots
+          .resourceWithTimeoutHook[IO](
+            clusters = List(cluster),
+            admin = hangingAdmin,
+            interval = 30.seconds,
+            metrics = CacheMetrics.noop[IO],
+            logger = logger,
+            scrapeTimeout = Some(5.seconds),
+            onScrapeTimeout =
+              _ => IO.raiseError(new IllegalStateException("secret-broker-bootstrap:9093 sasl-secret"))
+          )
+          .use { snapshots =>
+            for {
+              cellOpt <- snapshots.of(cluster)
+              cell = cellOpt.getOrElse(fail("cluster cell must exist"))
+              _ <- IO.sleep(6.seconds)
+              snapshot <- cell.get
+            } yield snapshot
+          }
+        entries <- logger.entries
+      } yield {
+        offline.status match {
+          case SnapshotStatus.Offline(InfrastructureError.Timeout(op, afterMs), _) =>
+            assertEquals(op, "kafka.scrape")
+            assertEquals(afterMs, 5000L)
+          case other =>
+            fail(s"expected Offline(Timeout) even when onScrapeTimeout fails, got $other")
+        }
+
+        val hookWarns =
+          entries.filter(e => e.level == "warn" && e.message.contains("timeout recovery hook failed"))
+        assertEquals(hookWarns.size, 1)
+        val warn = hookWarns.head
+        assertEquals(warn.context.get("cache"), Some(LiveTopicSnapshots.Name))
+        assertEquals(warn.context.get("cluster.id"), Some(cluster.value))
+        assertEquals(warn.context.get("error.type"), Some("IllegalStateException"))
+        assertEquals(warn.throwable, None)
+        assert(!warn.message.contains("secret-broker-bootstrap"), warn.message)
+        assert(!warn.message.contains("sasl-secret"), warn.message)
+      }
+    }
+  }
 }

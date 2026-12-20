@@ -211,4 +211,41 @@ final class ClusterConfigSuite extends KuiSuite {
 
     assertEquals(problems(load(List(file))).map(_.key), List("kui.clusters.0.name"))
   }
+
+  test("clusterPropertiesRedactPassphrasePasswdAndProxyAuthConsistentlyWithIsSecretProperty") {
+    val file = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: Redaction Check
+        |      bootstrapServers: broker:9092
+        |      properties:
+        |        tls.passphrase: passphrase-canary
+        |        my.passwd: passwd-canary
+        |        proxy.auth: auth-canary
+        |        client.id: kui-cluster
+        |""".stripMargin
+    )
+
+    val cluster = loaded(load(List(file))).clusters.head
+
+    List("tls.passphrase", "my.passwd", "proxy.auth").foreach { key =>
+      assertEquals(ClusterConfig.isSecretProperty(key), true, clue = key)
+      assert(
+        cluster.properties.get(key).exists {
+          case PropertyValue.Sensitive(_) => true
+          case PropertyValue.Plain(_) => false
+        },
+        s"expected $key to be classified as Sensitive"
+      )
+      assertEquals(cluster.properties.redactedValues(key), "***", clue = key)
+    }
+
+    assertEquals(cluster.properties.get("client.id"), Some(PropertyValue.Plain("kui-cluster")))
+    assertEquals(cluster.properties.unsafeValues("tls.passphrase"), "passphrase-canary")
+    assertEquals(cluster.properties.unsafeValues("my.passwd"), "passwd-canary")
+    assertEquals(cluster.properties.unsafeValues("proxy.auth"), "auth-canary")
+    assert(!cluster.toString.contains("passphrase-canary"), cluster.toString)
+    assert(!cluster.toString.contains("passwd-canary"), cluster.toString)
+    assert(!cluster.toString.contains("auth-canary"), cluster.toString)
+  }
 }
