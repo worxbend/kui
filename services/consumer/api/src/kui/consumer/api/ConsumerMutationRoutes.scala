@@ -14,7 +14,7 @@ import kui.consumer.contract.ConsumerMutationEndpoints
 import kui.consumer.contract.dto.*
 import kui.consumer.domain.{ResetScope, ResetSpec}
 import kui.http.principal.SecuredRoutes
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{Offset, PartitionId, TopicName, TopicPartition}
 
 /** The four routes that change a cluster, and the one that only says what a change would do.
@@ -139,6 +139,9 @@ object ConsumerMutationRoutes {
     */
   private val MaxDurationMs: Long = Long.MaxValue / 1_000_000L
 
+  /** Largest `Instant` representable as non-negative epoch milliseconds for Kafka `ListOffsetsRequest`. */
+  private val MaxTimestamp: Instant = Instant.ofEpochMilli(Long.MaxValue)
+
   private def expiryOf(now: Instant): Instant = now.plusMillis(AppliedTokenTtl.toMillis)
 
   private def explicitPartitionsOf(request: ResetPlanRequest): Either[KuiError, Set[TopicPartition]] =
@@ -174,7 +177,16 @@ object ConsumerMutationRoutes {
       case ResetTarget.Earliest => Right(ResetSpec.ToEarliest)
       case ResetTarget.Latest => Right(ResetSpec.ToLatest)
       case ResetTarget.Timestamp =>
-        request.timestamp.fold(missing("timestamp"))(at => Right(ResetSpec.ToTimestamp(at)))
+        request.timestamp.fold(missing("timestamp")) { at =>
+          if at.isBefore(Instant.EPOCH) || at.isAfter(MaxTimestamp) then
+            Left(
+              ApplicationError.Invalid(
+                s"timestamp must be between ${Instant.EPOCH} and $MaxTimestamp",
+                List(FieldError.of("timestamp", s"must be between ${Instant.EPOCH} and $MaxTimestamp"))
+              )
+            )
+          else Right(ResetSpec.ToTimestamp(at))
+        }
       case ResetTarget.ShiftBy => request.shiftBy.fold(missing("shiftBy"))(by => Right(ResetSpec.ShiftBy(by)))
       case ResetTarget.Duration =>
         request.durationMs.fold(missing("durationMs")) { ms =>

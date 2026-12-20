@@ -9,6 +9,7 @@ import cats.effect.{Fiber, IO, Outcome, Poll, Ref, Unique}
 import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.KuiTestFailingMeter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -512,6 +513,35 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
         assertEquals(points.get((serviceName, "/ephemeral/p0", 200L)), Some(1L))
         assertEquals(points.get((serviceName, "/ephemeral/p1029", 200L)), Some(1L))
         assert(!points.keys.exists(_._2.contains("health")), points.toString)
+      }
+    }
+  }
+
+  test("serverInterceptors preserves HTTP responses and endpoint exceptions when histogram recording fails") {
+    val failingProviders: List[org.typelevel.otel4s.metrics.MeterProvider[IO]] = List(
+      KuiTestFailingMeter.provider(IO.raiseError(new IllegalStateException("histogram raised"))),
+      KuiTestFailingMeter.provider(throw new IllegalStateException("histogram threw synchronously"))
+    )
+
+    failingProviders.traverse_ { failingMeters =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        val telemetry = Telemetry.fromProviders(testkit.tracerProvider, failingMeters)
+
+        for {
+          interceptors <- KuiInterceptors.serverInterceptors[IO](telemetry, serviceName)
+          backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+            .whenServerEndpointsRunLogic(endpoints)
+            .backend()
+          okResp <- basicRequest
+            .get(uri"http://x/clusters/prod-eu/topics")
+            .response(asStringAlways)
+            .send(backend)
+          boomResult <- basicRequest.get(uri"http://x/boom").response(asStringAlways).send(backend).attempt
+        } yield {
+          assertEquals(okResp.code.code, 200)
+          assertEquals(okResp.body, "[]")
+          assertEquals(boomResult.left.toOption.map(_.getMessage), Some("nope"))
+        }
       }
     }
   }

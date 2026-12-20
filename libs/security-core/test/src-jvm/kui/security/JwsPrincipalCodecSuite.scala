@@ -468,6 +468,46 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     )
   }
 
+  test("makeValidated atomically rejects blank issuer, blank kid, duplicate kids, and weak keys") {
+    assertEquals(
+      JwsPrincipalCodec.makeValidated[Attempt](NonEmptyList.one(oldKey), "   ").left.toOption,
+      Some(SigningKeyError.BlankIssuer)
+    )
+    assert(SigningKeyError.BlankIssuer.message.contains("issuer"))
+
+    val blankKid = SigningKey("  ", Secret(Array.fill[Byte](32)(3)), now)
+    assertEquals(
+      JwsPrincipalCodec
+        .makeValidated[Attempt](NonEmptyList.of(oldKey, blankKid), "kui-gateway")
+        .left
+        .toOption,
+      Some(SigningKeyError.BlankKeyId)
+    )
+    assert(SigningKeyError.BlankKeyId.message.contains("key id"))
+
+    val dupError = JwsPrincipalCodec
+      .makeValidated[Attempt](NonEmptyList.of(rotatingA, rotatingB), "kui-gateway")
+      .left
+      .toOption
+    assertEquals(dupError, Some(SigningKeyError.DuplicateKeyIds(NonEmptyList.one("k1"))))
+    assert(dupError.exists(_.message.contains("principal key id 'k1' is configured more than once")))
+
+    val weak = SigningKey("weak-k", Secret(Array.fill[Byte](16)(1)), now)
+    assertEquals(
+      JwsPrincipalCodec.makeValidated[Attempt](NonEmptyList.of(oldKey, weak), "kui-gateway").left.toOption,
+      Some(SigningKeyError.WeakKey("weak-k", 128))
+    )
+    assertEquals(SigningKeyError.WeakKey("weak-k", 128).message, WeakSigningKey("weak-k", 128).message)
+
+    val validCodec = JwsPrincipalCodec
+      .makeValidated[Attempt](NonEmptyList.of(oldKey, newKey), "kui-gateway")
+      .fold(err => fail(err.message), identity)
+    assertEquals(
+      validCodec.verify(sign(claims(), by = validCodec), service, digest, now),
+      Right(Right(claims().principal))
+    )
+  }
+
   test("nothing prints the signing key: not the key, not the codec, not a rejection") {
     val secretBytes = "hunter2-hunter2-hunter2-hunter2!".getBytes("UTF-8")
     val signingKey = SigningKey("k1", Secret(secretBytes), now)

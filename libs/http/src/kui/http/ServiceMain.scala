@@ -2,8 +2,10 @@ package kui.http
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
+import cats.Applicative
 import cats.effect.kernel.{Clock, Resource}
 import cats.effect.{ExitCode, IO}
+import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.trace.Tracer
 import sttp.capabilities.fs2.Fs2Streams
@@ -22,6 +24,7 @@ import kui.config.{
 import kui.http.principal.ProcessPrincipalCodec
 import kui.observability.{KuiInterceptors, KuiLogger, LogbackSelection, Telemetry}
 import kui.security.PrincipalCodec
+import kui.security.masking.MaskingRule
 
 /** The startup sequence every KUI service process runs, written once.
   *
@@ -154,12 +157,28 @@ object ServiceMain {
     for {
       _ <- LogbackSelection[IO](process.telemetry.logFormat)
       logger <- KuiLogger.make[IO](serviceName)
+      _ <- logPatternWarnings[IO](logger, loaded)
       exit <- ProcessPrincipalCodec.make[IO](process.principalKeys, environment, logger) match {
         case Left(problem) => refuseToStart(s"$serviceName cannot start; $problem")
         case Right(codec) =>
           server(serviceName, process, loaded, codec, wiring, logger).useForever.as(ExitCode.Success)
       }
     } yield exit
+  }
+
+  /** Emits startup diagnostic warnings for any ReDoS-prone RBAC or masking regular expressions in `config`.
+    */
+  def logPatternWarnings[F[_]: Applicative](
+      logger: StructuredLogger[F],
+      config: KuiConfig
+  ): F[Unit] = {
+    val rbacWarnings = config.rbac.patternWarnings
+    val maskingWarnings = config.clusters.flatMap { cluster =>
+      MaskingRule
+        .patternWarnings(cluster.masking.rules)
+        .map(warning => s"cluster '${cluster.id.value}' $warning")
+    }
+    (rbacWarnings ++ maskingWarnings).traverse_(logger.warn(_))
   }
 
   private def server(
@@ -224,7 +243,7 @@ object ServiceMain {
       wire: (Telemetry[IO], StructuredLogger[IO]) => Resource[IO, Serving]
   ): Resource[IO, KuiServer.ServerBinding] =
     Telemetry
-      .resource[IO](serviceName, telemetryConfig)
+      .resource[IO](serviceName, telemetryConfig, logger)
       .flatMap(telemetry =>
         serveWithTelemetry(serviceName, serverConfig, telemetry, logger, drainTimeout)(wire)
       )

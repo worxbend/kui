@@ -81,20 +81,22 @@ object RegisterSchemaUseCase {
           proposed: ProposedSchema
       ): F[Either[KuiError, RegisteredVersion]] =
         guard.guard[RegisteredVersion](
-          principal = principal,
-          cluster = cluster,
-          kind = MutationKind.RegisterSchema,
-          resource = subject.value,
-          defaultAfter = None,
-          afterOnSuccess = registered =>
-            Some(
-              s"schemaId=${registered.id.value};version=${registered.version.fold("unknown")(_.value.toString)}"
-            ),
-          errorReason = SchemaMutationGuard.ErrorReasonFormat.CodeOnly,
-          cancelReason = "the registration was cancelled; the registry may have applied it",
-          validate = CompatibilityCheckUseCase.validateDefinition(proposed, "the schema", "register"),
-          onOutcome = Some(outcome => logOutcome(cluster, subject, principal, outcome))
-        )(port => port.register(subject, proposed).map(SchemaMutationGuard.Dispatched(None, _)))
+          SchemaMutationGuard.Spec[F, RegisteredVersion](
+            principal = principal,
+            cluster = cluster,
+            kind = MutationKind.RegisterSchema,
+            resource = subject.value,
+            defaultAfter = None,
+            afterOnSuccess = registered =>
+              Some(
+                s"schemaId=${registered.id.value};version=${registered.version.fold("unknown")(_.value.toString)}"
+              ),
+            errorReason = SchemaMutationGuard.ErrorReasonFormat.CodeOnly,
+            cancelReason = "the registration was cancelled; the registry may have applied it",
+            validate = () => CompatibilityCheckUseCase.validateDefinition(proposed, "the schema", "register"),
+            onOutcome = Some(outcome => logOutcome(cluster, subject, principal, outcome))
+          )
+        )(_.register(subject, proposed))
 
       private def logOutcome(
           cluster: ClusterId,

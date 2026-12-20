@@ -19,46 +19,133 @@ import kui.topic.domain.{TopicSortField, TopicSummary}
   */
 object TopicOrdering {
 
-  def of(sort: Sort[TopicSortField]): Ordering[TopicSummary] = {
-    val primary = sort.field match {
-      case TopicSortField.Name => present(sort.order)(_.name.value)
-      case TopicSortField.Partitions => present(sort.order)(_.partitionCount)
-      case TopicSortField.ReplicationFactor => optional(sort.order)(_.replicationFactor)
-      case TopicSortField.OutOfSyncReplicas => present(sort.order)(_.outOfSyncReplicas)
-      case TopicSortField.Size => optional(sort.order)(_.sizeBytes)
-      case TopicSortField.MessageCount => optional(sort.order)(_.messageCount)
+  /** The order a list takes when the request named no sort field. */
+  val byName: Ordering[TopicSummary] =
+    (left, right) => left.name.value.compareTo(right.name.value)
+
+  private val byNameDesc: Ordering[TopicSummary] =
+    (left, right) => right.name.value.compareTo(left.name.value)
+
+  private val byPartitionsAsc: Ordering[TopicSummary] =
+    (left, right) => {
+      val cmp = Integer.compare(left.partitionCount, right.partitionCount)
+      if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
     }
 
-    primary.orElse(byName)
-  }
+  private val byPartitionsDesc: Ordering[TopicSummary] =
+    (left, right) => {
+      val cmp = Integer.compare(right.partitionCount, left.partitionCount)
+      if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
+    }
 
-  /** The order a list takes when the request named no sort field. */
-  val byName: Ordering[TopicSummary] = Ordering.by((summary: TopicSummary) => summary.name.value)
+  private val byReplicationFactorAsc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalInt(left, right, left.replicationFactor, right.replicationFactor, true)
 
-  private def present[A](order: SortOrder)(key: TopicSummary => A)(using
-      ordering: Ordering[A]
-  ): Ordering[TopicSummary] =
-    (left, right) => direction(order, ordering.compare(key(left), key(right)))
+  private val byReplicationFactorDesc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalInt(left, right, left.replicationFactor, right.replicationFactor, false)
 
-  /** An ordering over a field that can be absent, with absence pinned to the end regardless of direction.
+  private val byOutOfSyncReplicasAsc: Ordering[TopicSummary] =
+    (left, right) => {
+      val cmp = Integer.compare(left.outOfSyncReplicas, right.outOfSyncReplicas)
+      if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
+    }
+
+  private val byOutOfSyncReplicasDesc: Ordering[TopicSummary] =
+    (left, right) => {
+      val cmp = Integer.compare(right.outOfSyncReplicas, left.outOfSyncReplicas)
+      if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
+    }
+
+  private val bySizeAsc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalLong(left, right, left.sizeBytes, right.sizeBytes, true)
+
+  private val bySizeDesc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalLong(left, right, left.sizeBytes, right.sizeBytes, false)
+
+  private val byMessageCountAsc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalLong(left, right, left.messageCount, right.messageCount, true)
+
+  private val byMessageCountDesc: Ordering[TopicSummary] =
+    (left, right) => compareOptionalLong(left, right, left.messageCount, right.messageCount, false)
+
+  def of(sort: Sort[TopicSortField]): Ordering[TopicSummary] =
+    sort.field match {
+      case TopicSortField.Name =>
+        sort.order match {
+          case SortOrder.Asc => byName
+          case SortOrder.Desc => byNameDesc
+        }
+      case TopicSortField.Partitions =>
+        sort.order match {
+          case SortOrder.Asc => byPartitionsAsc
+          case SortOrder.Desc => byPartitionsDesc
+        }
+      case TopicSortField.ReplicationFactor =>
+        sort.order match {
+          case SortOrder.Asc => byReplicationFactorAsc
+          case SortOrder.Desc => byReplicationFactorDesc
+        }
+      case TopicSortField.OutOfSyncReplicas =>
+        sort.order match {
+          case SortOrder.Asc => byOutOfSyncReplicasAsc
+          case SortOrder.Desc => byOutOfSyncReplicasDesc
+        }
+      case TopicSortField.Size =>
+        sort.order match {
+          case SortOrder.Asc => bySizeAsc
+          case SortOrder.Desc => bySizeDesc
+        }
+      case TopicSortField.MessageCount =>
+        sort.order match {
+          case SortOrder.Asc => byMessageCountAsc
+          case SortOrder.Desc => byMessageCountDesc
+        }
+    }
+
+  /** Compares optional `Int` fields with absence pinned to the end regardless of direction, breaking ties by
+    * ascending topic name.
     *
-    * The comparison is written out rather than expressed as `Ordering.Option`, because `Ordering.Option` puts
-    * `None` *first* and reversing it for a descending sort would move the absent rows to the top — precisely
-    * the behaviour this exists to prevent.
+    * Written directly rather than via `Ordering.Option`, because `Ordering.Option` puts `None` *first* and
+    * reversing it for a descending sort would move absent rows to the top.
     */
-  private def optional[A](order: SortOrder)(key: TopicSummary => Option[A])(using
-      ordering: Ordering[A]
-  ): Ordering[TopicSummary] =
-    (left, right) =>
-      (key(left), key(right)) match {
-        case (None, None) => 0
-        case (None, Some(_)) => 1
-        case (Some(_), None) => -1
-        case (Some(a), Some(b)) => direction(order, ordering.compare(a, b))
-      }
+  private def compareOptionalInt(
+      left: TopicSummary,
+      right: TopicSummary,
+      leftOpt: Option[Int],
+      rightOpt: Option[Int],
+      ascending: Boolean
+  ): Int =
+    leftOpt match {
+      case None =>
+        if rightOpt.isEmpty then left.name.value.compareTo(right.name.value) else 1
+      case Some(a) =>
+        rightOpt match {
+          case None => -1
+          case Some(b) =>
+            val cmp = if ascending then Integer.compare(a, b) else Integer.compare(b, a)
+            if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
+        }
+    }
 
-  private def direction(order: SortOrder, comparison: Int): Int = order match {
-    case SortOrder.Asc => comparison
-    case SortOrder.Desc => -comparison
-  }
+  /** Compares optional `Long` fields with absence pinned to the end regardless of direction, breaking ties by
+    * ascending topic name.
+    */
+  private def compareOptionalLong(
+      left: TopicSummary,
+      right: TopicSummary,
+      leftOpt: Option[Long],
+      rightOpt: Option[Long],
+      ascending: Boolean
+  ): Int =
+    leftOpt match {
+      case None =>
+        if rightOpt.isEmpty then left.name.value.compareTo(right.name.value) else 1
+      case Some(a) =>
+        rightOpt match {
+          case None => -1
+          case Some(b) =>
+            val cmp = if ascending then java.lang.Long.compare(a, b) else java.lang.Long.compare(b, a)
+            if cmp != 0 then cmp else left.name.value.compareTo(right.name.value)
+        }
+    }
 }

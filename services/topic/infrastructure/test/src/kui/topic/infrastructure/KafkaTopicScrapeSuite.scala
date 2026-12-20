@@ -1840,4 +1840,66 @@ final class KafkaTopicScrapeSuite extends KuiIOSuite {
       assertEquals(clampedEarliest, 10)
     }
   }
+
+  test("KafkaAdminSupport.runBatchedInto is referentially transparent across repeated executions") {
+    for {
+      runCounter <- Ref.of[IO, Int](0)
+      effect = KafkaAdminSupport.runBatchedInto[IO, Int, Int, Int](List(1, 2, 3, 4), batchSize = 2)(
+        runBatch = (batch, acc) =>
+          runCounter.get.map { multiplier =>
+            batch.foreach { i =>
+              val _ = acc.put(i, i * multiplier)
+            }
+          },
+        onAbort = (_, _) => IO.unit,
+        onBatchFailure = (_, _) => IO.unit
+      )
+      _ <- runCounter.set(10)
+      first <- effect
+      _ <- runCounter.set(100)
+      second <- effect
+    } yield {
+      assertEquals(first, (Map(1 -> 10, 2 -> 20, 3 -> 30, 4 -> 40), false))
+      assertEquals(second, (Map(1 -> 100, 2 -> 200, 3 -> 300, 4 -> 400), false))
+    }
+  }
+
+  test("ConfiguredClusterProfiles.get resolves configured clusters in O(1) and returns None for unknown") {
+    val c1 = ClusterId.unsafe("alpha")
+    val c2 = ClusterId.unsafe("beta")
+    val unknown = ClusterId.unsafe("gamma")
+    val configs = List(
+      kui.config.ClusterConfig(
+        id = c2,
+        name = "Beta",
+        bootstrapServers = BootstrapServers.unsafe("broker-2:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        readOnly = true,
+        admin = AdminTuning.default
+      ),
+      kui.config.ClusterConfig(
+        id = c1,
+        name = "Alpha",
+        bootstrapServers = BootstrapServers.unsafe("broker-1:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        readOnly = false,
+        admin = AdminTuning.default
+      )
+    )
+
+    for {
+      profiles <- ConfiguredClusterProfiles.of[IO](configs)
+      all <- profiles.all
+      got1 <- profiles.get(c1)
+      got2 <- profiles.get(c2)
+      gotMissing <- profiles.get(unknown)
+    } yield {
+      assertEquals(all.map(_.id), List(c1, c2))
+      assertEquals(got1.map(_.readOnly), Some(false))
+      assertEquals(got2.map(_.readOnly), Some(true))
+      assertEquals(gotMissing, None)
+    }
+  }
 }

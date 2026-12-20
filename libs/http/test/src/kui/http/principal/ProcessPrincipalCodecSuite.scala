@@ -7,14 +7,15 @@ import java.time.Instant
 import scala.concurrent.duration.DurationInt
 
 import cats.data.NonEmptyList
-import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.effect.{IO, Ref}
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.PrincipalKeyConfig
 import kui.kernel.{Secret, ServiceId, UserName}
 import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The three answers a starting service process can give about who it will believe, and the refusal.
   *
@@ -41,6 +42,14 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
       val short = PrincipalKeyConfig("short", Secret("x" * 16), Instant.EPOCH)
       val built = ProcessPrincipalCodec.make[IO](List(short), Map.empty, logger)
       assert(built.left.toOption.exists(_.contains("128 bits")), built.left.toOption.toString)
+    }
+  }
+
+  test("a blank key id is a startup failure") {
+    FakeStructuredLogger[IO].map { logger =>
+      val blank = PrincipalKeyConfig("   ", Secret("x" * 32), Instant.EPOCH)
+      val built = ProcessPrincipalCodec.make[IO](List(blank), Map.empty, logger)
+      assert(built.left.toOption.exists(_.contains("key id")), built.left.toOption.toString)
     }
   }
 
@@ -228,6 +237,82 @@ final class ProcessPrincipalCodecSuite extends CatsEffectSuite {
           1
         )
       }
+    }
+  }
+
+  test("unsigned codec survives transient and persistent logger failures without killing the warning fiber") {
+    val hatch = Map(ProcessPrincipalCodec.AllowUnsignedVariable -> "true")
+
+    val persistentProgram = {
+      val failing = new FailingStructuredLogger[IO](new IllegalStateException("appender down"))
+      ProcessPrincipalCodec.make[IO](Nil, hatch, failing) match {
+        case Left(problem) => IO(fail(s"unexpected refusal: $problem"))
+        case Right(codecResource) =>
+          codecResource.use(codec =>
+            IO.sleep(ProcessPrincipalCodec.WarningInterval * 2 + 1.second) *>
+              roundTrip(codec, Instant.EPOCH)
+          )
+      }
+    }
+
+    val transientProgram = for {
+      delegate <- FakeStructuredLogger[IO]
+      attempts <- Ref.of[IO, Int](0)
+      flakyLogger = new StructuredLogger[IO] {
+        private def nextWarn(message: => String): IO[Unit] =
+          attempts.updateAndGet(_ + 1).flatMap {
+            case 1 => IO.raiseError(new IllegalStateException("startup appender error"))
+            case 2 => throw new IllegalStateException("periodic appender threw synchronously")
+            case _ => delegate.warn(message)
+          }
+
+        def trace(message: => String): IO[Unit] = delegate.trace(message)
+        def debug(message: => String): IO[Unit] = delegate.debug(message)
+        def info(message: => String): IO[Unit] = delegate.info(message)
+        def warn(message: => String): IO[Unit] = nextWarn(message)
+        def error(message: => String): IO[Unit] = delegate.error(message)
+        def trace(t: Throwable)(message: => String): IO[Unit] = delegate.trace(t)(message)
+        def debug(t: Throwable)(message: => String): IO[Unit] = delegate.debug(t)(message)
+        def info(t: Throwable)(message: => String): IO[Unit] = delegate.info(t)(message)
+        def warn(t: Throwable)(message: => String): IO[Unit] = delegate.warn(t)(message)
+        def error(t: Throwable)(message: => String): IO[Unit] = delegate.error(t)(message)
+        def trace(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.trace(ctx)(message)
+        def debug(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.debug(ctx)(message)
+        def info(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.info(ctx)(message)
+        def warn(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.warn(ctx)(message)
+        def error(ctx: Map[String, String])(message: => String): IO[Unit] = delegate.error(ctx)(message)
+        def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.trace(ctx, t)(message)
+        def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.debug(ctx, t)(message)
+        def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.info(ctx, t)(message)
+        def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.warn(ctx, t)(message)
+        def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+          delegate.error(ctx, t)(message)
+      }
+      observed <- ProcessPrincipalCodec.unsigned[IO](flakyLogger).use { codec =>
+        IO.sleep(ProcessPrincipalCodec.WarningInterval * 3 + 1.second) *>
+          roundTrip(codec, Instant.EPOCH)
+      }
+      totalAttempts <- attempts.get
+      entries <- delegate.entries
+    } yield (observed, totalAttempts, entries)
+
+    val expectedPrincipal = Principal(UserName.unsafe("operator"), Set.empty, PrincipalKind.Session)
+
+    for {
+      fromPersistent <- TestControl.executeEmbed(persistentProgram)
+      (fromTransient, totalAttempts, entries) <- TestControl.executeEmbed(transientProgram)
+    } yield {
+      assertEquals(fromPersistent, expectedPrincipal)
+      assertEquals(fromTransient, expectedPrincipal)
+      // Startup (attempt 1, failed) + 3 periodic ticks (attempt 2 threw, attempts 3 & 4 succeeded).
+      assertEquals(totalAttempts, 4)
+      val warnings =
+        entries.filter(e => e.level == "warn" && e.message == ProcessPrincipalCodec.UnsignedWarning)
+      assertEquals(warnings.size, 2, entries.toString)
     }
   }
 }

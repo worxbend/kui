@@ -7,6 +7,7 @@ import io.circe.{Codec, HCursor, Json}
 import sttp.tapir.Schema as TapirSchema
 
 import kui.contracts.Section
+import kui.contracts.sse.SseEventName
 
 /** How and when an event closed, on the wire.
   *
@@ -335,7 +336,7 @@ final case class AlertChangeDto(cluster: String, openCount: Int, at: Instant)
 object AlertChangeDto {
 
   /** The SSE event name a consumer registers a listener for. */
-  val EventName: String = "alerts"
+  val EventName: String = SseEventName.Alerts
 
   given Codec[AlertChangeDto] = Codec.from(
     (cursor: HCursor) =>

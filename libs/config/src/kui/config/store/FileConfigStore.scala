@@ -141,7 +141,7 @@ object FileConfigStore {
     for {
       expected <- pathKey.left.map(error => (error.message, None))
       text <- readText(path, maxFileBytes).left.map(why => (why, Some(expected)))
-      json <- parse(text).left.map(failure => (s"it is not valid JSON (${failure.message})", Some(expected)))
+      json <- parse(text).left.map(_ => ("it is not valid JSON", Some(expected)))
       record <- StoreRecord.fromJson(json).left.map(error => (error.message, Some(expected)))
       _ <- Either.cond(
         record.key == expected,

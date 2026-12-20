@@ -559,4 +559,104 @@ final class ConnectRoutesSuite extends CatsEffectSuite {
       assertEquals(aReads, 1)
     }
   }
+
+  test("slash, dot-segment, blank, and control-char connect names fail with 400 at decode boundary") {
+    val encodedBadConnects = List(
+      "%2e",
+      "%2e%2e",
+      "payments%2fanalytics",
+      "a%5cb",
+      "a%3fb",
+      "a%23b",
+      "a%00b",
+      "a%0ab",
+      "%20%20"
+    )
+
+    resource(rbac = policy("*", Action.ConnectOperate)).use { rig =>
+      for {
+        _ <- encodedBadConnects.traverse_ { encoded =>
+          post(rig, operationPath(cluster, encoded, "elastic-sink", "pause"), Set(operator)).map { response =>
+            assertEquals(response.code.code, 400, s"$encoded: ${response.body}")
+            assertEquals(body(response).hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+            assert(response.body.contains(ConnectEndpoints.ConnectNameParam), response.body)
+          }
+        }
+        asked <- rig.worker.asked.get
+      } yield assertEquals(asked, Nil)
+    }
+  }
+
+  test(
+    "unauthenticated operation requests return 401 and path decode failures satisfy answersDecodeFailure"
+  ) {
+    import sttp.tapir.server.interceptor.DecodeFailureContext
+    import sttp.tapir.{DecodeResult, EndpointInput}
+
+    def pathCaptures(input: EndpointInput[?]): List[EndpointInput.PathCapture[?]] =
+      input match {
+        case capture: EndpointInput.PathCapture[?] => List(capture)
+        case EndpointInput.Pair(left, right, _, _) => pathCaptures(left) ++ pathCaptures(right)
+        case EndpointInput.MappedPair(wrapped, _) => pathCaptures(wrapped)
+        case _ => Nil
+      }
+
+    // Gateway SessionMiddleware relies on ErrorInterceptor.answersDecodeFailure(ctx) == true to
+    // enforce 401-before-400 on malformed connectName/connectorName path captures.
+    val dummyRequest = new sttp.tapir.model.ServerRequest {
+      def protocol: String = "HTTP/1.1"
+      def connectionInfo: sttp.tapir.model.ConnectionInfo =
+        sttp.tapir.model.ConnectionInfo(None, None, None)
+      def underlying: Any = ()
+      def pathSegments: List[String] = Nil
+      def queryParameters: sttp.model.QueryParams = sttp.model.QueryParams.apply()
+      def method: sttp.model.Method = sttp.model.Method.POST
+      def uri: sttp.model.Uri = address(operationPath(cluster, "payments%2fevil", "%2e%2e", "pause"))
+      def headers: scala.collection.immutable.Seq[sttp.model.Header] = Nil
+      def attribute[T](k: sttp.tapir.AttributeKey[T]): Option[T] = None
+      def attribute[T](k: sttp.tapir.AttributeKey[T], v: T): sttp.tapir.model.ServerRequest = this
+      def withUnderlying(underlying: Any): sttp.tapir.model.ServerRequest = this
+    }
+
+    ConnectEndpoints.writes.foreach { ep =>
+      val captures = pathCaptures(ep.input).flatMap(c => c.name.map(_ -> c)).toMap
+      List(ConnectEndpoints.ConnectNameParam, ConnectEndpoints.ConnectorNameParam).foreach { param =>
+        val capture = captures(param)
+        capture.codec.decode("payments/evil") match {
+          case failure: DecodeResult.Failure =>
+            val ctx = DecodeFailureContext(ep, capture, failure, dummyRequest)
+            assert(
+              kui.http.ErrorInterceptor.answersDecodeFailure(ctx),
+              clue =
+                s"${ep.info.name} $param must trigger answersDecodeFailure so gateway returns 401 before 400"
+            )
+          case other => fail(s"expected decode failure for $param, got $other")
+        }
+      }
+    }
+
+    resource().use { rig =>
+      val validPath = operationPath(cluster, "payments", "elastic-sink", "pause")
+      for {
+        missingPrincipal <- sttp.client4.basicRequest
+          .post(address(validPath))
+          .header(kui.contracts.HttpHeaders.Csrf, "test-csrf")
+          .response(sttp.client4.asStringAlways)
+          .send(rig.backend)
+        badPrincipal <- sttp.client4.basicRequest
+          .post(address(validPath))
+          .header(kui.contracts.KuiEndpoint.PrincipalHeader, "not-a-valid-jws")
+          .header(kui.contracts.HttpHeaders.Csrf, "test-csrf")
+          .response(sttp.client4.asStringAlways)
+          .send(rig.backend)
+        asked <- rig.worker.asked.get
+      } yield {
+        assertEquals(missingPrincipal.code.code, 401, missingPrincipal.body)
+        assertEquals(body(missingPrincipal).hcursor.get[String]("code"), Right("KUI-UNAUTHENTICATED"))
+        assertEquals(badPrincipal.code.code, 401, badPrincipal.body)
+        assertEquals(body(badPrincipal).hcursor.get[String]("code"), Right("KUI-UNAUTHENTICATED"))
+        assertEquals(asked, Nil)
+      }
+    }
+  }
 }

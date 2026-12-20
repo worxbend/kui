@@ -2,11 +2,13 @@ package kui.serde.confluent
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.{Arrays, Base64}
 
 import scala.annotation.tailrec
+import scala.util.control.NoStackTrace
 
-import io.circe.Json
+import io.circe.{Json, Printer}
 
 import kui.serde.builtin.Payloads
 
@@ -84,6 +86,14 @@ object ProtobufPayload {
         else readIndexPath(bytes, afterCount, until, count.toInt, Nil)
       }
 
+  /** Maximum size of decoded Protobuf JSON output in UTF-8 bytes, bounding heap growth from small nested
+    * payloads that expand dramatically when pretty-printed.
+    */
+  val MaxDecodedJsonBytes: Int = 16 * 1024 * 1024
+
+  /** Maximum cumulative number of wire fields and packed elements decoded in a single Protobuf payload. */
+  val MaxDecodedElements: Long = 1_000_000L
+
   /** Nobody nests messages a hundred deep; a larger count means the bytes are not what they claim. */
   private val MaxIndexDepth: Long = 100L
 
@@ -129,33 +139,73 @@ object ProtobufPayload {
       from: Int,
       until: Int
   ): Either[String, String] =
-    readIndexOffset(bytes, from, until).flatMap { (path, offset) =>
-      val resolved = file.resolved
-      resolved
-        .messageAt(path)
-        .flatMap(declared => decodeMessage(resolved, declared, bytes, offset, until))
-        .map(_.spaces2)
-    }
+    decodeSliceBounded(file, bytes, from, until, MaxDecodedJsonBytes, MaxDecodedElements)
 
-  /** Decodes one message body into a JSON object.
-    *
-    * Fields are collected in the order they appear on the wire and then emitted in the order the *schema*
-    * declares them, with unknown numbers last. Wire order is an encoder's private business — two producers of
-    * the same message may write the same fields in different orders — so rendering in wire order would make
-    * two identical records look different on screen.
-    */
-  private def decodeMessage(
+  /** Decodes a Confluent-framed Protobuf body with explicit decoded-byte and element ceilings. */
+  private[confluent] def decodeBounded(
       file: ProtoFile,
-      message: ProtoMessage,
+      body: Array[Byte],
+      maxDecodedBytes: Int,
+      maxDecodedElements: Long
+  ): Either[String, String] =
+    decodeSliceBounded(file, body, 0, body.length, maxDecodedBytes, maxDecodedElements)
+
+  /** Decodes a Confluent-framed Protobuf body slice `[from, until)` with explicit resource ceilings. */
+  private[confluent] def decodeSliceBounded(
+      file: ProtoFile,
       bytes: Array[Byte],
       from: Int,
       until: Int,
-      depth: Int = 0
+      maxDecodedBytes: Int,
+      maxDecodedElements: Long
+  ): Either[String, String] =
+    readIndexOffset(bytes, from, until).flatMap { (path, offset) =>
+      val resolved = file.resolved
+      val budget = new ElementBudget(maxDecodedElements)
+      resolved
+        .messageAt(path)
+        .flatMap(declared =>
+          decodeMessageSlices(resolved, declared, bytes, List((offset, until)), depth = 0, budget)
+        )
+        .flatMap(renderJsonBounded(_, maxDecodedBytes))
+    }
+
+  /** Decodes one message across one or more wire slices into a JSON object.
+    *
+    * Per the Protobuf wire specification (`MergeFrom`), multiple occurrences of a singular embedded message
+    * field must be merged rather than last-write-wins at the outer object level: later scalars overwrite
+    * earlier scalars, repeated subfields concatenate in wire order, map entries merge, and nested singular
+    * embedded messages merge recursively. Collecting all byte slices of each singular embedded message field
+    * and decoding them sequentially in one pass implements the exact `MergeFrom` semantics.
+    *
+    * Fields are collected in wire order and then emitted in the order the *schema* declares them, with
+    * unknown numbers last. Wire order is an encoder's private business — two producers of the same message
+    * may write the same fields in different orders — so rendering in wire order would make two identical
+    * records look different on screen.
+    */
+  private def decodeMessageSlices(
+      file: ProtoFile,
+      message: ProtoMessage,
+      bytes: Array[Byte],
+      slices: List[(Int, Int)],
+      depth: Int,
+      budget: ElementBudget
   ): Either[String, Json] = {
 
     @tailrec
-    def loop(offset: Int, collected: List[(Int, Json)]): Either[String, List[(Int, Json)]] =
-      if offset >= until then Right(collected.reverse)
+    def scan(
+        offset: Int,
+        until: Int,
+        restSlices: List[(Int, Int)],
+        collected: List[(Int, Json)],
+        singularSlices: Map[Int, List[(Int, Int)]]
+    ): Either[String, (List[(Int, Json)], Map[Int, List[(Int, Int)]])] =
+      if offset >= until then
+        restSlices match {
+          case Nil => Right((collected.reverse, singularSlices))
+          case (nextFrom, nextUntil) :: tail =>
+            scan(nextFrom, nextUntil, tail, collected, singularSlices)
+        }
       else
         readVarint(bytes, offset, until) match {
           case Left(problem) => Left(problem)
@@ -169,15 +219,102 @@ object ProtobufPayload {
               )
             else {
               val number = rawNumber.toInt
-              readValue(file, message.byNumber.get(number), wireType, bytes, afterTag, until, depth) match {
-                case Left(problem) => Left(problem)
-                case Right((value, next)) => loop(next, (number -> value) :: collected)
-              }
+              val declared = message.byNumber.get(number)
+              if wireType == LengthDelimitedWire && declared.exists(isSingularMessage(file, _)) then
+                budget.consume(1L) match {
+                  case Left(problem) => Left(problem)
+                  case Right(()) =>
+                    readVarint(bytes, afterTag, until) match {
+                      case Left(problem) => Left(problem)
+                      case Right((length, afterLength)) =>
+                        if length < 0L || length > until - afterLength then
+                          Left(
+                            s"a length-delimited field claims $length bytes and the record has " +
+                              s"${until - afterLength} left. The record is truncated or is not Protobuf"
+                          )
+                        else {
+                          val end = afterLength + length.toInt
+                          val prev = singularSlices.getOrElse(number, Nil)
+                          scan(
+                            end,
+                            until,
+                            restSlices,
+                            collected,
+                            singularSlices.updated(number, (afterLength, end) :: prev)
+                          )
+                        }
+                    }
+                }
+              else
+                readValue(file, declared, wireType, bytes, afterTag, until, depth, budget) match {
+                  case Left(problem) => Left(problem)
+                  case Right((value, next)) =>
+                    scan(next, until, restSlices, (number -> value) :: collected, singularSlices)
+                }
             }
         }
 
-    loop(from, Nil).map(entries => assemble(file, message, entries))
+    @tailrec
+    def decodeSingularFields(
+        fields: List[ProtoField],
+        singularSlices: Map[Int, List[(Int, Int)]],
+        acc: List[(Int, Json)]
+    ): Either[String, List[(Int, Json)]] =
+      fields match {
+        case Nil => Right(acc.reverse)
+        case field :: tail =>
+          singularSlices.get(field.number) match {
+            case None => decodeSingularFields(tail, singularSlices, acc)
+            case Some(revSlices) =>
+              if depth >= MaxMessageDepth then
+                Left(
+                  s"the record nests messages more than $MaxMessageDepth levels deep, which exceeds KUI's " +
+                    "Protobuf recursion limit"
+                )
+              else
+                field.fieldType match {
+                  case ProtoType.Named(reference) =>
+                    resolve(file, field, reference) match {
+                      case Left(problem) => Left(problem)
+                      case Right(nested) =>
+                        decodeMessageSlices(
+                          file,
+                          nested,
+                          bytes,
+                          revSlices.reverse,
+                          depth + 1,
+                          budget
+                        ) match {
+                          case Left(problem) => Left(problem)
+                          case Right(decoded) =>
+                            decodeSingularFields(tail, singularSlices, (field.number -> decoded) :: acc)
+                        }
+                    }
+                  case _ => decodeSingularFields(tail, singularSlices, acc)
+                }
+          }
+      }
+
+    slices match {
+      case Nil => Right(assemble(file, message, Nil))
+      case (firstFrom, firstUntil) :: rest =>
+        scan(firstFrom, firstUntil, rest, Nil, Map.empty).flatMap { (entries, singularSlices) =>
+          if singularSlices.isEmpty then Right(assemble(file, message, entries))
+          else
+            decodeSingularFields(message.fields, singularSlices, Nil).map(merged =>
+              assemble(file, message, entries ++ merged)
+            )
+        }
+    }
   }
+
+  private def isSingularMessage(file: ProtoFile, field: ProtoField): Boolean =
+    field.label != ProtoLabel.Repeated &&
+      field.mapEntry.isEmpty &&
+      (field.fieldType match {
+        case ProtoType.Named(reference) => enumType(file, reference).isEmpty
+        case _ => false
+      })
 
   /** Wire entries as one JSON object, grouped by field and ordered by the schema. */
   private def assemble(file: ProtoFile, message: ProtoMessage, entries: List[(Int, Json)]): Json = {
@@ -278,17 +415,30 @@ object ProtobufPayload {
       bytes: Array[Byte],
       offset: Int,
       until: Int,
-      depth: Int
+      depth: Int,
+      budget: ElementBudget
   ): Either[String, (Json, Int)] =
     wireType match {
       case VarintWire =>
-        readVarint(bytes, offset, until).map((raw, next) => (varintAs(file, declared, raw), next))
+        budget
+          .consume(1L)
+          .flatMap(_ =>
+            readVarint(bytes, offset, until).map((raw, next) => (varintAs(file, declared, raw), next))
+          )
 
       case Fixed64Wire =>
-        readFixed64(bytes, offset, until).map((raw, next) => (fixed64As(declared, raw), next))
+        budget
+          .consume(1L)
+          .flatMap(_ =>
+            readFixed64(bytes, offset, until).map((raw, next) => (fixed64As(declared, raw), next))
+          )
 
       case Fixed32Wire =>
-        readFixed32(bytes, offset, until).map((raw, next) => (fixed32As(declared, raw), next))
+        budget
+          .consume(1L)
+          .flatMap(_ =>
+            readFixed32(bytes, offset, until).map((raw, next) => (fixed32As(declared, raw), next))
+          )
 
       case LengthDelimitedWire =>
         readVarint(bytes, offset, until).flatMap { (length, afterLength) =>
@@ -299,7 +449,7 @@ object ProtobufPayload {
             )
           else {
             val end = afterLength + length.toInt
-            lengthDelimited(file, declared, bytes, afterLength, end, depth).map(value => (value, end))
+            lengthDelimited(file, declared, bytes, afterLength, end, depth, budget).map(value => (value, end))
           }
         }
 
@@ -320,31 +470,35 @@ object ProtobufPayload {
       bytes: Array[Byte],
       from: Int,
       until: Int,
-      depth: Int
+      depth: Int,
+      budget: ElementBudget
   ): Either[String, Json] =
     declared match {
       case Some(field) =>
         field.fieldType match {
-          case ProtoType.Str => Right(Json.fromString(text(bytes, from, until)))
-          case ProtoType.Bytes => Right(Json.fromString(base64(bytes, from, until)))
+          case ProtoType.Str => budget.consume(1L).map(_ => Json.fromString(text(bytes, from, until)))
+          case ProtoType.Bytes => budget.consume(1L).map(_ => Json.fromString(base64(bytes, from, until)))
           case named @ ProtoType.Named(_) if field.label == ProtoLabel.Repeated && isPackable(file, named) =>
-            packed(file, field, bytes, from, until)
+            packed(file, field, bytes, from, until, budget)
           case ProtoType.Named(reference) =>
-            if depth >= MaxMessageDepth then
-              Left(
-                s"the record nests messages more than $MaxMessageDepth levels deep, which exceeds KUI's " +
-                  "Protobuf recursion limit"
-              )
-            else
-              resolve(file, field, reference) match {
-                case Right(nested) => decodeMessage(file, nested, bytes, from, until, depth + 1)
-                case Left(problem) => Left(problem)
-              }
+            budget.consume(1L).flatMap { _ =>
+              if depth >= MaxMessageDepth then
+                Left(
+                  s"the record nests messages more than $MaxMessageDepth levels deep, which exceeds KUI's " +
+                    "Protobuf recursion limit"
+                )
+              else
+                resolve(file, field, reference) match {
+                  case Right(nested) =>
+                    decodeMessageSlices(file, nested, bytes, List((from, until)), depth + 1, budget)
+                  case Left(problem) => Left(problem)
+                }
+            }
           case scalar if field.label == ProtoLabel.Repeated && scalar.isPackable =>
-            packed(file, field, bytes, from, until)
+            packed(file, field, bytes, from, until, budget)
           case _ =>
             // A single scalar arriving length-delimited is a packed run of one, which is legal.
-            packed(file, field, bytes, from, until).map(array =>
+            packed(file, field, bytes, from, until, budget).map(array =>
               array.asArray.flatMap(_.headOption).getOrElse(array)
             )
         }
@@ -352,7 +506,9 @@ object ProtobufPayload {
       case None =>
         // Nothing says what these bytes are. Valid UTF-8 is overwhelmingly likely to be the string it looks
         // like; anything else is shown as base64, which at least lets someone copy it out.
-        Right(Json.fromString(printable(bytes, from, until).getOrElse(base64(bytes, from, until))))
+        budget
+          .consume(1L)
+          .map(_ => Json.fromString(printable(bytes, from, until).getOrElse(base64(bytes, from, until))))
     }
 
   private def enumType(file: ProtoFile, reference: String): Option[ProtoEnum] =
@@ -369,23 +525,30 @@ object ProtobufPayload {
       field: ProtoField,
       bytes: Array[Byte],
       from: Int,
-      until: Int
-  ): Either[String, Json] = {
-    val builder = Vector.newBuilder[Json]
+      until: Int,
+      budget: ElementBudget
+  ): Either[String, Json] =
+    if from >= until then budget.consume(1L).map(_ => Json.arr())
+    else {
+      val builder = Vector.newBuilder[Json]
 
-    @tailrec
-    def loop(offset: Int): Either[String, Json] =
-      if offset >= until then Right(Json.fromValues(builder.result()))
-      else
-        packedOne(file, field, bytes, offset, until) match {
-          case Left(problem) => Left(problem)
-          case Right((value, next)) =>
-            val _ = builder += value
-            loop(next)
-        }
+      @tailrec
+      def loop(offset: Int): Either[String, Json] =
+        if offset >= until then Right(Json.fromValues(builder.result()))
+        else
+          budget.consume(1L) match {
+            case Left(problem) => Left(problem)
+            case Right(()) =>
+              packedOne(file, field, bytes, offset, until) match {
+                case Left(problem) => Left(problem)
+                case Right((value, next)) =>
+                  val _ = builder += value
+                  loop(next)
+              }
+          }
 
-    loop(from)
-  }
+      loop(from)
+    }
 
   private def packedOne(
       file: ProtoFile,
@@ -560,4 +723,96 @@ object ProtobufPayload {
     */
   private def printable(bytes: Array[Byte], from: Int, until: Int): Option[String] =
     Payloads.asPrintableTextSlice(bytes, from, until - from)
+
+  /** Cumulative decoded element/field budget for a single Protobuf payload. */
+  final private class ElementBudget(maxElements: Long) {
+    private val count = new AtomicLong(0L)
+
+    def consume(elements: Long = 1L): Either[String, Unit] = {
+      val prev = count.get()
+      if maxElements < 0L || elements > maxElements - prev then
+        Left(s"Protobuf payload exceeded the $maxElements-element decoding limit")
+      else {
+        count.set(prev + elements)
+        Right(())
+      }
+    }
+  }
+
+  final private class DecodeLimitExceeded(reason: String) extends RuntimeException(reason) with NoStackTrace
+
+  /** `Appendable` overrides communicate abort by throwing; the exception is private to this object and caught
+    * immediately in `renderJsonBounded` and turned into `Left(...)`.
+    */
+  private def failLimit(reason: String): Nothing =
+    // scalafix:off DisableSyntax.throw
+    throw new DecodeLimitExceeded(reason)
+    // scalafix:on DisableSyntax.throw
+
+  /** Pretty-prints `json` with `Printer.spaces2` into a UTF-8 byte-bounded `Appendable` so small deeply
+    * nested Protobuf payloads cannot amplify into unbounded JSON strings on the heap.
+    */
+  private def renderJsonBounded(json: Json, maxDecodedBytes: Int): Either[String, String] =
+    if maxDecodedBytes < 0 then Left(s"Protobuf decoded JSON exceeded the $maxDecodedBytes-byte output limit")
+    else
+      try {
+        val out = new BoundedAppendable(maxDecodedBytes)
+        Printer.spaces2.unsafePrintToAppendable(json, out)
+        Right(out.result)
+      } catch {
+        case limit: DecodeLimitExceeded => Left(limit.getMessage)
+      }
+
+  final private class BoundedAppendable(maxBytes: Int) extends Appendable {
+    private val sb = new java.lang.StringBuilder(math.min(256, math.max(0, maxBytes)))
+    private val byteCount = new AtomicLong(0L)
+    private val pendingHighSurrogate = new AtomicBoolean(false)
+
+    private def accountChar(ch: Char): Unit = {
+      val delta =
+        if pendingHighSurrogate.getAndSet(false) && Character.isLowSurrogate(ch) then 1L
+        else if ch < 0x80 then 1L
+        else if ch < 0x800 then 2L
+        else if Character.isHighSurrogate(ch) then {
+          pendingHighSurrogate.set(true)
+          3L
+        } else 3L
+      val prev = byteCount.get()
+      if delta > maxBytes.toLong - prev then
+        failLimit(s"Protobuf decoded JSON exceeded the $maxBytes-byte output limit")
+      byteCount.set(prev + delta)
+    }
+
+    @tailrec
+    private def accountRange(csq: CharSequence, index: Int, end: Int): Unit =
+      if index < end then {
+        accountChar(csq.charAt(index))
+        accountRange(csq, index + 1, end)
+      }
+
+    override def append(c: Char): Appendable = {
+      accountChar(c)
+      val _ = sb.append(c)
+      this
+    }
+
+    override def append(csq: CharSequence): Appendable = {
+      val seq: CharSequence = Option(csq).getOrElse("null")
+      append(seq, 0, seq.length())
+    }
+
+    override def append(csq: CharSequence, start: Int, end: Int): Appendable = {
+      val seq: CharSequence = Option(csq).getOrElse("null")
+      val len = end - start
+      if len > 0 then {
+        if len.toLong > maxBytes.toLong - byteCount.get() then
+          failLimit(s"Protobuf decoded JSON exceeded the $maxBytes-byte output limit")
+        accountRange(seq, start, end)
+        val _ = sb.append(seq, start, end)
+      }
+      this
+    }
+
+    def result: String = sb.toString
+  }
 }

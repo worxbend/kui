@@ -1,5 +1,6 @@
 package kui.cluster.client
 
+import cats.effect.std.Queue
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
@@ -141,7 +142,6 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
         def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
           callback.set(Some(handler)).as(callback.set(None) *> unsubscribed.update(_ + 1))
       }
-      logger <- FakeStructuredLogger[IO]
       initial <- ClusterProfileSnapshots.snapshot(profiles)(_.name)
       _ = assertEquals(initial, List("Alpha", "Beta"))
       seen <- Ref.of[IO, List[List[String]]](Nil)
@@ -166,11 +166,113 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
       _ = assertEquals(allSeen, List(List("Alpha", "Beta"), List("Alpha 2")))
       _ = assertEquals(unsubCount, 1)
       _ = assertEquals(cbAfter, None)
-      // Verify watch handles errors gracefully without stopping.
-      _ <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(p => Resource.pure(p.name)).use {
-        live => live.watch(Stream.emit(List(sample("a"))), logger).use(_ => IO.unit)
-      }
     } yield ()
+  }
+
+  test("ClusterProfileSnapshots 1-arg overloads emit sorted ClusterProfiles and react to updates") {
+    val beta = ClusterProfile(
+      ClusterId.unsafe("beta"),
+      "Beta",
+      readOnly = false,
+      ClusterConnection(
+        ClusterId.unsafe("beta"),
+        BootstrapServers.unsafe("b:9092"),
+        ClusterSecurity.Plaintext,
+        ClientProperties.empty,
+        AdminTuning.default
+      ),
+      1L
+    )
+    val alpha = beta.copy(
+      id = ClusterId.unsafe("alpha"),
+      name = "Alpha",
+      connection = beta.connection.copy(id = ClusterId.unsafe("alpha"))
+    )
+    val alphaUpdated = alpha.copy(name = "Alpha 2", version = 2L)
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map(beta.id -> beta, alpha.id -> alpha))
+      callback <- Ref.of[IO, Option[ProfileChange => IO[Unit]]](None)
+      unsubscribed <- Ref.of[IO, Int](0)
+      profiles = new ClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def health: IO[ProfileClientHealth] = IO.pure(ProfileClientHealth.initial)
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] =
+          callback.set(Some(handler)).as(callback.set(None) *> unsubscribed.update(_ + 1))
+      }
+      initial <- ClusterProfileSnapshots.snapshot(profiles)
+      _ = assertEquals(initial, List(alpha, beta))
+      seen <- Ref.of[IO, List[List[ClusterProfile]]](Nil)
+      firstSeen <- Deferred[IO, Unit]
+      secondSeen <- Deferred[IO, Unit]
+      stream = ClusterProfileSnapshots.changes(profiles).evalTap { current =>
+        seen.update(_ :+ current) *>
+          (if current == List(alpha, beta) then firstSeen.complete(()).void
+           else secondSeen.complete(()).void)
+      }
+      _ <- stream.compile.drain.background.use { _ =>
+        for {
+          _ <- firstSeen.get
+          _ <- state.set(Map(alpha.id -> alphaUpdated))
+          _ <- callback.get.flatMap(_.traverse_(_(ProfileChange.Updated(alpha.id, Some(1L), 2L))))
+          _ <- secondSeen.get
+        } yield ()
+      }
+      allSeen <- seen.get
+      unsubCount <- unsubscribed.get
+      cbAfter <- callback.get
+    } yield {
+      assertEquals(allSeen, List(List(alpha, beta), List(alphaUpdated)))
+      assertEquals(unsubCount, 1)
+      assertEquals(cbAfter, None)
+    }
+  }
+
+  test("watch logs reconcile errors and continues reconciling subsequent healthy snapshots") {
+    val badProfile = sample("bad")
+    val goodProfile = sample("good")
+    val build = (p: SampleProfile) =>
+      if p.id.value == "bad" then Resource.eval(IO.raiseError[String](new RuntimeException("boom-bad")))
+      else Resource.pure[IO, String](s"res:${p.id.value}")
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      queue <- Queue.synchronous[IO, List[SampleProfile]]
+      outcome <- ClusterCollectors.resource[IO, SampleProfile, String](Nil, _.id)(build).use { live =>
+        live.watch(Stream.repeatEval(queue.take), logger).use { _ =>
+          for {
+            // Offer the failing snapshot; watch pulls it and runs reconcile -> handleErrorWith -> logger.error.
+            _ <- queue.offer(List(badProfile))
+            // Synchronous handoff of the empty snapshot completes only after the failing snapshot's
+            // reconcile + error logging has finished.
+            _ <- queue.offer(Nil)
+            entriesAfterFailure <- logger.entries
+            currentAfterFailure <- live.current
+            // Now push a healthy snapshot, followed by an identical no-op handoff to ensure reconcile
+            // for `goodProfile` has committed to `live.current`.
+            _ <- queue.offer(List(goodProfile))
+            _ <- queue.offer(List(goodProfile))
+            currentAfterRecovery <- live.current
+          } yield (entriesAfterFailure, currentAfterFailure, currentAfterRecovery)
+        }
+      }
+    } yield outcome match {
+      case (entriesAfterFailure, currentAfterFailure, currentAfterRecovery) =>
+        assertEquals(currentAfterFailure, Map.empty[ClusterId, (SampleProfile, String)])
+        assert(
+          entriesAfterFailure.exists(entry =>
+            entry.level == "error" &&
+              entry.message == "could not reconcile cluster collectors" &&
+              entry.throwable.exists(_.getMessage == "boom-bad")
+          ),
+          s"expected reconcile error log entry, got $entriesAfterFailure"
+        )
+        assertEquals(
+          currentAfterRecovery,
+          Map(goodProfile.id -> (goodProfile, "res:good"))
+        )
+    }
   }
 
   test("reconcile isolates failing cluster builds in sorted order and registers all healthy siblings") {

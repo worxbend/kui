@@ -673,7 +673,7 @@ object KafkaConfigStore {
           case None => Async[F].pure(Right(DecodedRecord.PhysicalTombstone(key)))
           case Some(text) =>
             parse(text) match {
-              case Left(failure) => Async[F].pure(Left((key, s"it is not valid JSON (${failure.message})")))
+              case Left(_) => Async[F].pure(Left((key, "it is not valid JSON")))
               case Right(json) =>
                 StoreRecord.fromJsonWithKey(rawKey, json) match {
                   case Left(error) => Async[F].pure(Left((key, error.message)))

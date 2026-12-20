@@ -6,9 +6,9 @@ import fs2.Stream
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.tapir.*
 
-import kui.alerts.contract.dto.AlertChangeDto
 import kui.contracts.KernelSchemas.given
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
+import kui.contracts.sse.SseEventName
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
 import kui.kernel.ClusterId
 import kui.security.SignedPrincipal
@@ -47,10 +47,10 @@ import kui.security.rbac.{Action, Resource}
   */
 object AlertsStreamEndpoint {
 
-  /** The SSE event name a consumer registers a listener for. Shared with the DTO so the encoder and the
-    * listener cannot be given two spellings of one word.
+  /** The SSE event name a consumer registers a listener for. Shared with `SseEventName.Alerts` and
+    * `AlertChangeDto.EventName` so the encoder and the listener cannot be given two spellings of one word.
     */
-  val EventName: String = AlertChangeDto.EventName
+  val EventName: String = SseEventName.Alerts
 
   val StreamSegment: String = "stream"
 

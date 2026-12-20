@@ -234,6 +234,7 @@ object GatewayWiring {
   ): Resource[F, EdgeAuth[F]] =
     for {
       _ <- Resource.eval(warnIfInsecureCookies[F](logger, config))
+      _ <- Resource.eval(warnIfRiskyRbacPatterns[F](logger, config))
       sessions <- InMemorySessionStore.resource[F](SessionConfig.Default)
       _ <- SessionSweep.resource[F](sessions, SessionConfig.Default.sweepInterval, logger)
       loginLimiter <- Resource.eval(EdgeRateLimiter.make[F]())
@@ -392,6 +393,13 @@ object GatewayWiring {
           "deployment reachable over the network."
       )
     else cats.Applicative[F].unit
+
+  /** Emits startup diagnostic warnings for any ReDoS-prone RBAC regular expressions in `config.rbac`. */
+  def warnIfRiskyRbacPatterns[F[_]: cats.Applicative](
+      logger: StructuredLogger[F],
+      config: GatewayServiceConfig
+  ): F[Unit] =
+    config.rbac.patternWarnings.traverse_(logger.warn(_))
 
   /** What the gateway checks before it says it is ready.
     *
@@ -570,8 +578,8 @@ object GatewayWiring {
       case None => Right(PrincipalCodec.unsigned[F])
       case Some(keys) =>
         JwsPrincipalCodec
-          .make[F](keys, GatewayApi.ServiceName)
-          .leftMap(weak => s"kui.gateway.principalKeys: ${weak.message}")
+          .makeValidated[F](keys, GatewayApi.ServiceName)
+          .leftMap(error => s"kui.gateway.principalKeys: ${error.message}")
     }
 
   /** The codec the distributed gateway process signs with, or the one sentence that says why it must not

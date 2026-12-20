@@ -430,7 +430,7 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
             _ <- pass5Entered.get
             afterOrphanedFinished <- cell.get
             prevAfterOrphanedFinished <- snapshots.previousOf(ConsumerRig.Cluster)
-            // Unblock Pass 5: it must continue cleanly from post-invalidation history (version 2 -> 3).
+            // Unblock Pass 5: it must continue cleanly from post-invalidation history (version 3 -> 4).
             _ <- IO.sleep(1.second)
             _ <- releasePass5.complete(())
             afterPost3 <- orphanedFiber.joinWithNever
@@ -457,18 +457,82 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
               afterPost3,
               prevAfterPost3
             ) =>
-          assertEquals(afterPost1.value.map(_.version), Some(1L))
+          // Versions stay strictly monotonic across invalidation: pre-invalidation Pass 1 was v1,
+          // so post-invalidation Pass 3 starts at v2 rather than colliding with v1.
+          assertEquals(afterPost1.value.map(_.version), Some(2L))
           assertEquals(prevAfterPost1, None)
-          assertEquals(afterPost2.value.map(_.version), Some(2L))
-          assertEquals(prevAfterPost2.map(_.version), Some(1L))
+          assertEquals(afterPost2.value.map(_.version), Some(3L))
+          assertEquals(prevAfterPost2.map(_.version), Some(2L))
           // Neither current nor previous was corrupted by the orphaned pre-invalidation load.
-          assertEquals(afterOrphanedFinished.value.map(_.version), Some(2L))
-          assertEquals(prevAfterOrphanedFinished.map(_.version), Some(1L))
+          assertEquals(afterOrphanedFinished.value.map(_.version), Some(3L))
+          assertEquals(prevAfterOrphanedFinished.map(_.version), Some(2L))
           assertEquals(prevAfterOrphanedFinished.map(_.summaries.head.totalLag), Some(Some(100L)))
-          // Pass 5 advances cleanly from version 2 to version 3 with previous = version 2.
-          assertEquals(afterPost3.value.map(_.version), Some(3L))
-          assertEquals(prevAfterPost3.map(_.version), Some(2L))
+          // Pass 5 advances cleanly from version 3 to version 4 with previous = version 3.
+          assertEquals(afterPost3.value.map(_.version), Some(4L))
+          assertEquals(prevAfterPost3.map(_.version), Some(3L))
           assertEquals(prevAfterPost3.map(_.summaries.head.totalLag), Some(Some(50L)))
+      }
+    }
+  }
+
+  test(
+    "invalidate preserves monotonic snapshot versions so LagPollUseCase returns full resync after reload"
+  ) {
+    val beforeReset = ConsumerRig.group("orders", committed = 100L, end = 200L)
+    val deletedGroup = ConsumerRig.group("ephemeral", committed = 50L, end = 100L)
+    val afterReset = ConsumerRig.group("orders", committed = 200L, end = 200L)
+
+    TestControl.executeEmbed {
+      for {
+        phase <- Ref.of[IO, Int](0)
+        profiles <- ConsumerRig.profiles()
+        port = new GroupAdminPort[IO] {
+          def list(states: Set[GroupState]): IO[Either[KuiError, GroupListingPage]] =
+            phase.get.map {
+              case 0 => Right(ConsumerRig.listingOf(List(beforeReset, deletedGroup)))
+              case _ => Right(ConsumerRig.listingOf(List(afterReset)))
+            }
+          def describe(ids: List[GroupId]): IO[Either[KuiError, Map[GroupId, ConsumerGroup]]] =
+            phase.get.map {
+              case 0 => Right(Map(beforeReset.groupId -> beforeReset, deletedGroup.groupId -> deletedGroup))
+              case _ => Right(Map(afterReset.groupId -> afterReset))
+            }
+          def exists(id: GroupId) = IO.pure(Right(true))
+          def offsetWindow(group: GroupId, scope: ResetScope, at: Option[Instant]) =
+            IO.pure(Right(OffsetWindow.Empty))
+          def applyOffsets(group: GroupId, offsets: Map[TopicPartition, Offset]) = IO.pure(Right(()))
+          def deleteOffsets(group: GroupId, partitions: Set[TopicPartition]) = IO.pure(Right(()))
+          def deleteGroup(id: GroupId) = IO.pure(Right(()))
+        }
+        observed <- ConsumerRig.snapshots(port, profiles).use { snapshots =>
+          val lagPoll = LagPollUseCase.make[IO](snapshots, 30.seconds, IO.pure(None))
+          for {
+            _ <- IO.sleep(1.second)
+            cell <- snapshots.of(ConsumerRig.Cluster).map(_.getOrElse(fail("missing cell")))
+            v1 <- cell.get
+            initialPoll <- lagPoll.poll(ConsumerRig.Cluster, Set.empty, None)
+            _ <- phase.set(1)
+            _ <- snapshots.invalidate(ConsumerRig.Cluster, "group deleted and offsets reset")
+            _ <- IO.sleep(1.second)
+            v2 <- cell.get
+            postMutationPoll <- lagPoll.poll(
+              ConsumerRig.Cluster,
+              Set.empty,
+              initialPoll.toOption.map(_.token.value)
+            )
+          } yield (v1, initialPoll, v2, postMutationPoll)
+        }
+      } yield observed match {
+        case (v1, initialPoll, v2, postMutationPoll) =>
+          assertEquals(v1.value.map(_.version), Some(1L))
+          assertEquals(initialPoll.map(_.token), Right(LagToken.of(ConsumerRig.Cluster, 1L)))
+          assertEquals(v2.value.map(_.version), Some(2L))
+
+          val view = postMutationPoll.getOrElse(fail(s"post-mutation poll failed: $postMutationPoll"))
+          assertEquals(view.full, true, "poll with pre-invalidation v1 token must force a full resync")
+          assertEquals(view.token, LagToken.of(ConsumerRig.Cluster, 2L))
+          assertEquals(view.changed.map(u => (u.groupId.value, u.totalLag)), List(("orders", Some(0L))))
+          assertEquals(view.gone, Nil)
       }
     }
   }

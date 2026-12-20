@@ -79,7 +79,7 @@ final class PreparedMatch private (matcher: TrackMatch, compiled: Option[Pattern
     def loop(remaining: List[String]): Boolean =
       remaining match {
         case Nil => false
-        case _ if System.nanoTime() - deadline > 0L => false
+        case _ if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted => false
         case text :: tail =>
           if find(pattern, text, deadline) then true
           else loop(tail)
@@ -171,7 +171,8 @@ object PreparedMatch {
   ) extends CharSequence {
 
     private def guarded[A](value: => A): A =
-      if System.nanoTime() - deadline > 0L then break(false)(using label)
+      if System.nanoTime() - deadline > 0L || Thread.currentThread().isInterrupted then
+        break(false)(using label)
       else value
 
     def length(): Int = len

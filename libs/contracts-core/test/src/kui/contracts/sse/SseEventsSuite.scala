@@ -40,6 +40,16 @@ final class SseEventsSuite extends FunSuite {
     assertEquals(SseEventName.shared, List("phase", "done", "error", "heartbeat"))
   }
 
+  test("alerts, message, and consumed are centralized data event names excluded from shared") {
+    assertEquals(SseEventName.Alerts, "alerts")
+    assertEquals(SseEventName.Message, "message")
+    assertEquals(SseEventName.Consumed, "consumed")
+    List(SseEventName.Alerts, SseEventName.Message, SseEventName.Consumed).foreach { name =>
+      assert(!SseEventName.shared.contains(name), clue = s"$name must not be in SseEventName.shared")
+    }
+    assertEquals(SseEventName.shared, List("phase", "done", "error", "heartbeat"))
+  }
+
   test("a done event encodes to the golden document and round-trips") {
     val done = DoneEvent(DoneReason.Limit, Some("eyJ2IjoxfQ.c2ln"))
     assertEquals(prettyJson.print(done.asJson), GoldenDocuments.sseDone)

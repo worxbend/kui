@@ -99,6 +99,29 @@ final class FileConfigStoreSuite extends KuiIOSuite {
     }
   }
 
+  test("malformedJsonSkipReasonAndWarnLogNeverLeakAdjacentPlaintextSecrets") {
+    val canary = "file-store-jawn-secret-canary-918273"
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    StoreFixtures.writeInto(
+      root,
+      "cluster/leaky.json",
+      s"""{"envelopeVersion":1,"key":"cluster/leaky","payload":{"password":{"$$secret":"$canary"}}, broken"""
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      health <- FileConfigStore
+        .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
+        .use(_.health)
+      entries <- logger.entries
+    } yield {
+      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "leaky")))
+      val warns = entries.filter(_.level == "warn")
+      assert(warns.exists(_.message.contains("it is not valid JSON")), warns.toString)
+      assert(warns.forall(!_.message.contains(canary)), s"WARN log leaked plaintext secret: $warns")
+    }
+  }
+
   test("fileWhosePathDisagreesWithItsKeyIsSkipped") {
     val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
     StoreFixtures.writeInto(

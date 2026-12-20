@@ -91,6 +91,7 @@ object ContractRouting {
   final private case class ProxyTarget[F[_]](
       service: ServiceId,
       original: AnyEndpoint,
+      compiled: EndpointAuthorization.Compiled,
       typed: Endpoint[Any, Any, ErrorEnvelope, Any, Any],
       client: ServiceClient[F],
       signals: CapabilitySignals[F],
@@ -118,11 +119,10 @@ object ContractRouting {
       rbac: RbacPreCheck[F]
   ): Either[String, ServerEndpoint[Fs2Streams[F], F]] =
     rewrittenSegments(endpoint).map { _ =>
+      val compiled = EndpointAuthorization.compile(endpoint)
       val typed = Unsafe.narrow(endpoint)
-      val target = ProxyTarget(service, endpoint, typed, client, signals, rbac)
-      val scopeFor: List[String] => ClusterScope.Scope =
-        if hasClusterIdPathParam(endpoint) then clusterScopeFor(endpoint)
-        else _ => ClusterScope.Scope.None
+      val target = ProxyTarget(service, endpoint, compiled, typed, client, signals, rbac)
+      val scope = scopeFor(compiled)
 
       val public: Endpoint[ServerRequest, Any, ErrorEnvelope, Any, Fs2Streams[F]] =
         Endpoint(
@@ -135,31 +135,29 @@ object ContractRouting {
 
       public
         .errorOut(statusCode)
-        .serverSecurityLogic[CallerContext, F](callerContextOf[F](_, scopeFor))
+        .serverSecurityLogic[CallerContext, F](callerContextOf[F](_, scope))
         .serverLogic(caller => input => proxy(target, caller, input))
     }
+
+  private def scopeFor(compiled: EndpointAuthorization.Compiled): List[String] => ClusterScope.Scope =
+    if hasClusterIdPathParam(compiled) then clusterScopeFor(compiled)
+    else _ => ClusterScope.Scope.None
 
   /** Whether this endpoint declares `/internal/v1/clusters/{clusterId}` as its path prefix. Static endpoints
     * under `/internal/v1/clusters/...` without a `{clusterId}` path capture (such as `cluster.probe` at
     * `/internal/v1/clusters/connection-test`) are not cluster-scoped and must not stamp `X-Kui-Cluster-Id`.
     */
-  private def hasClusterIdPathParam(endpoint: AnyEndpoint): Boolean = {
-    val pathLeaves = leaves(endpoint.input).collect {
-      case EndpointInput.FixedPath(segment, _, _) => Left(segment)
-      case EndpointInput.PathCapture(name, _, _) => Right(name)
-    }
-    pathLeaves match {
-      case Left(s0) :: Left(s1) :: Left(seg) :: Right(Some(param)) :: _ =>
-        List(s0, s1) == InternalPrefix && seg == ClusterScope.Segment && param == ClusterIdField
-      case _ => false
-    }
-  }
+  private def hasClusterIdPathParam(compiled: EndpointAuthorization.Compiled): Boolean =
+    compiled.hasFixedPrefix(InternalPrefix :+ ClusterScope.Segment) &&
+      compiled.parameterAt(InternalPrefix.length + 1).contains(ClusterIdField)
 
-  /** Extracts and validates `{clusterId}` by right-aligning against the endpoint's path template so base
-    * paths containing `/api/v1` cannot misalign cluster scoping.
+  /** Extracts and validates `{clusterId}` by right-aligning against the compiled path template so base paths
+    * containing `/api/v1` cannot misalign cluster scoping and no Tapir AST walk runs per request.
     */
-  private def clusterScopeFor(endpoint: AnyEndpoint)(segments: List[String]): ClusterScope.Scope =
-    EndpointAuthorization.pathValue(endpoint, ClusterIdField, segments) match {
+  private def clusterScopeFor(compiled: EndpointAuthorization.Compiled)(
+      segments: List[String]
+  ): ClusterScope.Scope =
+    compiled.pathValue(ClusterIdField, segments) match {
       case Some(raw) =>
         ClusterId.from(raw) match {
           case Right(id) => ClusterScope.Scope.Cluster(id)
@@ -231,8 +229,9 @@ object ContractRouting {
       input: Any
   ): F[Either[(ErrorEnvelope, StatusCode), Any]] =
     for {
-      permitted <- target.rbac.check(
+      permitted <- target.rbac.checkCompiled(
         caller.principal,
+        target.compiled,
         target.original,
         caller.cluster,
         caller.requestSegments
@@ -306,6 +305,24 @@ object ContractRouting {
       request: ServerRequest
   ): F[Either[(ErrorEnvelope, StatusCode), (Principal, CorrelationId, Option[ClusterId], List[String])]] =
     callerContextOf[F](request, ClusterScope.of).map(
+      _.map(ctx => (ctx.principal, ctx.correlationId, ctx.cluster, ctx.requestSegments))
+    )
+
+  /** Endpoint-aware counterpart to [[callerOf]], extracting `{clusterId}` by right-aligning against
+    * `endpoint`'s path template so base paths containing `/api/v1` cannot misalign cluster scoping.
+    */
+  private[api] def callerOf[F[_]: Async](
+      request: ServerRequest,
+      endpoint: AnyEndpoint
+  ): F[Either[(ErrorEnvelope, StatusCode), (Principal, CorrelationId, Option[ClusterId], List[String])]] =
+    callerOf[F](request, EndpointAuthorization.compile(endpoint))
+
+  /** Precompiled counterpart to [[callerOf]], avoiding per-request Tapir AST traversals. */
+  private[api] def callerOf[F[_]: Async](
+      request: ServerRequest,
+      compiled: EndpointAuthorization.Compiled
+  ): F[Either[(ErrorEnvelope, StatusCode), (Principal, CorrelationId, Option[ClusterId], List[String])]] =
+    callerContextOf[F](request, scopeFor(compiled)).map(
       _.map(ctx => (ctx.principal, ctx.correlationId, ctx.cluster, ctx.requestSegments))
     )
 

@@ -130,13 +130,17 @@ object PrincipalInterceptor {
     for {
       correlationId <- kui.http.ErrorInterceptor.correlationIdOf[F](ctx.request)
       now <- Clock[F].realTimeInstant
-      _ <- rejections.inc(Attribute(MetricNames.Attr.Reason, reason))
-      _ <- logger.warn(
-        Map(
-          kui.observability.ContextKeys.CorrelationId -> correlationId.value,
-          MetricNames.Attr.Reason -> reason
+      _ <- Sync[F].defer(rejections.inc(Attribute(MetricNames.Attr.Reason, reason))).handleError(_ => ())
+      _ <- Sync[F]
+        .defer(
+          logger.warn(
+            Map(
+              kui.observability.ContextKeys.CorrelationId -> correlationId.value,
+              MetricNames.Attr.Reason -> reason
+            )
+          )(s"refused a signed principal: $reason")
         )
-      )(s"refused a signed principal: $reason")
+        .handleError(_ => ())
     } yield ValuedEndpointOutput(
       output,
       (

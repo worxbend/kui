@@ -2,17 +2,19 @@ package kui.message.application.produce
 
 import java.time.Instant
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import fs2.Stream
 import munit.CatsEffectSuite
 
 import kui.kernel.browse.PollBudget
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
-import kui.kernel.{Offset, OffsetRange, PartitionId}
+import kui.kernel.{ClusterId, Offset, OffsetRange, PartitionId, TopicName}
 import kui.message.application.{RawHeader, RawRecord, RecordSource, ScanEvent}
 import kui.message.domain.{
   BrowseRequest,
   Destination,
+  ProducedAt,
   ResendRequest,
   ResendResult,
   SourceRange,
@@ -417,5 +419,109 @@ final class ResendUseCaseSuite extends CatsEffectSuite {
 
     assertEquals(same.left.map(_.code), Left(ErrorCode.Validation))
     assertEquals(same.left.map(_.details.flatMap(_.field)), Left(List("destination")))
+  }
+
+  test("an empty source range does not re-acquire a producer or invoke producer.send") {
+    for {
+      sendCalls <- Ref.of[IO, Int](0)
+      opened <- Ref.of[IO, Int](0)
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource
+            .eval(opened.update(_ + 1))
+            .as(
+              Right(new RecordProducer[IO] {
+                def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+                def send(
+                    records: List[RawProducerRecord]
+                ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                  sendCalls.update(_ + 1).as(Right(Nil))
+              })
+            )
+      }
+      audit <- RecordingAudit.make
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, new FakeRecords(Nil), guard, budget)
+      answer <- resend.resend(ProduceRig.Caller, requestOf())
+      openCount <- opened.get
+      sends <- sendCalls.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(answer, Right(ResendResult(0L, 0L, Nil)))
+      assertEquals(openCount, 1, "producer should only be opened once for fail-fast destination validation")
+      assertEquals(sends, 0, "producer.send must not be called for an empty range")
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Succeeded))
+    }
+  }
+
+  test("cancelling resend during source scan leaves no Unknown audit and holds no producer open") {
+    for {
+      audit <- RecordingAudit.make
+      activeProducers <- Ref.of[IO, Int](0)
+      scanStarted <- Deferred[IO, Unit]
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource
+            .make(activeProducers.update(_ + 1))(_ => activeProducers.update(_ - 1))
+            .as(
+              Right(new RecordProducer[IO] {
+                def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+                def send(
+                    records: List[RawProducerRecord]
+                ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                  IO.raiseError(new AssertionError("send must not run"))
+              })
+            )
+      }
+      blockingSource = new RecordSource[IO] {
+        override def scan(
+            request: BrowseRequest,
+            budget: PollBudget,
+            upperOffsets: Map[PartitionId, Offset]
+        ): Stream[IO, ScanEvent] =
+          Stream.eval(scanStarted.complete(()) >> IO.never[ScanEvent])
+        def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+          Stream.empty
+        def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+          IO.pure(Right(Map.empty))
+      }
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, blockingSource, guard, budget)
+      fiber <- resend.resend(ProduceRig.Caller, requestOf()).start
+      _ <- scanStarted.get
+      heldDuringScan <- activeProducers.get
+      _ <- fiber.cancel
+      heldAfterCancel <- activeProducers.get
+      entries <- audit.entries.get
+    } yield {
+      assertEquals(heldDuringScan, 0, "producer must not be held open during records.scan")
+      assertEquals(heldAfterCancel, 0)
+      assertEquals(entries, Nil)
+    }
+  }
+
+  test("cancelling resend during producer.send records MutationOutcome.Unknown") {
+    for {
+      audit <- RecordingAudit.make
+      sendStarted <- Deferred[IO, Unit]
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource.pure(
+            Right(new RecordProducer[IO] {
+              def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+              def send(
+                  records: List[RawProducerRecord]
+              ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                sendStarted.complete(()) >> IO.never
+            })
+          )
+      }
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      resend = ResendUseCase.make[IO](producers, new FakeRecords(List(record(10L))), guard, budget)
+      fiber <- resend.resend(ProduceRig.Caller, requestOf()).start
+      _ <- sendStarted.get
+      _ <- fiber.cancel
+      entries <- audit.entries.get
+    } yield assertEquals(entries.map(_.outcome), List(MutationOutcome.Unknown))
   }
 }

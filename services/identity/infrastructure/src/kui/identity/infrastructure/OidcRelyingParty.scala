@@ -14,7 +14,7 @@ import com.nimbusds.jwt.JWTClaimsSet
 import io.circe.parser
 import org.typelevel.log4cats.StructuredLogger
 import sttp.client4.Backend
-import sttp.model.Uri
+import sttp.model.{StatusCode, Uri}
 
 import kui.config.OidcConfig
 import kui.identity.application.{OidcProviderPort, PendingLogin}
@@ -392,7 +392,8 @@ object OidcRelyingParty {
           what = "token response",
           invalidUrlMessage = "the provider's token endpoint is not a URL",
           failureLog = "identity: the OIDC token exchange failed",
-          timeoutLog = "identity: the OIDC token exchange timed out"
+          timeoutLog = "identity: the OIDC token exchange timed out",
+          onErrorStatus = OidcRelyingParty.classifyTokenExchangeError(config.label, _, _)
         )
         .map(_.flatMap { body =>
           parser
@@ -511,6 +512,27 @@ object OidcRelyingParty {
     private def malformed(what: String): KuiError =
       InfrastructureError.Unreachable(config.label, what)
   }
+
+  /** Classifies a non-2xx OIDC token-endpoint response per RFC 6749 §5.2 without ever reflecting provider
+    * response text or `error_description` into the returned [[KuiError]].
+    */
+  private[infrastructure] def classifyTokenExchangeError(
+      providerLabel: String,
+      status: StatusCode,
+      body: String
+  ): KuiError =
+    if status == StatusCode.Unauthorized then InfrastructureError.AuthFailed(providerLabel)
+    else if status == StatusCode.BadRequest then
+      parseOAuthErrorCode(body) match {
+        case Some("invalid_grant" | "invalid_request") => Invalid
+        case Some("invalid_client" | "unauthorized_client") =>
+          InfrastructureError.AuthFailed(providerLabel)
+        case _ => InfrastructureError.Upstream(providerLabel, status.code)
+      }
+    else InfrastructureError.Upstream(providerLabel, status.code)
+
+  private def parseOAuthErrorCode(body: String): Option[String] =
+    parser.parse(body).toOption.flatMap(_.hcursor.get[String]("error").toOption)
 
   /** What every failed ID-token check answers with.
     *

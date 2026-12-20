@@ -507,16 +507,32 @@ object LiveTopicSnapshots {
         Temporal[F].raiseError[TopicSnapshot](SnapshotLoadFailure(asKuiError(failure)))
       case Right(scraped) =>
         Clock[F].realTimeInstant.flatMap { now =>
-          previous.modify { before =>
-            val snapshot = TopicSnapshot.of(scraped.topics.toVector, now, scraped.incomplete, before)
-            val next =
-              if before.forall(prev => !now.isBefore(prev.scrapedAt)) then Some(snapshot)
-              else before
-            (next, snapshot)
+          val topicVector = scraped.topics.toVector
+          previous.get.flatMap { initial =>
+            initial.tailRecM { before =>
+              val snapshot = TopicSnapshot.of(topicVector, now, scraped.incomplete, before)
+              val next =
+                if before.forall(prev => !now.isBefore(prev.scrapedAt)) then Some(snapshot)
+                else before
+              previous.modify { current =>
+                if sameSnapshotRef(current, before) then (next, Right(snapshot))
+                else (current, Left(current))
+              }
+            }
           }
         }
     }
   }
+
+  private def sameSnapshotRef(left: Option[TopicSnapshot], right: Option[TopicSnapshot]): Boolean =
+    (left eq right) || (left match {
+      case Some(a) =>
+        right match {
+          case Some(b) => a eq b
+          case None => false
+        }
+      case None => false
+    })
 
   /** A `TopicError` as the `KuiError` a snapshot's `Offline` status carries.
     *

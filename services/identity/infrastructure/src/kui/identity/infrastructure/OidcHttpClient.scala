@@ -11,7 +11,7 @@ import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.{asStringAlways, basicRequest, Backend, Request}
-import sttp.model.{MediaType, Uri}
+import sttp.model.{MediaType, StatusCode, Uri}
 
 import kui.kernel.error.{InfrastructureError, KuiError}
 
@@ -34,11 +34,12 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
         malformed("the provider published an address KUI cannot parse").asLeft[String].pure[F]
       case Right(uri) =>
         sendBounded(
-          request = basicRequest.get(uri),
+          request = basicRequest.get(uri).header("Accept", MediaType.ApplicationJson.toString),
           maxBytes = maxBytes,
           what = what,
           failureLog = s"identity: reading the OIDC $what failed",
-          timeoutLog = s"identity: reading the OIDC $what timed out"
+          timeoutLog = s"identity: reading the OIDC $what timed out",
+          onErrorStatus = (status, _) => InfrastructureError.Upstream(providerLabel, status.code)
         )
     }
 
@@ -49,7 +50,8 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
       what: String,
       invalidUrlMessage: String,
       failureLog: String,
-      timeoutLog: String
+      timeoutLog: String,
+      onErrorStatus: (StatusCode, String) => KuiError
   ): F[Either[KuiError, String]] =
     Uri.parse(url) match {
       case Left(_) => malformed(invalidUrlMessage).asLeft[String].pure[F]
@@ -58,11 +60,13 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
           request = basicRequest
             .post(uri)
             .body(form)
-            .contentType(MediaType.ApplicationXWwwFormUrlencoded),
+            .contentType(MediaType.ApplicationXWwwFormUrlencoded)
+            .header("Accept", MediaType.ApplicationJson.toString),
           maxBytes = maxBytes,
           what = what,
           failureLog = failureLog,
-          timeoutLog = timeoutLog
+          timeoutLog = timeoutLog,
+          onErrorStatus = onErrorStatus
         )
     }
 
@@ -71,7 +75,8 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
       maxBytes: Long,
       what: String,
       failureLog: String,
-      timeoutLog: String
+      timeoutLog: String,
+      onErrorStatus: (StatusCode, String) => KuiError
   ): F[Either[KuiError, String]] =
     request
       .followRedirects(false)
@@ -83,9 +88,9 @@ final private[infrastructure] class OidcHttpClient[F[_]: Async](
         if OidcHttpClient.exceedsLimit(response.body, maxBytes) then
           malformed(s"the provider's $what exceeded the $maxBytes-byte limit").asLeft[String]
         else if !response.code.isSuccess then
-          // The provider's error body is deliberately not read into the answer: it routinely
+          // The provider's error body is deliberately not copied into the answer: it routinely
           // echoes the request, client id included, and this string reaches a browser.
-          InfrastructureError.Upstream(providerLabel, response.code.code).asLeft[String]
+          onErrorStatus(response.code, response.body).asLeft[String]
         else response.body.asRight[KuiError]
       }
       .handleErrorWith {

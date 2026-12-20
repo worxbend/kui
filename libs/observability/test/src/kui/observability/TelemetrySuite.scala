@@ -3,11 +3,14 @@ package kui.observability
 import java.net.ServerSocket
 
 import cats.effect.{IO, Resource}
+import cats.syntax.all.*
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
 
 import kui.config.{SafeUrl, TelemetryConfig, UrlPolicy}
 import kui.kernel.Port
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** That telemetry starts, stops and stays out of the way.
   *
@@ -97,6 +100,87 @@ final class TelemetrySuite extends CatsEffectSuite {
           assertEquals(enabled, false)
           assertEquals(valid, false)
         }
+    }
+  }
+
+  test("resource with logger emits a sanitized WARN on Prometheus port conflict and falls back to noop") {
+    val occupiedPort: Resource[IO, Port] =
+      Resource
+        .fromAutoCloseable(IO.blocking(new ServerSocket(0)))
+        .map(socket => Port.unsafe(socket.getLocalPort))
+
+    occupiedPort.use { busyPort =>
+      val config = TelemetryConfig.Default.copy(prometheusPort = Some(busyPort))
+
+      for {
+        logger <- FakeStructuredLogger[IO]
+        outcome <- Telemetry
+          .resource[IO](serviceName, config, logger)
+          .use { telemetry =>
+            for {
+              tracer <- telemetry.tracer("kui.test")
+              enabled <- tracer.meta.isEnabled
+              valid <- tracer.span("fallback").use(span => IO.pure(span.context.isValid))
+            } yield (enabled, valid)
+          }
+        entries <- logger.entries
+      } yield {
+        assertEquals(outcome, (false, false))
+        val warns = entries.filter(_.level == "warn")
+        assertEquals(warns.size, 1, entries.toString)
+        val warn = warns.head
+        assertEquals(warn.context.get(ContextKeys.ServiceName), Some(serviceName))
+        val errorType = warn.context.getOrElse("error.type", fail(s"missing error.type: ${warn.context}"))
+        assert(errorType.nonEmpty, warn.context.toString)
+        assert(warn.message.contains("falling back to noop telemetry"), warn.message)
+        assert(!warn.message.contains(busyPort.value.toString), warn.message)
+        assertEquals(warn.throwable, None)
+      }
+    }
+  }
+
+  test("resource with logger still falls back to noop cleanly when the logger fails or throws") {
+    val occupiedPort: Resource[IO, Port] =
+      Resource
+        .fromAutoCloseable(IO.blocking(new ServerSocket(0)))
+        .map(socket => Port.unsafe(socket.getLocalPort))
+
+    val raisingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+    val throwingLogger = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    occupiedPort.use { busyPort =>
+      val config = TelemetryConfig.Default.copy(prometheusPort = Some(busyPort))
+
+      List(raisingLogger, throwingLogger).traverse_ { badLogger =>
+        Telemetry
+          .resource[IO](serviceName, config, badLogger)
+          .use { telemetry =>
+            telemetry.tracer("kui.test").flatMap(_.meta.isEnabled)
+          }
+          .map(enabled => assertEquals(enabled, false))
+      }
     }
   }
 

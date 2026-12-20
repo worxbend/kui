@@ -37,12 +37,15 @@ final class ConfiguredClusterProfiles[F[_]: Applicative] private (
   private val refs: List[ClusterRef] =
     clusters.map(cluster => ClusterRef(cluster.id, cluster.name, cluster.readOnly)).sorted
 
+  private val refsById: Map[ClusterId, ClusterRef] =
+    refs.reverseIterator.map(ref => ref.id -> ref).toMap
+
   private val connections: Map[ClusterId, ClusterConnection] =
     clusters.map(cluster => cluster.id -> cluster.connection).toMap
 
   def all: F[List[ClusterRef]] = refs.pure[F]
 
-  def get(id: ClusterId): F[Option[ClusterRef]] = refs.find(_.id == id).pure[F]
+  def get(id: ClusterId): F[Option[ClusterRef]] = refsById.get(id).pure[F]
 
   /** Registers a handler and returns its deregistration.
     *

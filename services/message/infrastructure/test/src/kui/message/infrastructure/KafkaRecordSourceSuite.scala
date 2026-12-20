@@ -1219,4 +1219,82 @@ final class KafkaRecordSourceSuite extends KuiIOSuite {
       assertEquals(KafkaRecordSource.saturatingAdd(Long.MaxValue, 1L), Long.MaxValue)
     }
   }
+
+  for (direction <- List(Direction.Forward, Direction.Backward))
+    test(s"deadline firing between final poll and $direction chunk emission reports Deadline, never End") {
+      val log = Map(FakeBrowseConsumer.partition(0, 3))
+      val seek = if direction == Direction.Forward then SeekMode.Beginning else SeekMode.Latest
+
+      def slowFinalPositionsSource(
+          batchSize: Int,
+          slowFromPoll: Int
+      ): IO[KafkaRecordSource[IO]] =
+        for {
+          underlying <- FakeBrowseConsumer.of(log, maxPollRecords = batchSize)
+          positionCalls <- Ref.of[IO, Int](0)
+          // `positions` finishes uncancelably past the 10ms deadline so the final batch has reached EOF in
+          // `pollWithPositions` right as `interruptAfter(10.millis)` drops the batch before chunk emission.
+          slowPositionsConsumer = new BrowseConsumer[IO] {
+            def partitions(topic: TopicName) = underlying.partitions(topic)
+            def beginningOffsets(topic: TopicName, ids: List[PartitionId]) =
+              underlying.beginningOffsets(topic, ids)
+            def endOffsets(topic: TopicName, ids: List[PartitionId]) = underlying.endOffsets(topic, ids)
+            def offsetsForTimes(topic: TopicName, ids: List[PartitionId], millis: Long) =
+              underlying.offsetsForTimes(topic, ids, millis)
+            def assign(topic: TopicName, ids: List[PartitionId]) = underlying.assign(topic, ids)
+            def seek(topic: TopicName, partition: PartitionId, offset: Long) =
+              underlying.seek(topic, partition, offset)
+            def poll(timeout: FiniteDuration) = underlying.poll(timeout)
+            def positions =
+              positionCalls.updateAndGet(_ + 1).flatMap { call =>
+                if call >= slowFromPoll then IO.uncancelable(_ => IO.sleep(15.millis) *> underlying.positions)
+                else underlying.positions
+              }
+          }
+        } yield new KafkaRecordSource[IO](
+          (_, _) => Resource.pure(Right(slowPositionsConsumer)),
+          BrowseTuning(pollTimeout = 1.milli, emptyPollsBeforeEnd = 0)
+        )
+
+      val program = for {
+        singleBatchSource <- slowFinalPositionsSource(batchSize = 10, slowFromPoll = 1)
+        droppedSingleBatch <- singleBatchSource
+          .scan(request(seek, direction, limit = 10), PollBudget.unsafe(100, 1L << 20, 10.millis))
+          .compile
+          .toList
+
+        multiBatchSource <- slowFinalPositionsSource(batchSize = 1, slowFromPoll = 2)
+        droppedSecondBatch <- multiBatchSource
+          .scan(request(seek, direction, limit = 10), PollBudget.unsafe(100, 1L << 20, 10.millis))
+          .compile
+          .toList
+      } yield (droppedSingleBatch, droppedSecondBatch)
+
+      TestControl.executeEmbed(program).map { case (droppedSingleBatch, droppedSecondBatch) =>
+        assertEquals(droppedSingleBatch, List(ScanEvent.Completed(ScanCompletion.Deadline)))
+        assertEquals(droppedSecondBatch.lastOption, Some(ScanEvent.Completed(ScanCompletion.Deadline)))
+        assert(
+          !droppedSecondBatch.contains(ScanEvent.Completed(ScanCompletion.End)),
+          s"truncated scan must never emit ScanCompletion.End: $droppedSecondBatch"
+        )
+      }
+    }
+
+  for (direction <- List(Direction.Forward, Direction.Backward))
+    test(s"initially exhausted budgets report RecordBudget or ByteBudget in $direction scans, not Deadline") {
+      val log = Map(FakeBrowseConsumer.partition(0, 3))
+      val seek = if direction == Direction.Forward then SeekMode.Beginning else SeekMode.Latest
+      val zeroRecords = PollBudget.unsafe(1, 1024L, 30.seconds).consume(1, 0L)
+      val zeroBytes = PollBudget.unsafe(100, 1L, 30.seconds).consume(0, 1L)
+
+      for {
+        closed <- Ref.of[IO, Boolean](false)
+        source = sourceOver(log, closed)
+        recordExhausted <- source.scan(request(seek, direction, 10), zeroRecords).compile.toList
+        byteExhausted <- source.scan(request(seek, direction, 10), zeroBytes).compile.toList
+      } yield {
+        assertEquals(recordExhausted, List(ScanEvent.Completed(ScanCompletion.RecordBudget)))
+        assertEquals(byteExhausted, List(ScanEvent.Completed(ScanCompletion.ByteBudget)))
+      }
+    }
 }

@@ -219,50 +219,82 @@ object ClientPropertyRenderer {
       ref: TrustStoreRef,
       path: Option[String]
   ): Either[NonEmptyList[ValidationError], ClientProperties] = {
-    val password =
-      ref.password.map(p => "ssl.truststore.password" -> PropertyValue.Sensitive(p)).toMap
-
-    (ref.storeType, ref.source) match {
-      case (StoreType.Pem, StoreSource.Inline(base64)) =>
-        for {
-          pem <- decode(base64, "ssl.truststore.certificates")
-          certificates <- extractCertificates(pem, "ssl.truststore.certificates")
-        } yield ClientProperties.fromMap(
-          Map(
-            "ssl.truststore.type" -> PropertyValue.Plain("PEM"),
-            "ssl.truststore.certificates" -> PropertyValue.Sensitive(Secret(certificates))
-          ) ++ password
+    val storePassword: Either[NonEmptyList[ValidationError], Map[String, PropertyValue]] =
+      if ref.storeType == StoreType.Pem && ref.password.isDefined then
+        Left(
+          NonEmptyList.one(
+            ValidationError.Invariant(
+              "ssl.truststore.password",
+              "must not be set for a PEM truststore; Kafka rejects ssl.truststore.password when " +
+                "ssl.truststore.type is PEM"
+            )
+          )
         )
+      else Right(ref.password.map(p => "ssl.truststore.password" -> PropertyValue.Sensitive(p)).toMap)
 
-      case (storeType, source) =>
-        renderFileBackedStore("ssl.truststore", storeType, source, path, password)
-    }
+    val storeProps: Either[NonEmptyList[ValidationError], ClientProperties] =
+      (ref.storeType, ref.source) match {
+        case (StoreType.Pem, StoreSource.Inline(base64)) =>
+          for {
+            pem <- decode(base64, "ssl.truststore.certificates")
+            certificates <- extractCertificates(pem, "ssl.truststore.certificates")
+          } yield ClientProperties.fromMap(
+            Map(
+              "ssl.truststore.type" -> PropertyValue.Plain("PEM"),
+              "ssl.truststore.certificates" -> PropertyValue.Sensitive(Secret(certificates))
+            )
+          )
+
+        case (storeType, source) =>
+          renderFileBackedStore("ssl.truststore", storeType, source, path, Map.empty)
+      }
+
+    (storeProps.toValidated, storePassword.toValidated).mapN { (props, passwordProps) =>
+      props ++ ClientProperties.fromMap(passwordProps)
+    }.toEither
   }
 
   private def renderKeyStore(
       ref: KeyStoreRef,
       path: Option[String]
   ): Either[NonEmptyList[ValidationError], ClientProperties] = {
-    val passwords =
-      ref.password.map(p => "ssl.keystore.password" -> PropertyValue.Sensitive(p)).toMap ++
-        ref.keyPassword.map(p => "ssl.key.password" -> PropertyValue.Sensitive(p)).toMap
-
-    (ref.storeType, ref.source) match {
-      case (StoreType.Pem, StoreSource.Inline(base64)) =>
-        for {
-          pem <- decode(base64, "ssl.keystore.key")
-          split <- splitPem(pem)
-        } yield ClientProperties.fromMap(
-          Map(
-            "ssl.keystore.type" -> PropertyValue.Plain("PEM"),
-            "ssl.keystore.key" -> PropertyValue.Sensitive(Secret(split._1)),
-            "ssl.keystore.certificate.chain" -> PropertyValue.Sensitive(Secret(split._2))
-          ) ++ passwords
+    val storePassword: Either[NonEmptyList[ValidationError], Map[String, PropertyValue]] =
+      if ref.storeType == StoreType.Pem && ref.password.isDefined then
+        Left(
+          NonEmptyList.one(
+            ValidationError.Invariant(
+              "ssl.keystore.password",
+              "must not be set for a PEM keystore; Kafka rejects ssl.keystore.password when " +
+                "ssl.keystore.type is PEM (use ssl.key.password for an encrypted PEM private key)"
+            )
+          )
         )
+      else Right(ref.password.map(p => "ssl.keystore.password" -> PropertyValue.Sensitive(p)).toMap)
 
-      case (storeType, source) =>
-        renderFileBackedStore("ssl.keystore", storeType, source, path, passwords)
-    }
+    val keyPassword: Map[String, PropertyValue] =
+      ref.keyPassword.map(p => "ssl.key.password" -> PropertyValue.Sensitive(p)).toMap
+
+    val storeProps: Either[NonEmptyList[ValidationError], ClientProperties] =
+      (ref.storeType, ref.source) match {
+        case (StoreType.Pem, StoreSource.Inline(base64)) =>
+          for {
+            pem <- decode(base64, "ssl.keystore.key")
+            split <- splitPem(pem)
+          } yield ClientProperties.fromMap(
+            Map(
+              "ssl.keystore.type" -> PropertyValue.Plain("PEM"),
+              "ssl.keystore.key" -> PropertyValue.Sensitive(Secret(split._1)),
+              "ssl.keystore.certificate.chain" -> PropertyValue.Sensitive(Secret(split._2))
+            )
+          )
+
+        case (storeType, source) =>
+          renderFileBackedStore("ssl.keystore", storeType, source, path, Map.empty)
+      }
+
+    (storeProps.toValidated, storePassword.toValidated).mapN { (props, passwordProps) =>
+      props ++ ClientProperties.fromMap(passwordProps ++ keyPassword)
+    }.toEither
   }
 
   private def missingPath(field: String): NonEmptyList[ValidationError] =

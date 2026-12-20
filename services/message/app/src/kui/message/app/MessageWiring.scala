@@ -270,7 +270,7 @@ object MessageWiring {
       // for all of them at once.
       masking <- Resource.eval(maskingFor[F](clusters, meter))
       _ <- Resource.eval(describeMasking[F](clusters, logger))
-      browse = BrowseUseCase.make[F](
+      browse = BrowseUseCase.makeWithDeadline[F](
         profiles,
         serdeSource,
         source,
@@ -282,7 +282,7 @@ object MessageWiring {
       // A track reads through the same record source a browse does, so the seek arithmetic and the
       // decoding have one implementation: what a track matches on is exactly what the browse screen would
       // have shown for the same record.
-      track = TrackUseCase.make[F](profiles, serdeSource, source, masking)
+      track = TrackUseCase.makeAsync[F](profiles, serdeSource, source, masking)
       // ADR-047's three parts, wired once and shared by both writes. The guard is the only way this
       // service changes a cluster: it holds the read-only refusal and the audit record, and it is what
       // returns the result, so a use case cannot be added that writes without going through them.
@@ -408,26 +408,13 @@ object MessageWiring {
       clusters: List[ClusterConfig],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): F[ClusterId => ClusterFlags] =
-    liveClusterFlagsFromState[F](
-      clusters,
-      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
-    )
+    RbacGuard.liveClusterFlags[F](clusters, readOnlyOf)
 
   private[app] def liveClusterFlagsFromState[F[_]: Functor](
       clusters: List[ClusterConfig],
       clusterStateOf: F[ClusterId => LiveClusterState]
-  ): F[ClusterId => ClusterFlags] = {
-    val staticFlags = clusterFlagsFor(clusters)
-    val configuredIds = clusters.map(_.id).toSet
-    clusterStateOf.map { lookup => (cluster: ClusterId) =>
-      lookup(cluster) match {
-        case LiveClusterState.Removed => ClusterFlags.Writable
-        case _ if !configuredIds.contains(cluster) => ClusterFlags(readOnly = true)
-        case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
-        case LiveClusterState.Unloaded => staticFlags(cluster)
-      }
-    }
-  }
+  ): F[ClusterId => ClusterFlags] =
+    RbacGuard.liveClusterFlagsFromState[F](clusters, clusterStateOf)
 
   /** The read-only flag this service's own permission check applies to a cluster.
     *
@@ -574,7 +561,7 @@ object MessageWiring {
   ): Resource[F, Map[ClusterId, ClusterSerdes[F]]] =
     for {
       _ <- Resource.eval(clusters.traverse_(describe[F](_, logger)))
-      built <- clusters.traverse(cluster =>
+      built <- clusters.parTraverse(cluster =>
         clusterSerdesFor[F](cluster, policy, telemetry, logger, metrics).map(cluster.id -> _)
       )
     } yield built.toMap

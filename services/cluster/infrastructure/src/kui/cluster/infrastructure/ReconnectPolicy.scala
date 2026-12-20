@@ -1,6 +1,6 @@
 package kui.cluster.infrastructure
 
-import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, DomainError, InfrastructureError, KuiError}
 
 /** Which failures mean "the connection is broken" and which mean "that request was refused".
   *
@@ -34,6 +34,15 @@ object ReconnectPolicy {
     case _: InfrastructureError.Unreachable => true
     case _: InfrastructureError.Timeout => true
     case _: InfrastructureError.AuthFailed => true
-    case _ => false
+    case _: InfrastructureError.Upstream | _: InfrastructureError.CircuitOpen |
+        _: InfrastructureError.SerdeUnavailable | _: InfrastructureError.Remote =>
+      false
+    case _: ApplicationError.NotFound | _: ApplicationError.Conflict | _: ApplicationError.Forbidden |
+        _: ApplicationError.Unauthenticated | _: ApplicationError.Unsupported |
+        _: ApplicationError.InvalidState | _: ApplicationError.Refused | _: ApplicationError.FilterCompile |
+        _: ApplicationError.Invalid | _: ApplicationError.Remote =>
+      false
+    case _: DomainError.InvariantViolation =>
+      false
   }
 }

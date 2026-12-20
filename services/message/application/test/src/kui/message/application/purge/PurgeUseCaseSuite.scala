@@ -1,7 +1,7 @@
 package kui.message.application.purge
 
 import cats.effect.IO
-import cats.effect.kernel.Ref
+import cats.effect.kernel.{Deferred, Ref}
 
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
@@ -405,5 +405,61 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
         offer <- purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
       } yield assert(offer.isRight, s"expected purge plan to succeed with syncThrow=$syncThrow: $offer")
     }
+  }
+
+  test("cancelling purge apply during pre-dispatch topicId check leaves no Unknown audit record") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      token = offer.getOrElse(fail("the plan must be offered")).token
+      topicIdCalls <- Ref.of[IO, Int](0)
+      secondTopicIdBlocked <- Deferred[IO, Unit]
+      blockingDeleter = new RecordDeleter[IO] {
+        def topicId(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, String]] =
+          topicIdCalls.updateAndGet(_ + 1).flatMap {
+            case 1 => IO.pure(Right("original-topic-uuid"))
+            case _ => secondTopicIdBlocked.complete(()) >> IO.never
+          }
+        def watermarks(cluster: ClusterId, topic: TopicName) = IO.pure(Right(Nil))
+        def cleanupPolicy(cluster: ClusterId, topic: TopicName) = IO.pure(Some("delete"))
+        def deleteBefore(cluster: ClusterId, topic: TopicName, offsets: Map[PartitionId, Offset]) =
+          IO.raiseError(new AssertionError("deleteBefore must not run"))
+      }
+      logger <- FakeStructuredLogger[IO]
+      audit <- ProduceRig.RecordingAudit.make
+      profiles = new ProduceRig.Profiles(readOnly = false)
+      guard = MutationGuard.make[IO](profiles, audit, logger)
+      purge = PurgeUseCase.make[IO](blockingDeleter, profiles, guard, built.tokens, logger)
+      fiber <- purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, token).start
+      _ <- secondTopicIdBlocked.get
+      _ <- fiber.cancel
+      records <- audit.entries.get
+    } yield assertEquals(records, Nil)
+  }
+
+  test("cancelling purge apply during deleteBefore records MutationOutcome.Unknown") {
+    for {
+      built <- rig(List(planned(0, 0L, 100L)))
+      offer <- built.purge.plan(ProduceRig.Cluster, ProduceRig.Topic)
+      token = offer.getOrElse(fail("the plan must be offered")).token
+      deleteStarted <- Deferred[IO, Unit]
+      blockingDeleter = new RecordDeleter[IO] {
+        def topicId(cluster: ClusterId, topic: TopicName): IO[Either[KuiError, String]] =
+          IO.pure(Right("original-topic-uuid"))
+        def watermarks(cluster: ClusterId, topic: TopicName) = IO.pure(Right(Nil))
+        def cleanupPolicy(cluster: ClusterId, topic: TopicName) = IO.pure(Some("delete"))
+        def deleteBefore(cluster: ClusterId, topic: TopicName, offsets: Map[PartitionId, Offset]) =
+          deleteStarted.complete(()) >> IO.never
+      }
+      logger <- FakeStructuredLogger[IO]
+      audit <- ProduceRig.RecordingAudit.make
+      profiles = new ProduceRig.Profiles(readOnly = false)
+      guard = MutationGuard.make[IO](profiles, audit, logger)
+      purge = PurgeUseCase.make[IO](blockingDeleter, profiles, guard, built.tokens, logger)
+      fiber <- purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, token).start
+      _ <- deleteStarted.get
+      _ <- fiber.cancel
+      records <- audit.entries.get
+    } yield assertEquals(records.map(_.outcome), List(MutationOutcome.Unknown))
   }
 }

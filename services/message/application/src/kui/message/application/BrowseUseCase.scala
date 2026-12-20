@@ -6,7 +6,7 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.{Duration, FiniteDuration}
 
 import cats.data.NonEmptySet
-import cats.effect.kernel.{Clock, Concurrent, Ref}
+import cats.effect.kernel.{Clock, Concurrent, Ref, Temporal}
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
 
@@ -161,6 +161,40 @@ object BrowseUseCase {
       filters: FilterSource[F],
       masking: RecordMasking[F]
   ): BrowseUseCase[F] =
+    makeImpl[F](clusters, serdes, source, cursors, filters, masking, (stream, _) => stream)
+
+  /** Like [[make]], enforcing `budget.deadline` across downstream per-record decoding and smart-filter
+    * evaluation on buffered FS2 chunks as well as upstream polling.
+    *
+    * Live tails (`request.live == true`) remain unbounded by `budget.deadline`.
+    */
+  def makeWithDeadline[F[_]: Temporal](
+      clusters: ClusterProfileSource[F],
+      serdes: SerdeSource[F],
+      source: RecordSource[F],
+      cursors: CursorCodec[F],
+      filters: FilterSource[F],
+      masking: RecordMasking[F]
+  ): BrowseUseCase[F] =
+    makeImpl[F](
+      clusters,
+      serdes,
+      source,
+      cursors,
+      filters,
+      masking,
+      (stream, deadline) => stream.interruptAfter(deadline)
+    )
+
+  private def makeImpl[F[_]: {Concurrent, Clock}](
+      clusters: ClusterProfileSource[F],
+      serdes: SerdeSource[F],
+      source: RecordSource[F],
+      cursors: CursorCodec[F],
+      filters: FilterSource[F],
+      masking: RecordMasking[F],
+      boundDeadline: (Stream[F, BrowseEvent], FiniteDuration) => Stream[F, BrowseEvent]
+  ): BrowseUseCase[F] =
     new BrowseUseCase[F] {
 
       def resume(
@@ -272,7 +306,10 @@ object BrowseUseCase {
             .eval((Clock[F].monotonic, Ref.of[F, State](State.empty)).tupled)
             .flatMap { case (startedAt, state) =>
               val ctx = BrowseContext(request, budget, state, needle, filter, mask, startedAt)
-              records(ctx) ++ ending(ctx)
+              val recordStream =
+                if request.live then records(ctx)
+                else boundDeadline(records(ctx), budget.deadline)
+              recordStream ++ ending(ctx)
             }
       }
 
@@ -305,28 +342,31 @@ object BrowseUseCase {
           next <- ctx.state.updateAndGet(_.saw(raw, matched, failed(verdict)))
           progress <-
             if next.read % ProgressEvery.toLong == 0L then
-              Clock[F].monotonic.map(now =>
-                Chunk.singleton(
-                  BrowseEvent
-                    .Consumed(
-                      next.bytes,
-                      next.read,
-                      next.delivered,
-                      next.filterErrors,
-                      now - ctx.startedAt,
-                      ctx.budget
-                    )
+              Clock[F].monotonic.map { now =>
+                val elapsed = now - ctx.startedAt
+                val event: BrowseEvent = BrowseEvent.Consumed(
+                  next.bytes,
+                  next.read,
+                  next.delivered,
+                  next.filterErrors,
+                  elapsed,
+                  ctx.budget
                 )
-              )
-            else Chunk.empty[BrowseEvent].pure[F]
+                ProgressCheck(
+                  events = Chunk.singleton(event),
+                  expired = !ctx.request.live && elapsed >= ctx.budget.deadline
+                )
+              }
+            else ProgressCheck.none.pure[F]
         } yield Step(
-          events = (if matched then Chunk.singleton(BrowseEvent.Record(record)) else Chunk.empty) ++ progress,
+          events =
+            (if matched then Chunk.singleton(BrowseEvent.Record(record)) else Chunk.empty) ++ progress.events,
           // A tail has no total. `limit` is a page size, and a page is a thing a bounded browse has; a
           // browse that is still open after an hour has delivered whatever was written in that hour and
           // is not finished. The bound on a tail is on the *screen* — `BrowseSession.MaxRows` keeps the
           // newest five hundred rows and drops the rest — because that is where an unbounded stream can
           // be bounded without deciding on the user's behalf that they have watched enough.
-          more = ctx.request.live || next.delivered < ctx.request.limit.toLong
+          more = ctx.request.live || (next.delivered < ctx.request.limit.toLong && !progress.expired)
         )
 
       /** The terminal events: either the failure that stopped the browse, or the accounting and the cursor.
@@ -623,6 +663,13 @@ object BrowseUseCase {
       * more.
       */
     val stop: Step = Step(Chunk.empty, more = false)
+  }
+
+  /** Periodic progress event and whether the monotonic clock read showed deadline expiry. */
+  final private case class ProgressCheck(events: Chunk[BrowseEvent], expired: Boolean)
+
+  private object ProgressCheck {
+    val none: ProgressCheck = ProgressCheck(Chunk.empty, expired = false)
   }
 
   /** Everything a browse remembers, which is deliberately not the records themselves.

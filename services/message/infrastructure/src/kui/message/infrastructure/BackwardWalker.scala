@@ -2,17 +2,18 @@ package kui.message.infrastructure
 
 import java.time.Instant
 
-import cats.effect.kernel.{Ref, Temporal}
+import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import fs2.Stream
 
 import kui.kernel.PartitionId
 import kui.kernel.browse.PollBudget
 import kui.kernel.error.KuiError
-import kui.message.application.{RawRecord, ScanCompletion}
+import kui.message.application.{RawRecord, ScanCompletion, ScanEvent}
 import kui.message.domain.BrowseRequest
 import kui.message.infrastructure.KafkaRecordSource.{
   assignAndSeek,
+  emitBatch,
   exhausted,
   pollWithPositions,
   reachedEnd,
@@ -41,31 +42,31 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
 
   import BackwardWalker.*
 
-  def stream(
-      windows: List[Window],
-      completion: Ref[F, ScanCompletion]
-  ): Stream[F, Either[KuiError, RawRecord]] =
+  def stream(windows: List[Window]): Stream[F, ScanEvent] =
     Stream
-      .unfoldLoopEval(Walk(windows, emitted = 0, bytes = 0L))(step(_, completion))
-      .flatMap(Stream.emits)
+      .unfoldLoopEval(Walk(windows, emitted = 0, bytes = 0L))(step)
+      .flatMap { case (records, terminal) => emitBatch(records, terminal) }
 
-  private def step(
-      walk: Walk,
-      completion: Ref[F, ScanCompletion]
-  ): F[(List[Either[KuiError, RawRecord]], Option[Walk])] =
-    if walk.remaining.isEmpty || exhausted(walk.emitted, walk.bytes, budget) then
-      (List.empty[Either[KuiError, RawRecord]], Option.empty[Walk]).pure[F]
-    else {
+  private def step(walk: Walk): F[((List[RawRecord], Option[ScanEvent]), Option[Walk])] =
+    if walk.remaining.isEmpty then
+      ((Nil, Some(ScanEvent.Completed(ScanCompletion.End): ScanEvent)), Option.empty[Walk]).pure[F]
+    else if exhausted(walk.emitted, walk.bytes, budget) then {
+      val reason =
+        if walk.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
+        else ScanCompletion.ByteBudget
+      ((Nil, Some(ScanEvent.Completed(reason): ScanEvent)), Option.empty[Walk]).pure[F]
+    } else {
       val recordsRemaining = budget.recordsLeft - walk.emitted
       val target = aggregateChunkSize(request.limit, walk.remaining.size, recordsRemaining)
 
       batch(walk).flatMap {
-        case Left(error) => (List(Left(error)), Option.empty[Walk]).pure[F]
-        case Right(Some(answer)) => emit(completion, answer)
+        case Left(error) =>
+          ((Nil, Some(ScanEvent.Failed(error): ScanEvent)), Option.empty[Walk]).pure[F]
+        case Right(Some(answer)) => emit(answer).pure[F]
         case Right(None) =>
-          fill(walk, target).flatMap {
-            case Left(error) => (List(Left(error)), Option.empty[Walk]).pure[F]
-            case Right(answer) => emit(completion, answer)
+          fill(walk, target).map {
+            case Left(error) => ((Nil, Some(ScanEvent.Failed(error): ScanEvent)), Option.empty[Walk])
+            case Right(answer) => emit(answer)
           }
       }
     }
@@ -173,19 +174,21 @@ final private[infrastructure] class BackwardWalker[F[_]: Temporal](
   }
 
   private def emit(
-      completion: Ref[F, ScanCompletion],
       answer: (Walk, Selected)
-  ): F[(List[Either[KuiError, RawRecord]], Option[Walk])] = {
+  ): ((List[RawRecord], Option[ScanEvent]), Option[Walk]) = {
     val (next, selected) = answer
-    val newestFirst = mergeHeads(selected.records).map(_.asRight[KuiError])
+    val newestFirst = mergeHeads(selected.records)
     val more = Option.when(
       next.remaining.nonEmpty && !exhausted(next.emitted, next.bytes, budget)
     )(next)
-    val reason =
-      if next.remaining.isEmpty then ScanCompletion.End
-      else if next.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
-      else ScanCompletion.ByteBudget
-    Option.when(more.isEmpty)(reason).traverse_(completion.set).as((newestFirst, more))
+    val terminal: Option[ScanEvent] = Option.when(more.isEmpty) {
+      val reason =
+        if next.remaining.isEmpty then ScanCompletion.End
+        else if next.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
+        else ScanCompletion.ByteBudget
+      ScanEvent.Completed(reason)
+    }
+    ((newestFirst, terminal), more)
   }
 
   /** Drains several widened backward windows under one assignment.

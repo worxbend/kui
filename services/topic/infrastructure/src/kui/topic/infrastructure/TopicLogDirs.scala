@@ -1,8 +1,9 @@
 package kui.topic.infrastructure
 
+import java.util.{Arrays, Objects}
+
 import scala.annotation.tailrec
 import scala.collection.mutable
-import scala.jdk.CollectionConverters.*
 
 import org.apache.kafka.clients.admin.{LogDirDescription, ReplicaInfo, TopicDescription}
 import org.apache.kafka.common.TopicPartition
@@ -23,16 +24,53 @@ private[infrastructure] object TopicLogDirs {
   }
 
   def extractBrokerIds(descriptions: Iterable[TopicDescription]): List[BrokerId] = {
-    val ids = for {
-      description <- descriptions.iterator
-      partitions <- Option(description.partitions).iterator
-      info <- partitions.asScala.iterator
-      replicas <- Option(info).flatMap(i => Option(i.replicas)).iterator
-      node <- replicas.asScala.iterator
-      present <- Option(node).iterator
-      if present.id >= 0
-    } yield present.id
-    ids.toSet.toList.sorted.map(BrokerId.unsafe)
+    val ids = mutable.HashSet.empty[Int]
+    val descIter = descriptions.iterator
+    while descIter.hasNext do {
+      val description = descIter.next()
+      if Objects.nonNull(description) then {
+        val partitions = description.partitions
+        if Objects.nonNull(partitions) then {
+          val partIter = partitions.iterator
+          while partIter.hasNext do {
+            val info = partIter.next()
+            if Objects.nonNull(info) then {
+              val replicas = info.replicas
+              if Objects.nonNull(replicas) then {
+                val repIter = replicas.iterator
+                while repIter.hasNext do {
+                  val node = repIter.next()
+                  if Objects.nonNull(node) then {
+                    val id = node.id
+                    if id >= 0 then {
+                      val _ = ids.add(id)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if ids.isEmpty then Nil
+    else {
+      val sorted = new Array[Int](ids.size)
+      var idx = 0
+      val iter = ids.iterator
+      while iter.hasNext do {
+        sorted(idx) = iter.next()
+        idx += 1
+      }
+      Arrays.sort(sorted)
+      val out = List.newBuilder[BrokerId]
+      var i = 0
+      while i < sorted.length do {
+        val _ = out.addOne(BrokerId.unsafe(sorted(i)))
+        i += 1
+      }
+      out.result()
+    }
   }
 
   def classifyWaveAbort(outcomes: List[(BrokerId, BrokerLogDirOutcome)]): Option[Throwable] = {
@@ -120,6 +158,14 @@ private[infrastructure] object TopicLogDirs {
               Right(())
             }
         }
+    }
+
+  def addAll(
+      totals: mutable.HashMap[TopicPartition, Long],
+      sizes: Map[TopicPartition, Long]
+  ): Unit =
+    sizes.foreach { case (partition, bytes) =>
+      addReplicaBytes(totals, partition, bytes)
     }
 
   private def addReplicaBytes(

@@ -87,9 +87,10 @@ object ReasonCode {
     case ErrorCode.ClusterNotFound | ErrorCode.TopicNotFound | ErrorCode.SchemaNotFound |
         ErrorCode.Validation | ErrorCode.ReadOnly | ErrorCode.GroupNotFound | ErrorCode.GroupNotEmpty |
         ErrorCode.InvalidState | ErrorCode.FilterCompile | ErrorCode.ConnectorOffsets |
-        ErrorCode.Unauthenticated | ErrorCode.CursorExpired | ErrorCode.CursorInvalid |
-        ErrorCode.CursorTooLarge | ErrorCode.ConfigVersionConflict | ErrorCode.StoreTopicIncompatible |
-        ErrorCode.StoreEnvelope | ErrorCode.StoreCrypto | ErrorCode.RouteNotFound | ErrorCode.Internal =>
+        ErrorCode.Unauthenticated | ErrorCode.AuthRateLimited | ErrorCode.CursorExpired |
+        ErrorCode.CursorInvalid | ErrorCode.CursorTooLarge | ErrorCode.ConfigVersionConflict |
+        ErrorCode.StoreTopicIncompatible | ErrorCode.StoreEnvelope | ErrorCode.StoreCrypto |
+        ErrorCode.RouteNotFound | ErrorCode.Internal =>
       Unknown
   }
 

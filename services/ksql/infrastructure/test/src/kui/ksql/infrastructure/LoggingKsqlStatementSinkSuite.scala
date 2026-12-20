@@ -25,7 +25,7 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
     statement = "CREATE STREAM ORDERS (ID STRING);",
     shape = StatementShape.Statement,
     destructive = false,
-    operation = "ksql.statement.execute",
+    operation = "ksql.statement",
     outcome = MutationOutcome.Succeeded,
     detail = Map("reason" -> "operator request")
   )
@@ -39,7 +39,7 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
 
   test("writes KUI's shared audit field vocabulary and ksql detail keys") {
     written(sample).map { case (fields, message) =>
-      assertEquals(fields.get(LoggingAuditSink.Field.Operation), Some("ksql.statement.execute"))
+      assertEquals(fields.get(LoggingAuditSink.Field.Operation), Some("ksql.statement"))
       assertEquals(fields.get(LoggingAuditSink.Field.Cluster), Some("prod-eu"))
       assertEquals(fields.get(LoggingAuditSink.Field.Resource), Some("ksql/prod-eu"))
       assertEquals(fields.get(LoggingAuditSink.Field.Principal), Some("ada"))
@@ -61,7 +61,7 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
       assertEquals(fields.get(LoggingAuditSink.Field.Before), None)
       assertEquals(fields.get(LoggingAuditSink.Field.After), None)
       assert(fields.keySet.forall(_.startsWith("audit.")), clue = fields.keySet)
-      assertEquals(message, "ksql.statement.execute on ksql/prod-eu: succeeded")
+      assertEquals(message, "ksql.statement on ksql/prod-eu: succeeded")
     }
   }
 
@@ -178,6 +178,36 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
         KsqlStatementRedactor.redact(unterminated),
         "CREATE SINK CONNECTOR c WITH ('connection.password' = '***'"
       )
+    }
+  }
+
+  test("fromAuditSink maps to MutationKind.RunKsqlStatement, redacts secrets, and isolates sync throws") {
+    import cats.effect.Ref
+    import kui.security.audit.{AuditSink, MutationKind, MutationRecord}
+
+    val throwingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = throw new RuntimeException("sync sink blowup")
+    }
+
+    for {
+      recorded <- Ref.of[IO, List[MutationRecord]](Nil)
+      capturing = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = recorded.update(_ :+ entry)
+      }
+      _ <- LoggingKsqlStatementSink
+        .fromAuditSink[IO](capturing)
+        .record(sample.copy(statement = "SET 'ssl.keystore.password' = 'top-secret';"))
+      _ <- LoggingKsqlStatementSink.fromAuditSink[IO](throwingSink).record(sample)
+      entries <- recorded.get
+    } yield {
+      assertEquals(entries.size, 1)
+      assertEquals(entries.head.kind, MutationKind.RunKsqlStatement)
+      assertEquals(
+        entries.head.detail.get(LoggingKsqlStatementSink.StatementDetail),
+        Some("SET 'ssl.keystore.password' = '***';")
+      )
+      assertEquals(entries.head.detail.get(LoggingKsqlStatementSink.ShapeDetail), Some("statement"))
+      assertEquals(entries.head.detail.get(LoggingKsqlStatementSink.DestructiveDetail), Some("false"))
     }
   }
 }

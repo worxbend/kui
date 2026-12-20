@@ -115,6 +115,17 @@ final class TopicOrderingSuite extends KuiSuite {
     assertEquals(sortedBy(TopicSortField.Name, SortOrder.Desc)(rows), List("b", "a"))
   }
 
+  test("ofReturnsPreAllocatedStaticOrderingInstancesForAllTwelveCombinations") {
+    assert(TopicOrdering.of(Sort(TopicSortField.Name, SortOrder.Asc)) eq TopicOrdering.byName)
+    TopicSortField.values.foreach { field =>
+      List(SortOrder.Asc, SortOrder.Desc).foreach { order =>
+        val first = TopicOrdering.of(Sort(field, order))
+        val second = TopicOrdering.of(Sort(field, order))
+        assert(first eq second, s"$field/$order should return a pre-allocated singleton Ordering")
+      }
+    }
+  }
+
   property("everyOrderingSatisfiesTotalOrderLaws") {
     val triple = for {
       field <- sortFieldGen

@@ -159,7 +159,15 @@ object ResetPlanner {
     */
   def timestampOf(spec: ResetSpec, now: Instant): Option[Instant] = spec match {
     case ResetSpec.ToTimestamp(at) => Some(at)
-    case ResetSpec.ByDuration(back) => Some(now.minusMillis(back.toMillis))
+    case ResetSpec.ByDuration(back) =>
+      val backMillis = back.toMillis
+      val resolved =
+        if now.isBefore(Instant.EPOCH) && backMillis >= 0L then Instant.EPOCH
+        else {
+          val candidate = now.minusMillis(backMillis)
+          if candidate.isBefore(Instant.EPOCH) then Instant.EPOCH else candidate
+        }
+      Some(resolved)
     case ResetSpec.ToEarliest | ResetSpec.ToLatest | ResetSpec.ToOffsets(_) | ResetSpec.ShiftBy(_) => None
   }
 

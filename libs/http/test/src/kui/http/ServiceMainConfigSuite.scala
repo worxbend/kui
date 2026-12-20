@@ -72,6 +72,55 @@ final class ServiceMainConfigSuite extends CatsEffectSuite {
     assertEquals(ServiceMain.ProcessConfig.from(KuiConfig.Default).principalKeys, Nil)
   }
 
+  test("logPatternWarnings logs WARN entries for ReDoS-prone RBAC and masking patterns") {
+    import kui.config.{ClusterConfig, MaskingConfig}
+    import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
+    import kui.kernel.{ClusterId, RoleName}
+    import kui.security.masking.{MaskingKind, MaskingRule}
+    import kui.security.rbac.{Action, RbacPolicy, Resource as RbacResource, ResourcePattern, Role}
+    import kui.testkit.fakes.FakeStructuredLogger
+
+    val prod = ClusterId.unsafe("prod-eu")
+    val riskyTopic = ResourcePattern.compile("(orders+)+").fold(err => fail(err), identity)
+    val rbac = RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("ops"),
+          clusters = Set(prod),
+          subjects = Nil,
+          permissions =
+            List(RbacPolicy.permission(RbacResource.Topic, Some(riskyTopic), Set(Action.TopicView)))
+        )
+      ),
+      defaultRole = None
+    )
+    val cluster = ClusterConfig(
+      id = prod,
+      name = "Prod EU",
+      bootstrapServers = BootstrapServers.unsafe("localhost:9092"),
+      security = ClusterSecurity.Plaintext,
+      properties = ClientProperties.empty,
+      readOnly = false,
+      admin = AdminTuning.default,
+      masking = MaskingConfig(List(MaskingRule.onFieldPattern(MaskingKind.Remove, "(secret+)+".r)))
+    )
+    val loaded = KuiConfig.Default.copy(rbac = rbac, clusters = List(cluster))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- ServiceMain.logPatternWarnings[IO](logger, loaded)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.map(_.level), List("warn", "warn"))
+      assert(entries(0).message.contains("rbac role 'ops' permission TOPIC"), entries(0).message)
+      assert(
+        entries(1).message.contains("cluster 'prod-eu' masking[0].fieldsNamePattern"),
+        entries(1).message
+      )
+      assert(!entries(1).message.contains("secret"), entries(1).message)
+    }
+  }
+
   test("a refusal to start names every configuration problem, and not the first one") {
     // "All of them rather than the first, because fixing configuration one message per restart is
     // miserable and slow" is this function's own docstring, and truncating the render to one line left

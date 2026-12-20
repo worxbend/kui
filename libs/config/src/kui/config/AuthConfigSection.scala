@@ -1,5 +1,8 @@
 package kui.config
 
+import java.net.URI
+import java.util.Locale
+
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 
@@ -276,18 +279,47 @@ object AuthConfigSection {
 
   private def validateIssuer(lookup: Lookup, raw: String, policy: UrlPolicy): Problems[String] =
     SafeUrl.from(raw, policy) match {
-      case Right(safe) => safe.value.validNel
       case Left(error) => ConfigReader.problem(lookup, s"$OidcPrefix.issuer", error.message).invalidNel
+      case Right(safe) =>
+        val uri = URI.create(safe.value)
+        val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT))
+        val requiresHttps = !policy.allowPrivate && !policy.allowLoopback
+        if requiresHttps && !scheme.contains("https") then
+          ConfigReader
+            .problem(
+              lookup,
+              s"$OidcPrefix.issuer",
+              "must use the https scheme in production (set KUI_ALLOW_PRIVATE_UPSTREAMS=true only for local development)"
+            )
+            .invalidNel
+        else if Option(uri.getRawQuery).isDefined || Option(uri.getRawFragment).isDefined then
+          ConfigReader
+            .problem(
+              lookup,
+              s"$OidcPrefix.issuer",
+              "must not contain a query string or fragment (OpenID Connect Discovery 1.0 §3)"
+            )
+            .invalidNel
+        else safe.value.validNel
     }
 
   /** Redirect URIs target KUI's own browser-facing callback URL (which may legitimately be localhost or a
     * private cluster address), so loopback/private hosts are allowed while non-HTTP(S) schemes, missing
-    * hosts, and embedded credentials are refused.
+    * hosts, embedded credentials, and fragment components (RFC 6749 §3.1.2) are refused.
     */
   private def validateRedirectUri(lookup: Lookup, raw: String): Problems[String] =
     SafeUrl.from(raw, UrlPolicy.Dev) match {
-      case Right(safe) => safe.value.validNel
       case Left(error) => ConfigReader.problem(lookup, s"$OidcPrefix.redirectUri", error.message).invalidNel
+      case Right(safe) =>
+        if Option(URI.create(safe.value).getRawFragment).isDefined then
+          ConfigReader
+            .problem(
+              lookup,
+              s"$OidcPrefix.redirectUri",
+              "must not contain a fragment component (RFC 6749 §3.1.2)"
+            )
+            .invalidNel
+        else safe.value.validNel
     }
 
   /** Follows the `env:` and `file:` references the draft carries.

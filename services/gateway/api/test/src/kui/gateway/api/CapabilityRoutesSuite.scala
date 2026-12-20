@@ -519,15 +519,16 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         kui.security.rbac.RbacPolicy.Disabled
       )
       server <- GatewayTestServer.resource(extraRoutes = routes)
-    } yield (server, registry)
+    } yield (server, registry, logger)
 
-    resource.use { case (server, registry) =>
+    resource.use { case (server, registry, logger) =>
       for {
         firstReady <- Deferred[IO, Unit]
         firstFiber <- frames(server, 2, onFirstFrame = firstReady.complete(()).void).start
         _ <- firstReady.get.timeout(10.seconds)
         // Second subscriber exceeds maxSubscribers = 1 and receives a terminal error event.
         (rejectedCorrelationId, rejected) <- framesWithCorrelationId(server, 1)
+        entries <- logger.entries
         // Existing subscriber is unaffected and receives subsequent changes, then closes cleanly after frame 2.
         _ <- registry.report(clusterKey, outage)
         firstFrames <- firstFiber.joinWithNever
@@ -547,7 +548,21 @@ final class CapabilityRoutesSuite extends CatsEffectSuite {
         assertEquals(eventNameOf(rejected.head), "error")
         val rejectedEnvelope = decode[ErrorEnvelope](dataOf(rejected.head))
           .fold(error => fail(s"${dataOf(rejected.head)} ($error)"), identity)
+        assertEquals(rejectedEnvelope.code, kui.kernel.error.ErrorCode.UpstreamUnavailable.wire)
+        assertEquals(rejectedEnvelope.retryable, true)
+        assertEquals(
+          rejectedEnvelope.message,
+          "capability stream subscriber limit reached; retry shortly"
+        )
         assertEquals(rejectedCorrelationId, Some(rejectedEnvelope.correlationId))
+        val errors = entries.filter(_.level == "error")
+        assertEquals(errors, Nil, s"subscriber limit backpressure must not log ERROR: $errors")
+        assert(
+          entries.exists(entry =>
+            entry.level == "warn" && entry.message.contains("capability subscriber limit")
+          ),
+          s"expected registry WARN entry, got: $entries"
+        )
         assertEquals(firstFrames.size, 2)
         assertEquals(decodeChange(firstFrames(1)).entry.state, outage)
         assert(recovered)

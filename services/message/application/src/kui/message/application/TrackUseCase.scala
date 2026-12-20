@@ -2,7 +2,7 @@ package kui.message.application
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
 
-import cats.effect.kernel.{Ref, Temporal}
+import cats.effect.kernel.{Async, Ref, Temporal}
 import cats.syntax.all.*
 import fs2.Stream
 
@@ -97,6 +97,45 @@ object TrackUseCase {
       source: RecordSource[F],
       masking: RecordMasking[F],
       limits: BrowseLimits = BrowseLimits.Default
+  ): TrackUseCase[F] =
+    makeImpl[F](
+      clusters,
+      serdes,
+      source,
+      masking,
+      limits,
+      runRegex = (prepared, record, allowedNanos) =>
+        Temporal[F].cede.map(_ => prepared.matchesWithin(record, allowedNanos)) <* Temporal[F].cede
+    )
+
+  /** Like [[make]], offloading [[MatchOperator.Regex]] evaluation to the blocking pool via
+    * `Async[F].interruptible` so CPU-bound regex backtracking cannot starve compute workers and aborts
+    * promptly via thread interruption when cancelled or timed out.
+    */
+  def makeAsync[F[_]: Async](
+      clusters: ClusterProfileSource[F],
+      serdes: SerdeSource[F],
+      source: RecordSource[F],
+      masking: RecordMasking[F],
+      limits: BrowseLimits = BrowseLimits.Default
+  ): TrackUseCase[F] =
+    makeImpl[F](
+      clusters,
+      serdes,
+      source,
+      masking,
+      limits,
+      runRegex = (prepared, record, allowedNanos) =>
+        Async[F].interruptible(prepared.matchesWithin(record, allowedNanos))
+    )
+
+  private def makeImpl[F[_]: Temporal](
+      clusters: ClusterProfileSource[F],
+      serdes: SerdeSource[F],
+      source: RecordSource[F],
+      masking: RecordMasking[F],
+      limits: BrowseLimits,
+      runRegex: (PreparedMatch, DecodedRecord, Long) => F[Boolean]
   ): TrackUseCase[F] =
     new TrackUseCase[F] {
 
@@ -201,9 +240,7 @@ object TrackUseCase {
                 if remaining <= Duration.Zero then 0L
                 else math.min(PreparedMatch.MatchBudget.toNanos, remaining.toNanos)
               if allowedNanos <= 0L then Temporal[F].cede.as(false)
-              else
-                Temporal[F].cede
-                  .map(_ => ctx.prepared.matchesWithin(record, allowedNanos)) <* Temporal[F].cede
+              else runRegex(ctx.prepared, record, allowedNanos)
             }
           case _ =>
             ctx.prepared.matches(record).pure[F]

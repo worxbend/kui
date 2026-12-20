@@ -181,6 +181,14 @@ enum ErrorCode(
         "The request carried no valid identity; sign in, or check the signed principal header."
       )
 
+  case AuthRateLimited
+      extends ErrorCode(
+        "KUI-AUTH-RATE-LIMITED",
+        429,
+        true,
+        "Too many authentication or session requests; wait for Retry-After before trying again."
+      )
+
   case CursorExpired
       extends ErrorCode(
         "KUI-CURSOR-EXPIRED",

@@ -15,7 +15,7 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 import io.circe.Json
 
-import kui.kernel.cluster.BootstrapServers
+import kui.kernel.cluster.{BootstrapServers, ClientProperties, PropertyValue}
 import kui.kernel.{Host, Port, PositiveInt, Secret}
 
 /** Shared configuration layering, field decoding, primitive readers, and upstream HTTP auth decoding.
@@ -327,9 +327,52 @@ private[config] object ConfigLayers {
   def firstSourceOf(layers: Layers, keys: List[String]): ConfigSourceName =
     keys.flatMap(layers.first).headOption.map(_._1).getOrElse(ConfigSourceName.Default)
 
-  /** Raw client properties, read out of the file layers by name. */
-  def propertiesUnder(layers: Layers, prefix: String): Map[String, String] =
-    layers.documents.flatMap(document => Layers.leavesUnder(document.json, prefix)).toMap
+  /** Raw client properties, read out of the file layers by name, resolving `env:` and `file:` references on
+    * secret-classified keys while preserving literal values and attributing any resolution failure to the
+    * originating file layer.
+    */
+  def resolvePropertiesUnder[F[_]: Async](
+      layers: Layers,
+      prefix: String
+  ): F[Problems[Map[String, String]]] = {
+    val entries = layers.documents
+      .flatMap(document =>
+        Layers
+          .leavesUnder(document.json, prefix)
+          .map((name, value) => name -> (ConfigSourceName.File(document.path) -> value))
+      )
+      .toMap
+
+    entries.toList
+      .sortBy(_._1)
+      .traverse { case (propKey, (source, raw)) =>
+        if ClientPropertyOverrides.isSecretKey(propKey) then
+          SecretRef.parse(raw) match {
+            case SecretRef.Literal(literal) =>
+              Async[F].pure((propKey -> literal).validNel)
+            case ref =>
+              SecretRef.resolve[F](ref, layers.env).map {
+                case Right(secret) => (propKey -> secret.value).validNel
+                case Left(problem) => ConfigProblem(s"$prefix.$propKey", problem, source).invalidNel
+              }
+          }
+        else Async[F].pure((propKey -> raw).validNel)
+      }
+      .map(_.sequence.map(_.toMap))
+  }
+
+  /** Classifies raw client properties consistently using [[ClientPropertyOverrides.isSecretKey]] so managed
+    * clusters and metadata store clients never drift on redaction.
+    */
+  def classifyClientProperties(properties: Map[String, String]): ClientProperties =
+    ClientProperties.fromMap(
+      properties.map { (key, value) =>
+        key -> (
+          if ClientPropertyOverrides.isSecretKey(key) then PropertyValue.Sensitive(Secret(value))
+          else PropertyValue.Plain(value)
+        )
+      }
+    )
 
   def resolveSecretRef[F[_]: Async](
       layers: Layers,

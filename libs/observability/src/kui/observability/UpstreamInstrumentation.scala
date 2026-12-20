@@ -86,10 +86,14 @@ object UpstreamInstrumentation {
                   for {
                     outcome <- classifyExit(exit, outcomeOf)
                     ended <- Async[F].monotonic
-                    _ <- histogram.record(
-                      elapsedSeconds(started, ended),
-                      metricAttrsByOutcome(outcome.ordinal)
-                    )
+                    _ <- Async[F]
+                      .defer(
+                        histogram.record(
+                          elapsedSeconds(started, ended),
+                          metricAttrsByOutcome(outcome.ordinal)
+                        )
+                      )
+                      .handleError(_ => ())
                   } yield ()
                 }
               }
@@ -233,11 +237,17 @@ object UpstreamInstrumentation {
               for {
                 outcome <- classifyExit(exit, classify)
                 endedAt <- Async[F].monotonic
-                _ <- duration.record(
-                  elapsedSeconds(startedAt, endedAt),
-                  metricAttrsByOutcome(outcome.ordinal)
-                )
-                _ <- span.addAttributes(spanAttrsByOutcome(outcome.ordinal))
+                _ <- Async[F]
+                  .defer(
+                    duration.record(
+                      elapsedSeconds(startedAt, endedAt),
+                      metricAttrsByOutcome(outcome.ordinal)
+                    )
+                  )
+                  .handleError(_ => ())
+                _ <- Async[F]
+                  .defer(span.addAttributes(spanAttrsByOutcome(outcome.ordinal)))
+                  .handleError(_ => ())
               } yield ()
             }
           }

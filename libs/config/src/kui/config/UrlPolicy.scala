@@ -144,10 +144,81 @@ object SafeUrl {
 
   /** Redacts any URL authority userinfo segment (`user:pass@` right after `://`) with `***@` so misconfigured
     * URLs carrying credentials never leak plaintext passwords into startup diagnostics, logs, or API error
-    * responses. Ordinary strings without authority userinfo are returned unchanged.
+    * responses. Also redacts split-authority credential patterns where an unencoded `/`, `?`, or `#` inside a
+    * password caused `URI` parsing to split the authority before `@`, while preserving benign URLs with `@`
+    * in path, query, or fragment (including explicit numeric ports such as `https://example.com:8443/a@b`).
     */
   private[config] def redactUserInfo(raw: String): String =
-    AuthorityUserInfo.replaceAllIn(raw, "://***@")
+    AuthorityUserInfo.replaceAllIn(redactSplitAuthorityUserInfo(raw), "://***@")
+
+  private def redactSplitAuthorityUserInfo(raw: String): String =
+    if raw.indexOf("://") < 0 || raw.indexOf('@') < 0 then raw
+    else {
+      val len = raw.length
+
+      @tailrec
+      def scanAuthority(i: Int, colonIdx: Int, sawBracket: Boolean): (Int, Int) =
+        if i >= len then (colonIdx, -1)
+        else {
+          val c = raw.charAt(i)
+          if c == '/' || c == '?' || c == '#' then (if sawBracket then -1 else colonIdx, i)
+          else if Character.isWhitespace(c) then (-1, -1)
+          else if c == ':' && colonIdx < 0 then scanAuthority(i + 1, i, sawBracket)
+          else if (c == '[' || c == ']') && colonIdx < 0 then
+            scanAuthority(i + 1, colonIdx, sawBracket = true)
+          else scanAuthority(i + 1, colonIdx, sawBracket)
+        }
+
+      @tailrec
+      def tokenEndFrom(i: Int): Int =
+        if i >= len || Character.isWhitespace(raw.charAt(i)) then i
+        else tokenEndFrom(i + 1)
+
+      @tailrec
+      def lastAtInRange(from: Int, toExclusive: Int): Int =
+        if toExclusive <= from then -1
+        else if raw.charAt(toExclusive - 1) == '@' then toExclusive - 1
+        else lastAtInRange(from, toExclusive - 1)
+
+      @tailrec
+      def isAsciiDigits(i: Int, end: Int): Boolean =
+        if i >= end then true
+        else {
+          val c = raw.charAt(i)
+          if c >= '0' && c <= '9' then isAsciiDigits(i + 1, end) else false
+        }
+
+      val out = new java.lang.StringBuilder(len)
+
+      @tailrec
+      def loop(searchFrom: Int, copiedFrom: Int): String = {
+        val schemeSep = raw.indexOf("://", searchFrom)
+        if schemeSep < 0 then
+          if copiedFrom == 0 then raw
+          else {
+            val _ = out.append(raw, copiedFrom, len)
+            out.toString
+          }
+        else {
+          val authStart = schemeSep + 3
+          scanAuthority(authStart, -1, sawBracket = false) match {
+            case (colonIdx, delimIdx)
+                if delimIdx >= 0 && colonIdx >= authStart &&
+                  !(delimIdx > colonIdx + 1 && isAsciiDigits(colonIdx + 1, delimIdx)) =>
+              val tokenEnd = tokenEndFrom(delimIdx)
+              val atIdx = lastAtInRange(delimIdx, tokenEnd)
+              if atIdx >= delimIdx then {
+                val _ = out.append(raw, copiedFrom, authStart).append("***@")
+                loop(atIdx + 1, atIdx + 1)
+              } else loop(tokenEnd, copiedFrom)
+            case _ =>
+              loop(authStart, copiedFrom)
+          }
+        }
+      }
+
+      loop(0, 0)
+    }
 
   private def parse(raw: String): Either[ValidationError, URI] =
     Try(new URI(raw)).toEither.left.map(_ =>

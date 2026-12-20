@@ -346,7 +346,9 @@ object ReadinessPoller {
       // Anything this service used to report and no longer does. Reported as not configured rather than
       // dropped: ADR-032 is explicit that "not configured" is not a failure, and the switcher greys such
       // a cluster with no error styling instead of leaving it looking broken for ever.
-      val retiredReport = Some(ClusterCapability(configured = false, Nil, "not_configured"))
+      val retiredReport = Some(
+        ClusterCapability(configured = false, Nil, CapabilityFold.Status.NotConfigured)
+      )
       current.keysIterator.foreach { key =>
         if key.service == service then
           key.cluster match {

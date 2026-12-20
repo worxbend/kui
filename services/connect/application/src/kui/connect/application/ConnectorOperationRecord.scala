@@ -7,7 +7,7 @@ import cats.Applicative
 import kui.connect.domain.ConnectorOperation
 import kui.kernel.{ClusterId, ConnectName, ConnectorName}
 import kui.security.Principal
-import kui.security.audit.MutationOutcome
+import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 
 /** One pause, resume or restart, attempted or made.
   *
@@ -47,12 +47,33 @@ final case class ConnectorOperationRecord(
     * the arrangement `ConnectClusterSettings` exists for.
     */
   def resource: String = ConnectorOperationRecord.resourceOf(connect, connector)
+
+  /** Projects this record onto KUI's shared [[MutationRecord]] using the matching connect [[MutationKind]].
+    */
+  def toMutationRecord: MutationRecord =
+    MutationRecord(
+      at = at,
+      principal = principal,
+      cluster = cluster,
+      kind = ConnectorOperationRecord.mutationKindOf(operation),
+      resource = resource,
+      before = None,
+      after = None,
+      outcome = outcome,
+      detail = detail
+    )
 }
 
 object ConnectorOperationRecord {
 
   def resourceOf(connect: ConnectName, connector: ConnectorName): String =
     s"${connect.value}/${connector.value}"
+
+  def mutationKindOf(operation: ConnectorOperation): MutationKind = operation match {
+    case ConnectorOperation.Pause => MutationKind.PauseConnector
+    case ConnectorOperation.Resume => MutationKind.ResumeConnector
+    case ConnectorOperation.Restart => MutationKind.RestartConnector
+  }
 
   given CanEqual[ConnectorOperationRecord, ConnectorOperationRecord] = CanEqual.derived
 }
@@ -69,6 +90,11 @@ trait ConnectorOperationSink[F[_]] {
 }
 
 object ConnectorOperationSink {
+
+  /** Adapts KUI's shared [[AuditSink]] into a [[ConnectorOperationSink]]. */
+  def fromAuditSink[F[_]](sink: AuditSink[F]): ConnectorOperationSink[F] = new ConnectorOperationSink[F] {
+    def record(entry: ConnectorOperationRecord): F[Unit] = sink.record(entry.toMutationRecord)
+  }
 
   /** For tests and for a deployment that has deliberately turned auditing off. Never the default. */
   def noop[F[_]: Applicative]: ConnectorOperationSink[F] = new ConnectorOperationSink[F] {

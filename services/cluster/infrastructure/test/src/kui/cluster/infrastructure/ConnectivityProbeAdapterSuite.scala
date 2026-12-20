@@ -1,8 +1,6 @@
 package kui.cluster.infrastructure
 
-import java.net.InetAddress
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicInteger
+import java.net.{InetAddress, UnknownHostException}
 
 import scala.concurrent.duration.*
 
@@ -260,55 +258,170 @@ final class ConnectivityProbeAdapterSuite extends KuiIOSuite {
 
   test("dnsResolutionRunsInsideConcurrencyBulkheadAndDeduplicatesHosts") {
     val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
-    val activeDns = new AtomicInteger(0)
-    val maxDns = new AtomicInteger(0)
-    val totalLookups = new AtomicInteger(0)
-    val twoEntered = new CountDownLatch(2)
-    val releaseDns = new CountDownLatch(1)
 
-    val blockingResolver: String => Array[InetAddress] = _ => {
-      val _ = totalLookups.incrementAndGet()
-      val current = activeDns.incrementAndGet()
-      val _ = maxDns.accumulateAndGet(current, math.max)
-      twoEntered.countDown()
-      try {
-        releaseDns.await()
-        publicIp
-      } finally {
-        val _ = activeDns.decrementAndGet()
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        stub <- StubKafkaClusterAdmin()
+        activeDns <- Ref.of[IO, Int](0)
+        maxDns <- Ref.of[IO, Int](0)
+        totalLookups <- Ref.of[IO, Int](0)
+        twoEntered <- Deferred[IO, Unit]
+        releaseDns <- Deferred[IO, Unit]
+        blockingResolver = (_: String) =>
+          Resource
+            .make(
+              totalLookups.update(_ + 1) *>
+                activeDns.updateAndGet(_ + 1).flatTap { current =>
+                  maxDns.update(prev => math.max(prev, current)) *>
+                    IO.whenA(current == 2)(twoEntered.complete(()).void)
+                }
+            )(_ => activeDns.update(_ - 1))
+            .use(_ => releaseDns.get.as(publicIp))
+        target = TestProfiles.profile(bootstrap = "kafka.example.com:9092,kafka.example.com:9093")
+        outcome <- ConnectivityProbeAdapter
+          .resourceWithEffectResolver[IO](
+            Resource.pure(stub),
+            logger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = blockingResolver
+          )
+          .use { adapter =>
+            for {
+              fibers <- List.fill(4)(adapter.probe(target).start).sequence
+              _ <- twoEntered.get
+              // Advance virtual time while the two bulkhead permits are held in DNS resolution:
+              // queued fibers must remain blocked behind the 2-permit bulkhead.
+              _ <- IO.sleep(1.second)
+              peakWhileHeld <- maxDns.get
+              _ <- releaseDns.complete(())
+              verdicts <- fibers.traverse(_.joinWithNever)
+              peakOverall <- maxDns.get
+              lookups <- totalLookups.get
+            } yield (peakWhileHeld, peakOverall, lookups, verdicts)
+          }
+      } yield outcome match {
+        case (peakWhileHeld, peakOverall, lookups, verdicts) =>
+          assertEquals(peakWhileHeld, 2, "DNS resolution must be bounded by maxConcurrentProbes")
+          assertEquals(peakOverall, 2, "peak concurrent DNS resolutions exceeded bulkhead cap")
+          // 4 probes * 1 deduplicated host per probe = 4 lookups (not 8).
+          assertEquals(lookups, 4, "duplicate hostnames in bootstrap servers must be deduplicated")
+          assertEquals(verdicts, List.fill(4)(Connectivity.Reachable))
       }
     }
+  }
 
+  test("strictUrlPolicyTreatsUnresolvableHostAndEmptyDnsResultAsUnreachableWithoutAcquiringAdmin") {
+    val cases: List[(String, String => IO[Array[InetAddress]])] = List(
+      "UnknownHostException" -> (host => IO.raiseError(new UnknownHostException(host))),
+      "empty address array" -> (_ => IO.pure(Array.empty[InetAddress]))
+    )
+
+    cases.traverse_ { case (label, resolver) =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        acquisitions <- Ref.of[IO, Int](0)
+        stub <- StubKafkaClusterAdmin()
+        admin = Resource.eval(acquisitions.update(_ + 1).as(stub))
+        verdict <- ConnectivityProbeAdapter
+          .resourceWithEffectResolver[IO](
+            admin,
+            logger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = resolver
+          )
+          .use(_.probe(TestProfiles.profile(bootstrap = "missing.example.com:9092")))
+        count <- acquisitions.get
+        entries <- logger.entries
+      } yield {
+        assertEquals(verdict, Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect), label)
+        assertEquals(count, 0, s"admin must not be acquired on $label")
+        assert(
+          entries.exists(e =>
+            e.level == "info" && e.message == "connectivity probe could not resolve bootstrap host"
+          ),
+          s"expected unresolvable info log for $label, got $entries"
+        )
+      }
+    }
+  }
+
+  test("strictUrlPolicyShortCircuitsMultiHostBootstrapOnFirstDisallowedOrUnresolvableHost") {
+    val loopbackIp = Array(InetAddress.getByAddress(Array(127.toByte, 0, 0, 1)))
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+
+    val scenarios: List[(String, String => IO[Array[InetAddress]])] = List(
+      "disallowed first host" -> (host =>
+        if host == "first.example.com" then IO.pure(loopbackIp) else IO.pure(publicIp)
+      ),
+      "unresolvable first host" -> (host =>
+        if host == "first.example.com" then IO.raiseError(new UnknownHostException(host))
+        else IO.pure(publicIp)
+      )
+    )
+
+    scenarios.traverse_ { case (label, baseResolver) =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        acquisitions <- Ref.of[IO, Int](0)
+        resolvedHosts <- Ref.of[IO, List[String]](Nil)
+        stub <- StubKafkaClusterAdmin()
+        admin = Resource.eval(acquisitions.update(_ + 1).as(stub))
+        verdict <- ConnectivityProbeAdapter
+          .resourceWithEffectResolver[IO](
+            admin,
+            logger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = host => resolvedHosts.update(_ :+ host) *> baseResolver(host)
+          )
+          .use(_.probe(TestProfiles.profile(bootstrap = "first.example.com:9092,second.example.com:9092")))
+        count <- acquisitions.get
+        hosts <- resolvedHosts.get
+      } yield {
+        assertEquals(verdict, Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect), label)
+        assertEquals(count, 0, s"admin must not be acquired for $label")
+        assertEquals(hosts, List("first.example.com"), s"second host must not be resolved for $label")
+      }
+    }
+  }
+
+  test("resourceRejectsNonPositiveMaxConcurrentProbes") {
     for {
       logger <- FakeStructuredLogger[IO]
       stub <- StubKafkaClusterAdmin()
-      target = TestProfiles.profile(bootstrap = "kafka.example.com:9092,kafka.example.com:9093")
-      results <- ConnectivityProbeAdapter
-        .resourceWithResolver[IO](
+    } yield List(0, -1).foreach { invalid =>
+      val fromResource = intercept[IllegalArgumentException] {
+        val _ = ConnectivityProbeAdapter.resource[IO](
           Resource.pure(stub),
           logger,
-          maxConcurrentProbes = 2,
-          urlPolicy = UrlPolicy.Strict,
-          resolve = blockingResolver
+          maxConcurrentProbes = invalid,
+          urlPolicy = UrlPolicy.Strict
         )
-        .use { adapter =>
-          for {
-            fibers <- List.fill(4)(adapter.probe(target).start).sequence
-            _ <- IO.blocking(twoEntered.await())
-            // Give queued fibers a chance to reach resolve if DNS were outside the bulkhead.
-            _ <- IO.sleep(50.millis)
-            peakWhileHeld = maxDns.get()
-            _ <- IO.blocking(releaseDns.countDown())
-            verdicts <- fibers.traverse(_.joinWithNever)
-          } yield (peakWhileHeld, verdicts)
-        }
-    } yield results match {
-      case (peakWhileHeld, verdicts) =>
-        assertEquals(peakWhileHeld, 2, "DNS resolution must be bounded by maxConcurrentProbes")
-        assertEquals(maxDns.get(), 2, "peak concurrent DNS resolutions exceeded bulkhead cap")
-        // 4 probes * 1 deduplicated host per probe = 4 lookups (not 8).
-        assertEquals(totalLookups.get(), 4, "duplicate hostnames in bootstrap servers must be deduplicated")
-        assertEquals(verdicts, List.fill(4)(Connectivity.Reachable))
+      }
+      val fromResolver = intercept[IllegalArgumentException] {
+        val _ = ConnectivityProbeAdapter.resourceWithResolver[IO](
+          Resource.pure(stub),
+          logger,
+          maxConcurrentProbes = invalid,
+          urlPolicy = UrlPolicy.Strict,
+          resolve = _ => Array.empty
+        )
+      }
+      val fromEffectResolver = intercept[IllegalArgumentException] {
+        val _ = ConnectivityProbeAdapter.resourceWithEffectResolver[IO](
+          Resource.pure(stub),
+          logger,
+          maxConcurrentProbes = invalid,
+          urlPolicy = UrlPolicy.Strict,
+          resolve = _ => IO.pure(Array.empty)
+        )
+      }
+      assert(fromResource.getMessage.contains("maxConcurrentProbes"))
+      assert(fromResolver.getMessage.contains("maxConcurrentProbes"))
+      assert(fromEffectResolver.getMessage.contains("maxConcurrentProbes"))
     }
   }
 

@@ -1,6 +1,7 @@
 package kui.config
 
-import java.nio.file.Path
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
 
 import scala.concurrent.duration.DurationInt
 
@@ -8,7 +9,8 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.scalacheck.{Gen, Prop}
 
-import kui.kernel.cluster.{ClusterSecurity, SaslMechanism, SaslProtocol}
+import kui.config.store.StoreClients
+import kui.kernel.cluster.{ClusterSecurity, PropertyValue, SaslMechanism, SaslProtocol}
 import kui.testkit.KuiSuite
 
 /** That an operator pointing KUI at a store cluster is told everything that is wrong with their configuration
@@ -423,5 +425,77 @@ final class StoreConfigSuite extends KuiSuite {
     assert(found.head.problem.contains("KUI_STORE_KAFKA_PROPERTIES_CLIENT_DNS_LOOKUP"), found.head.problem)
     assert(found.head.problem.contains("KUI_STORE_KAFKA_PROPERTIES_SSL_CIPHER_SUITES"), found.head.problem)
     assert(found.head.problem.contains("env:NAME"), found.head.problem)
+  }
+
+  test("storeKafkaRawPropertiesResolveEnvAndFileRefsReportMissingAndClassifySecretsInStoreClients") {
+    val secretFile = Files.createTempFile("kui-store-prop-secret", ".txt")
+    secretFile.toFile.deleteOnExit()
+    val _ = Files.writeString(secretFile, "store-file-jaas-canary\n", StandardCharsets.UTF_8)
+
+    val validYaml = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKey: "$keyMaterial"
+          |    kafka:
+          |      bootstrapServers: ["kafka-1:9092"]
+          |      properties:
+          |        ssl.truststore.password: "env:KUI_STORE_PROP_PW"
+          |        sasl.jaas.config: "file:${secretFile.toString}"
+          |        tls.passphrase: "passphrase-canary"
+          |        my.passwd: "passwd-canary"
+          |        proxy.auth: "auth-canary"
+          |        client.dns.lookup: "use_all_dns_ips"
+          |""".stripMargin
+    )
+
+    val kafka = loaded(
+      load(List(validYaml), env = Map("KUI_STORE_PROP_PW" -> "store-env-pw-canary"))
+    ).store.kafka.getOrElse(fail("store kafka missing"))
+
+    assertEquals(kafka.properties("ssl.truststore.password"), "store-env-pw-canary")
+    assertEquals(kafka.properties("sasl.jaas.config"), "store-file-jaas-canary")
+    assertEquals(kafka.properties("client.dns.lookup"), "use_all_dns_ips")
+    assert(!kafka.toString.contains("store-env-pw-canary"), kafka.toString)
+    assert(!kafka.toString.contains("store-file-jaas-canary"), kafka.toString)
+
+    // StoreClients.connection classifies overrides with ClientPropertyOverrides.isSecretKey so it never
+    // drifts from ClusterConfigSection.
+    val overrides = StoreClients.connection(kafka).overrides
+    List(
+      "ssl.truststore.password",
+      "sasl.jaas.config",
+      "tls.passphrase",
+      "my.passwd",
+      "proxy.auth"
+    ).foreach { key =>
+      assert(
+        overrides.get(key).exists {
+          case PropertyValue.Sensitive(_) => true
+          case PropertyValue.Plain(_) => false
+        },
+        s"expected StoreClients.connection override '$key' to be Sensitive"
+      )
+      assertEquals(overrides.redactedValues(key), "***", clue = key)
+    }
+    assertEquals(overrides.get("client.dns.lookup"), Some(PropertyValue.Plain("use_all_dns_ips")))
+
+    val missingYaml = ConfigFixtures.yaml(
+      s"""|kui:
+          |  store:
+          |    encryptionKey: "$keyMaterial"
+          |    kafka:
+          |      bootstrapServers: ["kafka-1:9092"]
+          |      properties:
+          |        ssl.truststore.password: "env:MISSING_STORE_PROP_PW"
+          |        proxy.auth: "env:PRESENT_STORE_AUTH"
+          |""".stripMargin
+    )
+    val found = problems(
+      load(List(missingYaml), env = Map("PRESENT_STORE_AUTH" -> "present-store-auth-canary"))
+    )
+    assertEquals(found.map(_.key), List("kui.store.kafka.properties.ssl.truststore.password"))
+    assertEquals(found.head.source, ConfigSourceName.File(missingYaml.toString))
+    assert(found.head.problem.contains("MISSING_STORE_PROP_PW"), found.head.problem)
+    assert(!found.head.render.contains("present-store-auth-canary"), found.head.render)
   }
 }

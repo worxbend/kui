@@ -316,4 +316,55 @@ final class AvroPayloadSuite extends FunSuite {
     val secondBody = AvroPayload.encode(schema, secondJson).fold(fail(_), identity)
     assertEquals(compiled.decode(secondBody, 0, secondBody.length), Right(secondJson))
   }
+
+  test("encode rejects empty input, trailing tokens, and concatenated JSON documents") {
+    val invalidInputs = List(
+      "",
+      "   \n\t  ",
+      """{"id":"o-1","quantity":1,"note":null} garbage""",
+      """{"id":"o-1","quantity":1,"note":null}{"id":"o-2","quantity":2,"note":null}""",
+      """{"id":"o-1","quantity":1,"note":null},"""
+    )
+
+    invalidInputs.foreach { input =>
+      val outcome = AvroPayload.encode(schema, input)
+      assert(outcome.isLeft, s"expected encode to reject '$input', got $outcome")
+      assert(outcome.left.exists(_.contains("not valid JSON")), s"input='$input' -> $outcome")
+    }
+  }
+
+  test("encode never reflects raw payload tokens, unknown branches, or enum values in errors") {
+    val canary = "kUiS3cr3tToken98765"
+
+    val malformedInputs = List(
+      canary,
+      s"""{"id":"o-1","quantity":1,"note":null} $canary""",
+      s"""{"$canary": }""",
+      s"""{"id":"o-1","quantity":1,"note":{"$canary":"x"}}""",
+      """{"id":"o-1","quantity":9999999999999999999999999999999999,"note":null}"""
+    )
+
+    malformedInputs.foreach { input =>
+      val outcome = AvroPayload.encode(schema, input)
+      assert(outcome.isLeft, s"expected failure for '$input', got $outcome")
+      val error = outcome.left.getOrElse("")
+      assert(!error.contains(canary), s"canary leaked into Avro encode error: $error")
+      assert(!error.contains("99999999999999999999"), s"raw numeric token leaked into error: $error")
+    }
+
+    val enumSchema = AvroPayload
+      .parse("""{"type":"enum","name":"Status","symbols":["OPEN","CLOSED"]}""")
+      .fold(fail(_), identity)
+    val badEnum = AvroPayload.encode(enumSchema, s""""$canary"""")
+    assert(badEnum.isLeft, badEnum)
+    assert(!badEnum.left.getOrElse("").contains(canary), s"enum value leaked into error: $badEnum")
+    assert(badEnum.left.exists(_.contains("Unknown symbol in enum")), badEnum)
+
+    // Safe structural diagnostics (missing schema field, union-branch guidance) remain preserved.
+    val missingField = AvroPayload.encode(schema, """{"quantity":1,"note":null}""")
+    assert(missingField.left.exists(_.contains("Expected field name not found: id")), missingField)
+    val wrongUnion = AvroPayload.encode(schema, """{"id":"o-3","quantity":1,"note":"gift"}""")
+    assert(wrongUnion.left.exists(_.contains("names the branch of a union")), wrongUnion)
+    assert(wrongUnion.left.exists(_.contains("Expected start-union")), wrongUnion)
+  }
 }

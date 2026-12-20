@@ -263,4 +263,69 @@ final class ConsumerMutationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("preEpochAndOverflowingTimestampsAreRefusedWithValidationError") {
+    val badTimestamps = List(
+      "pre-epoch -1ms (LATEST sentinel)" -> "1969-12-31T23:59:59.999Z",
+      "pre-epoch -2ms (EARLIEST sentinel)" -> "1969-12-31T23:59:59.998Z",
+      "pre-epoch -3ms (MAX_TIMESTAMP sentinel)" -> "1969-12-31T23:59:59.997Z",
+      "distant past overflow" -> "-1000000000-01-01T00:00:00Z",
+      "Long.MaxValue + 1ms" -> "+292278994-08-17T07:12:55.808Z",
+      "distant future overflow" -> "+1000000000-01-01T00:00:00Z"
+    )
+
+    badTimestamps.foldLeft(IO.unit) { case (acc, (label, iso)) =>
+      val request = ResetPlanRequest(
+        topic = Topic,
+        partitions = List(0),
+        target = ResetTarget.Timestamp,
+        timestamp = Some(java.time.Instant.parse(iso)),
+        offsets = None,
+        shiftBy = None,
+        durationMs = None
+      )
+      acc *> resource().use { (server, stubs) =>
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          assertEquals(response.code, StatusCode.BadRequest, clue = s"$label ($iso): ${response.body}")
+          assert(
+            response.body.swap.getOrElse("").contains("KUI-VALIDATION"),
+            clue = s"$label: expected KUI-VALIDATION, got ${response.body}"
+          )
+          assertEquals(planned, Nil, clue = label)
+        }
+      }
+    }
+  }
+
+  test("epochAndMaxEpochMilliTimestampsReachThePlanner") {
+    val maxInstant = java.time.Instant.ofEpochMilli(Long.MaxValue)
+    val validCases = List(
+      java.time.Instant.EPOCH,
+      maxInstant
+    )
+
+    validCases.foldLeft(IO.unit) { (acc, instant) =>
+      val request = ResetPlanRequest(
+        topic = Topic,
+        partitions = List(0),
+        target = ResetTarget.Timestamp,
+        timestamp = Some(instant),
+        offsets = None,
+        shiftBy = None,
+        durationMs = None
+      )
+      acc *> resource().use { (server, stubs) =>
+        for {
+          response <- postPlan(server, request)
+          planned <- stubs.reset.planned.get
+        } yield {
+          assertEquals(response.code, StatusCode.Ok, clue = s"$instant: ${response.body}")
+          assertEquals(planned, List(Group -> ResetSpec.ToTimestamp(instant)))
+        }
+      }
+    }
+  }
 }

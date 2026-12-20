@@ -135,8 +135,20 @@ final class ProfileChangeScheduleSuite extends KuiIOSuite {
     assertEquals(mirrored.filter(_.kind == ProfileChanged.Kind.Removed).map(_.clusterId.value), removed)
   }
 
-  private def eventually[A](read: IO[A])(holds: A => Boolean): IO[A] =
-    read.flatMap(value =>
-      if holds(value) then IO.pure(value) else IO.sleep(10.millis) *> eventually(read)(holds)
-    )
+  private def eventually[A](read: IO[A], maxVirtualSteps: Int = 120_000)(holds: A => Boolean): IO[A] = {
+    def loop(step: Int): IO[A] =
+      read.flatMap { value =>
+        if holds(value) then IO.pure(value)
+        else if step >= maxVirtualSteps then
+          IO.raiseError(
+            new AssertionError(
+              s"condition did not hold after $maxVirtualSteps virtual steps " +
+                s"(${(maxVirtualSteps * 10L).millis}); last observed value: $value"
+            )
+          )
+        else IO.sleep(10.millis) *> loop(step + 1)
+      }
+
+    loop(0)
+  }
 }

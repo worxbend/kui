@@ -34,6 +34,36 @@ final case class WeakSigningKey(kid: String, bits: Int) {
   def message: String = s"signing key '$kid' is $bits bits; HS256 needs at least 256"
 }
 
+/** Why a signing key set cannot be used to construct a [[JwsPrincipalCodec]].
+  *
+  * Enforced atomically by [[JwsPrincipalCodec.makeValidated]] so every composition root rejects weak keys,
+  * duplicate key ids, and blank identifiers through one contract.
+  */
+enum SigningKeyError {
+  case WeakKey(kid: String, bits: Int)
+  case DuplicateKeyIds(kids: NonEmptyList[String])
+  case BlankKeyId
+  case BlankIssuer
+
+  def message: String = this match {
+    case WeakKey(kid, bits) => WeakSigningKey(kid, bits).message
+    case DuplicateKeyIds(kids) =>
+      val named = kids.toList.map(kid => s"'$kid'").mkString(", ")
+      val subject =
+        if kids.tail.isEmpty then s"principal key id $named is configured more than once"
+        else s"principal key ids $named are each configured more than once"
+      s"$subject. Every key needs an id of its own: a token names its key only by id, so two secrets " +
+        "under one id let the gateway sign with one while a service verifies with the other, and every " +
+        "internal call is refused from the instant the gateway switches between them."
+    case BlankKeyId => "signing key id must not be blank"
+    case BlankIssuer => "signing issuer must not be blank"
+  }
+}
+
+object SigningKeyError {
+  given CanEqual[SigningKeyError, SigningKeyError] = CanEqual.derived
+}
+
 /** The real principal codec: a compact JWS, HS256, with the key id in the header (ADR-020).
   *
   * This is the only place in KUI that uses a JOSE library, and it lives in the JVM source set on purpose.
@@ -62,6 +92,23 @@ object JwsPrincipalCodec {
           WeakSigningKey(key.kid, key.key.value.length * 8)
       }
       .toLeft(new JwsCodec[F](keys, issuer))
+
+  /** Atomically validates every key-set invariant — non-blank `issuer`, non-blank key ids, unique key ids,
+    * and >= 256-bit HS256 key lengths — before constructing the codec.
+    */
+  def makeValidated[F[_]: MonadThrow](
+      keys: NonEmptyList[SigningKey],
+      issuer: String
+  ): Either[SigningKeyError, PrincipalCodec[F]] =
+    for {
+      _ <- Either.cond(issuer.trim.nonEmpty, (), SigningKeyError.BlankIssuer)
+      _ <- Either.cond(keys.forall(_.kid.trim.nonEmpty), (), SigningKeyError.BlankKeyId)
+      _ <- NonEmptyList
+        .fromList(duplicateKeyIds(keys))
+        .map(SigningKeyError.DuplicateKeyIds.apply)
+        .toLeft(())
+      codec <- make[F](keys, issuer).leftMap(weak => SigningKeyError.WeakKey(weak.kid, weak.bits))
+    } yield codec
 
   /** The key ids that occur more than once in `keys`, each named once, in the order they first appear; empty
     * for a well-formed key set.

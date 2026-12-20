@@ -2,6 +2,7 @@ package kui.topic.domain
 
 import java.time.Instant
 
+import scala.annotation.tailrec
 import scala.compiletime.asMatchable
 
 import kui.kernel.TopicName
@@ -45,6 +46,17 @@ final case class TopicSnapshot private (
   /** How many topics the scrape could not fully read. Rendered beside the total, never subtracted from it. */
   def incompleteCount: Int = incomplete.size
 
+  /** Whether `topics` is strictly ascending by `name.value` (sorted and duplicate-free). Computed at most
+    * once per snapshot so [[names]] and descending list scans can bypass deduplication and sorting.
+    */
+  private[topic] lazy val isStrictlySortedByName: Boolean = TopicSnapshot.isStrictlyAscendingByName(topics)
+
+  /** Whether `topics` is non-decreasing by `name.value`. Computed at most once per snapshot so list queries
+    * and produce-rate differencing can stream directly without re-checking order on every request.
+    */
+  private[topic] lazy val isSortedByName: Boolean =
+    isStrictlySortedByName || TopicSnapshot.isNonDecreasingByName(topics)
+
   /** Every topic name this scrape learned of, sorted, including the ones it could not describe.
     *
     * The names index is deliberately *more* complete than the list: a topic KUI may see and may not describe
@@ -55,7 +67,10 @@ final case class TopicSnapshot private (
     * de-duplicated, so every topic is named (and counted by `TopicStatistics.topicCount`) exactly once.
     */
   lazy val names: Vector[TopicName] =
-    (topics.map(_.name) ++ incomplete.keys.filterNot(byName.contains)).distinct.sortBy(_.value)
+    if incomplete.isEmpty then
+      if isStrictlySortedByName then topics.map(_.name)
+      else topics.map(_.name).distinct.sortBy(_.value)
+    else (topics.map(_.name) ++ incomplete.keys.filterNot(byName.contains)).distinct.sortBy(_.value)
 
   /** Value equality over the snapshot's canonical state.
     *
@@ -97,10 +112,43 @@ object TopicSnapshot {
   ): TopicSnapshot =
     new TopicSnapshot(
       topics = withRates(topics, scrapedAt, previous),
-      index = NameIndex.of(topics.map(_.name.value).toList),
+      index = NameIndex.of(collectNameValues(topics)),
       scrapedAt = scrapedAt,
       incomplete = incomplete
     )
+
+  private def collectNameValues(topics: Vector[TopicSummary]): List[String] = {
+    @tailrec
+    def loop(index: Int, acc: List[String]): List[String] =
+      if index < 0 then acc
+      else loop(index - 1, topics(index).name.value :: acc)
+
+    loop(topics.length - 1, Nil)
+  }
+
+  private def isStrictlyAscendingByName(topics: Vector[TopicSummary]): Boolean = {
+    val len = topics.length
+
+    @tailrec
+    def loop(index: Int): Boolean =
+      if index >= len then true
+      else if topics(index - 1).name.value.compareTo(topics(index).name.value) >= 0 then false
+      else loop(index + 1)
+
+    loop(1)
+  }
+
+  private def isNonDecreasingByName(topics: Vector[TopicSummary]): Boolean = {
+    val len = topics.length
+
+    @tailrec
+    def loop(index: Int): Boolean =
+      if index >= len then true
+      else if topics(index - 1).name.value.compareTo(topics(index).name.value) > 0 then false
+      else loop(index + 1)
+
+    loop(1)
+  }
 
   /** Fills each row's produce rate by differencing it against the same topic in the previous scrape.
     *
@@ -121,11 +169,79 @@ object TopicSnapshot {
     previous match {
       case None => topics
       case Some(before) =>
-        val takenAt = before.scrapedAt
-        topics.map(row =>
-          row.copy(produceRate = ProduceRate.of(before.get(row.name).map(_.sample(takenAt)), row.sample(at)))
-        )
+        val seconds = (at.toEpochMilli - before.scrapedAt.toEpochMilli).toDouble / 1000.0
+        val minSeconds = ProduceRate.MinimumInterval.toMillis.toDouble / 1000.0
+        if topics.isEmpty || before.topics.isEmpty || seconds < minSeconds then
+          if topics.forall(_.produceRate.isEmpty) then topics
+          else topics.map(row => if row.produceRate.isEmpty then row else row.copy(produceRate = None))
+        else if before.isSortedByName && isNonDecreasingByName(topics) then
+          withRatesSorted(before.topics, topics, seconds)
+        else {
+          val prevByName = before.byName
+          topics.map { row =>
+            val nextRate = prevByName.get(row.name).flatMap(computeRate(_, row, seconds))
+            applyRate(row, nextRate)
+          }
+        }
     }
+
+  private def withRatesSorted(
+      beforeTopics: Vector[TopicSummary],
+      topics: Vector[TopicSummary],
+      seconds: Double
+  ): Vector[TopicSummary] = {
+    val beforeLen = beforeTopics.length
+    val currentLen = topics.length
+    val out = Vector.newBuilder[TopicSummary]
+    out.sizeHint(currentLen)
+
+    @tailrec
+    def lastDuplicate(index: Int, name: String): Int =
+      if index + 1 < beforeLen && beforeTopics(index + 1).name.value == name then
+        lastDuplicate(index + 1, name)
+      else index
+
+    @tailrec
+    def loop(curIdx: Int, prevIdx: Int): Vector[TopicSummary] =
+      if curIdx >= currentLen then out.result()
+      else {
+        val row = topics(curIdx)
+        val curName = row.name.value
+        if prevIdx >= beforeLen then {
+          val _ = out.addOne(applyRate(row, None))
+          loop(curIdx + 1, prevIdx)
+        } else {
+          val cmp = beforeTopics(prevIdx).name.value.compareTo(curName)
+          if cmp < 0 then loop(curIdx, prevIdx + 1)
+          else if cmp > 0 then {
+            val _ = out.addOne(applyRate(row, None))
+            loop(curIdx + 1, prevIdx)
+          } else {
+            val matchedIdx = lastDuplicate(prevIdx, curName)
+            val nextRate = computeRate(beforeTopics(matchedIdx), row, seconds)
+            val _ = out.addOne(applyRate(row, nextRate))
+            loop(curIdx + 1, matchedIdx)
+          }
+        }
+      }
+
+    loop(0, 0)
+  }
+
+  private def computeRate(earlier: TopicSummary, current: TopicSummary, seconds: Double): Option[Double] =
+    if earlier.partitionCount != current.partitionCount then None
+    else
+      earlier.endOffsetTotal match {
+        case Some(before) =>
+          current.endOffsetTotal match {
+            case Some(after) if after >= before => Some((after - before).toDouble / seconds)
+            case _ => None
+          }
+        case None => None
+      }
+
+  private def applyRate(row: TopicSummary, nextRate: Option[Double]): TopicSummary =
+    if row.produceRate == nextRate then row else row.copy(produceRate = nextRate)
 
   /** An empty snapshot, for a cluster whose first scrape has not produced anything yet. */
   def empty(scrapedAt: Instant): TopicSnapshot = of(Vector.empty, scrapedAt)

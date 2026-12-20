@@ -1,5 +1,8 @@
 package kui.config
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
+
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 
@@ -136,5 +139,62 @@ final class SecretRefSuite extends KuiSuite {
         )
       )
     )
+  }
+
+  test("fromFileRejectsEmptyPathDirectoryDeviceAndOversizedFilesWhileAllowingSymlinks") {
+    // Empty file: reference must fail cleanly rather than opening the working directory.
+    List(SecretRef.parse("file:"), SecretRef.parse("file:   "), SecretRef.FromFile("  ")).foreach { ref =>
+      assertEquals(
+        SecretRef.resolve[IO](ref, Map.empty).unsafeRunSync(),
+        Left("references a file with an empty path")
+      )
+    }
+
+    // Directories are rejected without reading.
+    val dir = Files.createTempDirectory("kui-secretref-dir")
+    dir.toFile.deleteOnExit()
+    SecretRef.resolve[IO](SecretRef.FromFile(dir.toString), Map.empty).unsafeRunSync() match {
+      case Left(reason) =>
+        assert(reason.contains(dir.toString), reason)
+        assert(reason.contains("not a regular file"), reason)
+      case Right(_) => fail("directory must not resolve as a file secret")
+    }
+
+    // Non-regular device nodes (e.g. /dev/zero) must fail immediately rather than hanging/exhausting memory.
+    val devZero = Path.of("/dev/zero")
+    if Files.exists(devZero) then
+      SecretRef.resolve[IO](SecretRef.FromFile(devZero.toString), Map.empty).unsafeRunSync() match {
+        case Left(reason) =>
+          assert(reason.contains("not a regular file"), reason)
+        case Right(_) => fail("/dev/zero must not resolve as a file secret")
+      }
+
+    // Symlink to a regular file (Kubernetes Secret mount pattern) resolves normally.
+    val backing = Files.createTempFile("kui-secretref-target", ".txt")
+    backing.toFile.deleteOnExit()
+    val _ = Files.writeString(backing, s"  $canary\n", StandardCharsets.UTF_8)
+    val link = dir.resolve("mounted-secret")
+    link.toFile.deleteOnExit()
+    val _ = Files.createSymbolicLink(link, backing)
+    assertEquals(
+      SecretRef.resolve[IO](SecretRef.FromFile(link.toString), Map.empty).unsafeRunSync(),
+      Right(Secret(canary))
+    )
+
+    // Oversized regular file is rejected cleanly without echoing any file contents.
+    val oversized = Files.createTempFile("kui-secretref-oversized", ".txt")
+    oversized.toFile.deleteOnExit()
+    val payload = new Array[Byte](SecretRef.MaxFileBytes + 1)
+    java.util.Arrays.fill(payload, 'A'.toByte)
+    val prefix = canary.getBytes(StandardCharsets.UTF_8)
+    System.arraycopy(prefix, 0, payload, 0, prefix.length)
+    val _ = Files.write(oversized, payload)
+    SecretRef.resolve[IO](SecretRef.FromFile(oversized.toString), Map.empty).unsafeRunSync() match {
+      case Left(reason) =>
+        assert(reason.contains(oversized.toString), reason)
+        assert(reason.contains(SecretRef.MaxFileBytes.toString), reason)
+        assert(!reason.contains(canary), s"oversized error leaked secret contents: $reason")
+      case Right(_) => fail("oversized secret file must be rejected")
+    }
   }
 }

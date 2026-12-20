@@ -6,6 +6,7 @@ import scala.concurrent.duration.DurationInt
 
 import cats.Functor
 import cats.effect.IO
+import cats.effect.kernel.{Async, Ref, Sync}
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
 import fs2.Stream
@@ -496,5 +497,79 @@ final class TrackUseCaseSuite extends KuiIOSuite {
         assertEquals(hits(events).size, 10)
       }
     }
+  }
+
+  test("makeAsync offloads regex matching via Async.interruptible and keeps non-regex operators pure") {
+    val baseAsync = Async[IO]
+    for {
+      interruptibleCalls <- Ref.of[IO, Int](0)
+      observingAsync = new Async[IO] {
+        override def suspend[A](hint: Sync.Type)(thunk: => A): IO[A] =
+          hint match {
+            case Sync.Type.InterruptibleOnce | Sync.Type.InterruptibleMany =>
+              interruptibleCalls.update(_ + 1) >> baseAsync.suspend(hint)(thunk)
+            case _ => baseAsync.suspend(hint)(thunk)
+          }
+        def monotonic = baseAsync.monotonic
+        def realTime = baseAsync.realTime
+        def sleep(time: scala.concurrent.duration.FiniteDuration) = baseAsync.sleep(time)
+        def evalOn[A](fa: IO[A], ec: scala.concurrent.ExecutionContext) = baseAsync.evalOn(fa, ec)
+        def executionContext = baseAsync.executionContext
+        def cont[K, R](body: cats.effect.kernel.Cont[IO, K, R]) = baseAsync.cont(body)
+        def ref[A](a: A) = baseAsync.ref(a)
+        def deferred[A] = baseAsync.deferred[A]
+        def start[A](fa: IO[A]) = baseAsync.start(fa)
+        override def never[A] = baseAsync.never[A]
+        def cede = baseAsync.cede
+        def forceR[A, B](fa: IO[A])(fb: IO[B]) = baseAsync.forceR(fa)(fb)
+        def uncancelable[A](body: cats.effect.kernel.Poll[IO] => IO[A]) = baseAsync.uncancelable(body)
+        def canceled = baseAsync.canceled
+        def onCancel[A](fa: IO[A], fin: IO[Unit]) = baseAsync.onCancel(fa, fin)
+        def pure[A](x: A) = baseAsync.pure(x)
+        def flatMap[A, B](fa: IO[A])(f: A => IO[B]) = baseAsync.flatMap(fa)(f)
+        def tailRecM[A, B](a: A)(f: A => IO[Either[A, B]]) = baseAsync.tailRecM(a)(f)
+        def raiseError[A](e: Throwable) = baseAsync.raiseError(e)
+        def handleErrorWith[A](fa: IO[A])(f: Throwable => IO[A]) = baseAsync.handleErrorWith(fa)(f)
+      }
+      logs = Map(orders -> List(record(0L, "order-1"), record(1L, "order-2"), record(2L, "other")))
+      track = TrackUseCase.makeAsync[IO](clusters, serdes, sourceOf(logs), RecordMasking.none[IO])(using
+        observingAsync
+      )
+      containsEvents <- track.track(queryOver(List(orders), "order-"), budget).compile.toList
+      afterContains <- interruptibleCalls.get
+      regexEvents <- track
+        .track(queryOver(List(orders), "order-\\d+", operator = MatchOperator.Regex), budget)
+        .compile
+        .toList
+      afterRegex <- interruptibleCalls.get
+    } yield {
+      assertEquals(hits(containsEvents).size, 2)
+      assertEquals(afterContains, 0, "non-regex operators must not dispatch to the blocking pool")
+      assertEquals(hits(regexEvents).size, 2)
+      assertEquals(afterRegex, 3, "every regex record check must run via Async.interruptible")
+    }
+  }
+
+  test("makeAsync aborts catastrophic regex backtracking promptly on cancellation without starving compute") {
+    val logs = Map(orders -> List.tabulate(50)(idx => record(idx.toLong, "a" * 40 + "!")))
+    val track = TrackUseCase.makeAsync[IO](clusters, serdes, sourceOf(logs), RecordMasking.none[IO])
+
+    for {
+      started <- IO.monotonic
+      fiber <- track
+        .track(
+          queryOver(List(orders), "(a+)+$", operator = MatchOperator.Regex),
+          PollBudget.unsafe(1000, 1L << 20, 30.seconds)
+        )
+        .compile
+        .drain
+        .start
+      _ <- IO.sleep(15.millis)
+      _ <- fiber.cancel
+      finished <- IO.monotonic
+    } yield assert(
+      finished - started < 2.seconds,
+      s"cancelling regex track took too long: ${finished - started}"
+    )
   }
 }

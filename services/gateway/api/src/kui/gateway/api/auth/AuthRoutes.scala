@@ -441,15 +441,8 @@ object AuthRoutes {
       correlationId <- correlationOf[F](req)
       now <- Clock[F].realTimeInstant
     } yield (
-      ErrorEnvelope(
-        code = SessionMiddleware.AuthRateLimitedCode,
-        message = message,
-        details = Nil,
-        correlationId = correlationId.value,
-        timestamp = now,
-        retryable = true
-      ),
-      StatusCode.TooManyRequests,
+      ErrorInterceptor.envelope(ErrorCode.AuthRateLimited, message, Nil, correlationId, now),
+      StatusCode(ErrorCode.AuthRateLimited.httpStatus),
       retryAfter
     ).asLeft[A]
 

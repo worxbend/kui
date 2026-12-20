@@ -194,13 +194,20 @@ object ConsumerRoutes {
       // permission, so the rows and their subscriptions are both narrowed to the groups the caller may see.
       forTopic
         .forTopic(cluster, topic)
-        .map(_.map { view =>
-          ConsumerMapping.topicConsumers(
-            view.copy(
-              groups = view.groups.filter(row => visible(row.groupId.value)),
-              subscriptions = view.subscriptions.filter((group, _) => visible(group.value))
-            )
-          )
+        .map(_.flatMap { view =>
+          view.freshness match {
+            case SnapshotFreshness.Unavailable(reason) =>
+              Left(reason)
+            case SnapshotFreshness.Fresh(_) | SnapshotFreshness.Stale(_, _) =>
+              Right(
+                ConsumerMapping.topicConsumers(
+                  view.copy(
+                    groups = view.groups.filter(row => visible(row.groupId.value)),
+                    subscriptions = view.subscriptions.filter((group, _) => visible(group.value))
+                  )
+                )
+              )
+          }
         })
     }
 

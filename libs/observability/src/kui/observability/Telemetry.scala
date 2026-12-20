@@ -5,6 +5,8 @@ import scala.jdk.CollectionConverters.*
 import cats.Applicative
 import cats.effect.LiftIO
 import cats.effect.kernel.{Async, Resource}
+import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.OtelJava
 import org.typelevel.otel4s.trace.{Tracer, TracerProvider}
@@ -53,10 +55,47 @@ object Telemetry {
       serviceName: String,
       config: TelemetryConfig
   ): Resource[F, Telemetry[F]] =
+    resourceWithFallback(serviceName, config, _ => Async[F].unit)
+
+  /** Starts OpenTelemetry for `serviceName`, logging a sanitized warning and falling back to [[noop]] if SDK
+    * initialization fails.
+    *
+    * Only the static exception class name (never `Throwable.getMessage`, which may embed URLs or credentials)
+    * is written to the warning log, and any logger failure is absorbed so telemetry never blocks startup.
+    */
+  def resource[F[_]: {Async, LiftIO}](
+      serviceName: String,
+      config: TelemetryConfig,
+      logger: StructuredLogger[F]
+  ): Resource[F, Telemetry[F]] =
+    resourceWithFallback(
+      serviceName,
+      config,
+      error => {
+        val reason =
+          Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("TelemetryInitError")
+        Async[F]
+          .defer(
+            logger.warn(
+              Map(
+                ContextKeys.ServiceName -> serviceName,
+                "error.type" -> reason
+              )
+            )(s"OpenTelemetry initialization failed ($reason); falling back to noop telemetry")
+          )
+          .handleError(_ => ())
+      }
+    )
+
+  private def resourceWithFallback[F[_]: {Async, LiftIO}](
+      serviceName: String,
+      config: TelemetryConfig,
+      onInitFailure: Throwable => F[Unit]
+  ): Resource[F, Telemetry[F]] =
     OtelJava
       .autoConfigured[F](_.addPropertiesCustomizer(_ => properties(serviceName, config).asJava))
       .map(fromOtelJava[F])
-      .handleErrorWith((_: Throwable) => Resource.pure[F, Telemetry[F]](noop[F]))
+      .handleErrorWith(error => Resource.eval(onInitFailure(error)).as(noop[F]))
 
   /** Records nothing. Used in tests, and as the fallback when the SDK cannot be configured. */
   def noop[F[_]: Applicative]: Telemetry[F] =
@@ -74,6 +113,17 @@ object Telemetry {
   private def fromOtelJava[F[_]](otel: OtelJava[F]): Telemetry[F] =
     fromProviders(otel.tracerProvider, otel.meterProvider)
 
+  private val TracesExporterProp: String = "otel.traces.exporter"
+  private val MetricsExporterProp: String = "otel.metrics.exporter"
+  private val LogsExporterProp: String = "otel.logs.exporter"
+  private val OtlpEndpointProp: String = "otel.exporter.otlp.endpoint"
+  private val PrometheusPortProp: String = "otel.exporter.prometheus.port"
+  private val ServiceNameProp: String = "otel.service.name"
+  private val ExporterNone: String = "none"
+  private val ExporterOtlp: String = "otlp"
+  private val ExporterPrometheus: String = "prometheus"
+  private val ExporterOtlpAndPrometheus: String = s"$ExporterOtlp,$ExporterPrometheus"
+
   /** Translates `TelemetryConfig` into the properties the OpenTelemetry autoconfigure module reads.
     *
     * `addPropertiesCustomizer` is applied after the environment and the system properties, so these win. That
@@ -85,33 +135,33 @@ object Telemetry {
     val exporters = (config.otlpEndpoint, config.prometheusPort) match {
       case (Some(endpoint), Some(port)) =>
         Map(
-          "otel.traces.exporter" -> "otlp",
+          TracesExporterProp -> ExporterOtlp,
           // Both: traces go to the collector, metrics are also scrapable locally.
-          "otel.metrics.exporter" -> "otlp,prometheus",
-          "otel.exporter.otlp.endpoint" -> endpoint.value,
-          "otel.exporter.prometheus.port" -> port.value.toString
+          MetricsExporterProp -> ExporterOtlpAndPrometheus,
+          OtlpEndpointProp -> endpoint.value,
+          PrometheusPortProp -> port.value.toString
         )
       case (Some(endpoint), None) =>
         Map(
-          "otel.traces.exporter" -> "otlp",
-          "otel.metrics.exporter" -> "otlp",
-          "otel.exporter.otlp.endpoint" -> endpoint.value
+          TracesExporterProp -> ExporterOtlp,
+          MetricsExporterProp -> ExporterOtlp,
+          OtlpEndpointProp -> endpoint.value
         )
       case (None, Some(port)) =>
         Map(
-          "otel.traces.exporter" -> "none",
-          "otel.metrics.exporter" -> "prometheus",
-          "otel.exporter.prometheus.port" -> port.value.toString
+          TracesExporterProp -> ExporterNone,
+          MetricsExporterProp -> ExporterPrometheus,
+          PrometheusPortProp -> port.value.toString
         )
       case (None, None) =>
-        Map("otel.traces.exporter" -> "none", "otel.metrics.exporter" -> "none")
+        Map(TracesExporterProp -> ExporterNone, MetricsExporterProp -> ExporterNone)
     }
 
     exporters ++ Map(
-      "otel.service.name" -> serviceName,
+      ServiceNameProp -> serviceName,
       // Logs go through Logback, not through the OpenTelemetry log pipeline (ADR-008). Exporting
       // them twice would double every line and double the bill.
-      "otel.logs.exporter" -> "none"
+      LogsExporterProp -> ExporterNone
     )
   }
 }

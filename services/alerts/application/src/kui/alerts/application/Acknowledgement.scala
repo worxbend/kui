@@ -6,7 +6,7 @@ import cats.Applicative
 
 import kui.kernel.ClusterId
 import kui.security.Principal
-import kui.security.audit.MutationOutcome
+import kui.security.audit.{AuditSink, MutationKind, MutationOutcome, MutationRecord}
 
 /** One acknowledgement, attempted or made.
   *
@@ -41,16 +41,27 @@ final case class AcknowledgementRecord(
     resource: String,
     outcome: MutationOutcome,
     detail: Map[String, String]
-)
+) {
+
+  /** Projects this record onto KUI's shared [[MutationRecord]] using [[MutationKind.AcknowledgeAlert]]. */
+  def toMutationRecord: MutationRecord =
+    MutationRecord(
+      at = at,
+      principal = principal,
+      cluster = cluster,
+      kind = MutationKind.AcknowledgeAlert,
+      resource = resource,
+      before = None,
+      after = None,
+      outcome = outcome,
+      detail = detail
+    )
+}
 
 object AcknowledgementRecord {
 
-  /** The operation name, which is the string the audit line carries and the string the endpoint declares.
-    *
-    * It is spelled the way a `MutationKind.operation` is spelled — dotted, lower case, most general segment
-    * first — so that the day it becomes one, nothing that reads the trail has to change.
-    */
-  val Operation: String = "alerts.event.acknowledge"
+  /** The operation name, which is the string the audit line carries and the string the endpoint declares. */
+  val Operation: String = MutationKind.AcknowledgeAlert.operation
 
   given CanEqual[AcknowledgementRecord, AcknowledgementRecord] = CanEqual.derived
 }
@@ -67,6 +78,11 @@ trait AcknowledgementSink[F[_]] {
 }
 
 object AcknowledgementSink {
+
+  /** Adapts KUI's shared [[AuditSink]] into an [[AcknowledgementSink]]. */
+  def fromAuditSink[F[_]](sink: AuditSink[F]): AcknowledgementSink[F] = new AcknowledgementSink[F] {
+    def record(entry: AcknowledgementRecord): F[Unit] = sink.record(entry.toMutationRecord)
+  }
 
   /** For tests and for a deployment that has deliberately turned auditing off. Never the default. */
   def noop[F[_]: Applicative]: AcknowledgementSink[F] = new AcknowledgementSink[F] {

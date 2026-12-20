@@ -291,7 +291,7 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
     //
     // A delay on the admin port makes the losing order the *only* order, so this test failed every run
     // before `ClusterRig.settled` was taught to wait for the probe and re-read the topology after it.
-    ClusterRig
+    val scenario = ClusterRig
       .resource(List(prod), delay = 20.millis, setup = _.set(_.copy(logDirs = Right(everyBroker))))
       .evalTap(ClusterRig.settled)
       .use { built =>
@@ -305,6 +305,8 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
           s"the settled rig must already hold the snapshot's directories (admin calls: $calls)"
         )
       }
+
+    TestControl.executeEmbed(scenario)
   }
 
   test("logDirsFailsWhenTheLiveCallFailsAndTheSnapshotHasNothing") {

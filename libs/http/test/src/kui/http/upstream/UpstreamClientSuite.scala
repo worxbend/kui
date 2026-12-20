@@ -461,6 +461,15 @@ final class UpstreamClientSuite extends CatsEffectSuite {
       Some(InfrastructureError.Timeout("schema-registry (bulkhead full)", 0))
     )
 
+    assertEquals(
+      errorFor(Left(HttpTls.CapacityExceeded())),
+      Some(InfrastructureError.Timeout("schema-registry (transport queue full)", 0))
+    )
+    assertEquals(
+      errorFor(Left(new SttpClientException.ReadException(req, HttpTls.CapacityExceeded()))),
+      Some(InfrastructureError.Timeout("schema-registry (transport queue full)", 0))
+    )
+
     val since = java.time.Instant.parse("2026-09-03T10:11:12Z")
     assertEquals(
       errorFor(Left(CircuitOpenException("schema-registry", since))),
@@ -913,5 +922,122 @@ final class UpstreamClientSuite extends CatsEffectSuite {
     TestControl.executeEmbed(program).map { uris =>
       assertEquals(uris, List("http://registry-a:8081/api/subjects/a%2Fb/versions/"))
     }
+  }
+
+  test(
+    "HttpTls.CapacityExceeded and TransportClosed (direct or sttp-wrapped) do not retry, fail over, or trip the circuit breaker"
+  ) {
+    val configured = UpstreamFixture
+      .config(
+        "schema-registry",
+        NonEmptyList.of(
+          UpstreamFixture.url("http://registry-a:8081"),
+          UpstreamFixture.url("http://registry-b:8081")
+        )
+      )
+      .copy(
+        failureThreshold = PositiveInt.unsafe(2),
+        maxRetries = 3,
+        retryBase = 1.second
+      )
+
+    val req = request(Method.GET)
+    val wrappedConnectCapacity = {
+      val ex = new java.net.ConnectException("transport pool saturated")
+      val _ = ex.initCause(HttpTls.CapacityExceeded())
+      ex
+    }
+    val wrappedConnectClosed = {
+      val ex = new java.net.ConnectException("transport closed")
+      val _ = ex.initCause(HttpTls.TransportClosed())
+      ex
+    }
+
+    val cases: List[(String, Throwable, Boolean)] = List(
+      ("direct CapacityExceeded", HttpTls.CapacityExceeded(), true),
+      (
+        "sttp ReadException(CapacityExceeded)",
+        new SttpClientException.ReadException(req, HttpTls.CapacityExceeded()),
+        true
+      ),
+      ("ConnectException(CapacityExceeded)", wrappedConnectCapacity, true),
+      ("direct TransportClosed", HttpTls.TransportClosed(), false),
+      (
+        "sttp ReadException(TransportClosed)",
+        new SttpClientException.ReadException(req, HttpTls.TransportClosed()),
+        false
+      ),
+      ("ConnectException(TransportClosed)", wrappedConnectClosed, false)
+    )
+
+    cases.traverse_ { case (label, failure, expectQueueTimeout) =>
+      val program = for {
+        calls <- Ref.of[IO, Int](0)
+        hosts <- Ref.of[IO, List[String]](Nil)
+        backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { sent =>
+          val host = sent.uri.host.getOrElse("")
+          calls.update(_ + 1) *> hosts.update(_ :+ host) *> IO.raiseError[Response[StubBody]](failure)
+        }
+        observed <- UpstreamFixture.client(configured, backend).use { client =>
+          for {
+            // Send 4 consecutive calls (> failureThreshold = 2) and measure virtual time.
+            timedOutcomes <- request(Method.GET).send(client.backend).attempt.timed.replicateA(4)
+            attempts <- calls.get
+            contacted <- hosts.get
+            state <- client.currentState
+          } yield (timedOutcomes, attempts, contacted, state)
+        }
+      } yield observed
+
+      TestControl.executeEmbed(program).map { case (timedOutcomes, attempts, contacted, state) =>
+        assertEquals(attempts, 4, s"$label retried or failed over (expected 1 attempt per call)")
+        assertEquals(contacted, List.fill(4)("registry-a"), s"$label failed over to secondary host")
+        assertEquals(
+          timedOutcomes.map(_._1),
+          List.fill(4)(0.millis),
+          s"$label waited on retry backoff"
+        )
+        assertEquals(state, CircuitState.Closed, s"$label must not open the circuit breaker")
+
+        timedOutcomes.map(_._2).foreach {
+          case Left(UpstreamFailure(error: InfrastructureError.Timeout)) if expectQueueTimeout =>
+            assertEquals(error.operation, "schema-registry (transport queue full)", clue = label)
+            assertEquals(error.afterMs, 0L, clue = label)
+          case Left(UpstreamFailure(error: InfrastructureError.Unreachable)) if !expectQueueTimeout =>
+            assertEquals(error.upstream, "schema-registry", clue = label)
+          case other =>
+            fail(s"$label produced unexpected outcome: $other")
+        }
+      }
+    }
+  }
+
+  test("sanitizeUpstreamMessage strips control chars, preserves UTF-16 surrogates, and bounds length") {
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("   \t\r\n  "), None)
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("\u0000\u001b\u007f\u0085\u2028\u2029"), None)
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("  clean error  "), Some("clean error"))
+    assertEquals(
+      UpstreamClient.sanitizeUpstreamMessage("bad\r\nline\u001b[31m\u2028next\u2029end"),
+      Some("bad  line [31m next end")
+    )
+
+    val exact = "a" * UpstreamClient.DefaultMaxUpstreamMessageLength
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage(exact), Some(exact))
+
+    val over = "a" * (UpstreamClient.DefaultMaxUpstreamMessageLength + 50)
+    val truncated = UpstreamClient.sanitizeUpstreamMessage(over)
+    assertEquals(truncated.map(_.length), Some(UpstreamClient.DefaultMaxUpstreamMessageLength))
+    assert(truncated.exists(_.endsWith("...")))
+
+    // High surrogate positioned right at the raw cut boundary (maxLength - 3 - 1) must not be split.
+    val emoji = "\ud83d\ude00" // 2 UTF-16 code units
+    val withSurrogateAtCut =
+      ("x" * 6) + emoji + "tail" // length 12; maxLength=10 -> rawLimit=7 hits high surrogate
+    val safeCut = UpstreamClient.sanitizeUpstreamMessage(withSurrogateAtCut, maxLength = 10)
+    assertEquals(safeCut, Some("xxxxxx..."))
+    assert(!safeCut.exists(s => s.exists(Character.isHighSurrogate)))
+
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("abc", maxLength = 0), None)
+    assertEquals(UpstreamClient.sanitizeUpstreamMessage("abcdef", maxLength = 3), Some("abc"))
   }
 }

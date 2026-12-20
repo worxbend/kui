@@ -166,7 +166,7 @@
  * same wire, which is the pair of half-contracts this file exists to avoid.
  */
 import type { ApiResult } from "@kui/api";
-import { decodeSection, isTransportFailure, userMessage } from "@kui/api";
+import { decodeSection, isTransportFailure, SseEventNames, userMessage } from "@kui/api";
 import { createEffect, createRoot, createSignal, type Accessor } from "solid-js";
 
 import { apiFailure, type Fetched } from "../fetched.js";
@@ -182,13 +182,10 @@ import {
 /**
  * The event name the change stream publishes under.
  *
- * `AlertChangeDto.EventName` on the server. A literal rather than a member of `@kui/api`'s
- * `SseEventNames`, because that file is generated from the Scala vocabulary and compared byte for
- * byte by `./mill frontend.apiConstants --check`, so it will carry this name when the generator is
- * next run and not before. It is an option as well, so the shell can override it without this file
- * moving.
+ * Derived from `@kui/api`'s generated `SseEventNames.Alerts` (backed by `SseEventName.Alerts` and
+ * `AlertChangeDto.EventName` on the server). Still overridable via `AlertsOptions.eventName`.
  */
-export const ALERTS_EVENT_NAME = "alerts";
+export const ALERTS_EVENT_NAME = SseEventNames.Alerts;
 
 /**
  * The key the feed's section hangs off in the read's body.

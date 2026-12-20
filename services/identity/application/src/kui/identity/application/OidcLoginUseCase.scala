@@ -116,30 +116,40 @@ final class OidcLoginUseCase[F[_]: Sync](
                 .as(OidcLoginUseCase.Refusal.asLeft[Principal])
 
           case Some(waiting) =>
-            Sync[F].uncancelable { poll =>
-              poll(provider.complete(code, waiting)).flatMap {
-                case Left(error) =>
-                  AuthAuditing
-                    .recordBestEffort(
-                      audit,
-                      AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
-                    )
-                    .as(error.asLeft[Principal])
-                case Right(identity) =>
-                  val principal = principalFor(identity)
-                  AuthAuditing
-                    .recordBestEffort(
-                      audit,
-                      AuthenticationRecord.succeeded(
-                        now,
-                        AuthenticationEvent.OidcCallback,
-                        principal,
-                        Map("roles" -> principal.roles.size.toString)
-                      )
-                    )
-                    .as(principal.asRight[KuiError])
+            if code.trim.isEmpty then
+              Sync[F].uncancelable { _ =>
+                AuthAuditing
+                  .recordBestEffort(
+                    audit,
+                    AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
+                  )
+                  .as(OidcLoginUseCase.Refusal.asLeft[Principal])
               }
-            }
+            else
+              Sync[F].uncancelable { poll =>
+                poll(provider.complete(code, waiting)).flatMap {
+                  case Left(error) =>
+                    AuthAuditing
+                      .recordBestEffort(
+                        audit,
+                        AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
+                      )
+                      .as(error.asLeft[Principal])
+                  case Right(identity) =>
+                    val principal = principalFor(identity)
+                    AuthAuditing
+                      .recordBestEffort(
+                        audit,
+                        AuthenticationRecord.succeeded(
+                          now,
+                          AuthenticationEvent.OidcCallback,
+                          principal,
+                          Map("roles" -> principal.roles.size.toString)
+                        )
+                      )
+                      .as(principal.asRight[KuiError])
+                }
+              }
         }
       } yield result
 

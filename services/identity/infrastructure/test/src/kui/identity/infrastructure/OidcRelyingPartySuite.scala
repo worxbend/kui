@@ -1671,4 +1671,127 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       }
     }
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // RFC 6749 §5.2 token-exchange error classification and Accept: application/json header
+  // -----------------------------------------------------------------------------------------------
+
+  test(
+    "token endpoint error responses classify invalid_grant, invalid_client, 401, and 5xx without echoing bodies"
+  ) {
+    val matrix: List[(String, StatusCode, String, kui.kernel.error.KuiError, Boolean)] = List(
+      (
+        "400 invalid_grant -> 401 Unauthenticated (non-infrastructure, non-retryable)",
+        StatusCode.BadRequest,
+        """{"error":"invalid_grant","error_description":"code expired s3cret-canary"}""",
+        OidcRelyingParty.Invalid,
+        false
+      ),
+      (
+        "400 invalid_request -> 401 Unauthenticated (non-infrastructure, non-retryable)",
+        StatusCode.BadRequest,
+        """{"error":"invalid_request","error_description":"malformed callback s3cret-canary"}""",
+        OidcRelyingParty.Invalid,
+        false
+      ),
+      (
+        "400 invalid_client -> UpstreamAuth",
+        StatusCode.BadRequest,
+        """{"error":"invalid_client","error_description":"bad client secret s3cret-canary"}""",
+        InfrastructureError.AuthFailed(config.label),
+        true
+      ),
+      (
+        "400 unauthorized_client -> UpstreamAuth",
+        StatusCode.BadRequest,
+        """{"error":"unauthorized_client","error_description":"client disabled s3cret-canary"}""",
+        InfrastructureError.AuthFailed(config.label),
+        true
+      ),
+      (
+        "401 Unauthorized JSON -> UpstreamAuth",
+        StatusCode.Unauthorized,
+        """{"error":"invalid_client","error_description":"basic auth failed s3cret-canary"}""",
+        InfrastructureError.AuthFailed(config.label),
+        true
+      ),
+      (
+        "401 Unauthorized non-JSON -> UpstreamAuth",
+        StatusCode.Unauthorized,
+        "Unauthorized s3cret-canary",
+        InfrastructureError.AuthFailed(config.label),
+        true
+      ),
+      (
+        "400 unknown OAuth error -> Upstream(400)",
+        StatusCode.BadRequest,
+        """{"error":"unsupported_grant_type","error_description":"s3cret-canary"}""",
+        InfrastructureError.Upstream(config.label, 400),
+        true
+      ),
+      (
+        "400 non-JSON body -> Upstream(400)",
+        StatusCode.BadRequest,
+        "bad request s3cret-canary",
+        InfrastructureError.Upstream(config.label, 400),
+        true
+      ),
+      (
+        "500 Internal Server Error -> Upstream(500)",
+        StatusCode.InternalServerError,
+        """{"error":"server_error","error_description":"stacktrace s3cret-canary"}""",
+        InfrastructureError.Upstream(config.label, 500),
+        true
+      ),
+      (
+        "503 Service Unavailable -> Upstream(503)",
+        StatusCode.ServiceUnavailable,
+        "unavailable s3cret-canary",
+        InfrastructureError.Upstream(config.label, 503),
+        true
+      )
+    )
+
+    matrix.traverse_ { (label, status, errorBody, expected, expectedInfra) =>
+      val backend = BackendStub[IO](summon)
+        .whenRequestMatches(_.uri.toString.contains("openid-configuration"))
+        .thenRespondAdjust(discovery)
+        .whenRequestMatches(_.uri.toString.endsWith("/token"))
+        .thenRespondAdjust(errorBody, status)
+
+      party(backend).use(_.complete("the-code", pending)).map { result =>
+        assertEquals(result, Left(expected), clue = label)
+        val err = result.left.toOption.getOrElse(fail(s"expected Left for $label"))
+        assertEquals(kui.kernel.error.KuiError.isInfrastructure(err.code), expectedInfra, clue = label)
+        assert(!err.message.contains("s3cret-canary"), s"$label leaked provider error body: ${err.message}")
+        assert(!err.message.contains("invalid_grant"), s"$label leaked error code: ${err.message}")
+        assert(!err.message.contains("invalid_client"), s"$label leaked error code: ${err.message}")
+      }
+    }
+  }
+
+  test("discovery, token exchange, and JWKS outbound requests send Accept: application/json") {
+    for {
+      seen <- IO.ref(List.empty[(String, Option[String])])
+      backend = BackendStub[IO](summon).whenAnyRequest.thenRespondF { request =>
+        val uri = request.uri.toString
+        val body =
+          if uri.contains("openid-configuration") then discovery
+          else if uri.endsWith("/token") then s"""{"access_token":"opaque","id_token":"${idToken()}"}"""
+          else jwks
+        seen
+          .update(_ :+ (uri -> request.header("Accept")))
+          .as(ResponseStub.adjust(body): sttp.client4.Response[StubBody])
+      }
+      outcome <- party(backend).use(_.complete("the-code", pending))
+      recorded <- seen.get
+    } yield {
+      assertEquals(outcome.map(_.name.value), Right("ada@example.com"))
+      assertEquals(recorded.size, 3)
+      assertEquals(
+        recorded.map(_._2),
+        List(Some("application/json"), Some("application/json"), Some("application/json"))
+      )
+    }
+  }
 }

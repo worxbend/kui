@@ -568,17 +568,50 @@ final class StreamProxySuite extends CatsEffectSuite {
     }
   }
 
-  test("a relay renders an upstream's typed pre-stream refusal as itself and anything else as unreachable") {
+  test(
+    "a relay preserves TypedStreamRejection, UpstreamFailure, and timeout causes before falling back to unreachable"
+  ) {
     // `StreamRelay.terminalErrorOf` is the switch every relay (message, alerts, ksql) goes through.
     val refusal = kui.kernel.error.ApplicationError.Invalid(
       "only a push query can be streamed",
       List(kui.kernel.error.FieldError.of("statement", "a push query (EMIT CHANGES)"))
     )
+    val customRejection = new RuntimeException("custom typed rejection")
+      with kui.gateway.application.client.TypedStreamRejection {
+      val error: kui.kernel.error.KuiError =
+        kui.kernel.error.ApplicationError
+          .NotFound("topic", "missing", kui.kernel.error.ErrorCode.TopicNotFound)
+    }
+    val circuitOpen = kui.kernel.error.InfrastructureError.CircuitOpen("ksql", Instant.EPOCH)
+    val upstreamTimeout = kui.kernel.error.InfrastructureError.Timeout("ksql", 2500L)
 
     assertEquals(
       StreamRelay
         .terminalErrorOf(Some(kui.gateway.api.client.SttpServiceClient.UpstreamRejection(refusal)), "ksql"),
       refusal
+    )
+    assertEquals(
+      StreamRelay.terminalErrorOf(Some(customRejection), "ksql"),
+      customRejection.error
+    )
+    assertEquals(
+      StreamRelay.terminalErrorOf(Some(kui.http.upstream.UpstreamFailure(circuitOpen)), "ksql"),
+      circuitOpen
+    )
+    assertEquals(
+      StreamRelay.terminalErrorOf(Some(kui.http.upstream.UpstreamFailure(upstreamTimeout)), "ksql"),
+      upstreamTimeout
+    )
+    assertEquals(
+      StreamRelay.terminalErrorOf(Some(new java.util.concurrent.TimeoutException("read timed out")), "ksql"),
+      kui.kernel.error.InfrastructureError.Timeout("ksql", 0L)
+    )
+    assertEquals(
+      StreamRelay.terminalErrorOf(
+        Some(new RuntimeException("wrapped", new java.util.concurrent.TimeoutException("inner"))),
+        "ksql"
+      ),
+      kui.kernel.error.InfrastructureError.Timeout("ksql", 0L)
     )
     List(Some(new java.io.IOException("connection reset")), None).foreach { other =>
       StreamRelay.terminalErrorOf(other, "ksql") match {

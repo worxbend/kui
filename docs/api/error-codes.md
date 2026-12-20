@@ -8,6 +8,7 @@ one is a breaking change. `Retryable` means the same request, unchanged, could s
 
 | Code | HTTP | Retryable | Area | Meaning |
 | --- | --- | --- | --- | --- |
+| `KUI-AUTH-RATE-LIMITED` | 429 | yes | AUTH | Too many authentication or session requests; wait for Retry-After before trying again. |
 | `KUI-CLUSTER-NOT-FOUND` | 404 | no | CLUSTER | No cluster with this id is configured in KUI. |
 | `KUI-CONFIG-VERSION-CONFLICT` | 409 | no | CONFIG | The configuration changed since it was read; re-read it and apply the change again. |
 | `KUI-CONNECT-REBALANCING` | 409 | yes | CONNECT | The Kafka Connect cluster is rebalancing and cannot answer yet; retry shortly. |

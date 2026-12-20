@@ -17,6 +17,8 @@
 export const CsrfHeaderName = "X-Csrf-Token" as const;
 
 export const ErrorCodes = {
+  /** HTTP 429, retryable. Too many authentication or session requests; wait for Retry-After before trying again. */
+  AuthRateLimited: "KUI-AUTH-RATE-LIMITED",
   /** HTTP 404. No cluster with this id is configured in KUI. */
   ClusterNotFound: "KUI-CLUSTER-NOT-FOUND",
   /** HTTP 409. The configuration changed since it was read; re-read it and apply the change again. */
@@ -175,6 +177,9 @@ export const SseEventNames = {
   Heartbeat: "heartbeat",
   Capabilities: "capabilities",
   Row: "row",
+  Alerts: "alerts",
+  Message: "message",
+  Consumed: "consumed",
 } as const;
 
 /** The names every stream shares, which a caller must not list among its own data events. */

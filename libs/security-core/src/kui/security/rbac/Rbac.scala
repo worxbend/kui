@@ -97,6 +97,21 @@ object ResourceAccess {
     )
   }
 
+  /** Parses a canonical `"<connect>/<connector>"` connector resource name into `(connect, connector)`.
+    *
+    * Requires a single non-edge `/` with both halves non-blank. Returns `None` for any other shape so callers
+    * across RBAC and endpoint authorization share one fail-closed contract.
+    */
+  def parseConnectorName(raw: String): Option[(String, String)] = {
+    val slash = raw.indexOf('/')
+    if slash <= 0 || slash >= raw.length - 1 || raw.indexOf('/', slash + 1) >= 0 then None
+    else {
+      val connect = raw.substring(0, slash)
+      val connector = raw.substring(slash + 1)
+      Option.when(connect.trim.nonEmpty && connector.trim.nonEmpty)((connect, connector))
+    }
+  }
+
   given CanEqual[ResourceAccess, ResourceAccess] = CanEqual.derived
 }
 
@@ -446,15 +461,8 @@ object Rbac {
     connectorPatterns.exists(_.matches(name)) ||
       parentConnectName(name).exists(connect => connectPatterns.exists(_.matches(connect)))
 
-  private def parentConnectName(name: String): Option[String] = {
-    val slash = name.indexOf('/')
-    if slash <= 0 || slash >= name.length - 1 || name.indexOf('/', slash + 1) >= 0 then None
-    else {
-      val connect = name.substring(0, slash)
-      val connector = name.substring(slash + 1)
-      Option.when(connect.trim.nonEmpty && connector.trim.nonEmpty)(connect)
-    }
-  }
+  private def parentConnectName(name: String): Option[String] =
+    ResourceAccess.parseConnectorName(name).map(_._1)
 
   private def effectivePermissionsFor(
       policy: RbacPolicy,

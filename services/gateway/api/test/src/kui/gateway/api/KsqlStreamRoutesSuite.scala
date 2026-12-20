@@ -14,17 +14,18 @@ import sttp.client4.*
 import sttp.tapir.{Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
+import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
 import kui.gateway.application.client.{CallContext, ServiceClient}
 import kui.http.sse.{Sse, SseEvent}
 import kui.http.upstream.CircuitEvent
-import kui.kernel.error.{ApplicationError, FieldError, KuiError}
-import kui.kernel.{ClusterId, ServiceId}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
+import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
 import kui.ksql.contract.KsqlStreamEndpoint
 import kui.ksql.contract.dto.QueryRowDto
-import kui.security.SignedPrincipal
-import kui.security.rbac.{Action, ClusterFlags, DefaultRole, RbacPolicy, Resource as RbacResource}
+import kui.security.rbac.{Action, ClusterFlags, DefaultRole, RbacPolicy, Resource as RbacResource, Role}
+import kui.security.{Principal, PrincipalKind, SignedPrincipal}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The push-query relay's gateway-specific promises, exercised through a real listener.
@@ -389,4 +390,63 @@ final class KsqlStreamRoutesSuite extends CatsEffectSuite {
       Nil,
       Some(DefaultRole(List(RbacPolicy.permission(RbacResource.Ksql, None, Set(Action.KsqlExecute)))))
     )
+
+  test("under basePath = /api/v1 a dev-only principal cannot open a prod ksql stream") {
+    val devRole = RoleName.unsafe("dev-ksql")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = devRole,
+          clusters = Set(ClusterId.unsafe("dev")),
+          subjects = Nil,
+          permissions = List(RbacPolicy.permission(RbacResource.Ksql, None, Set(Action.KsqlExecute)))
+        )
+      ),
+      defaultRole = None
+    )
+    val devPrincipal = Principal(UserName.unsafe("dev-user"), Set(devRole), PrincipalKind.Session)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      built <- client(Stream.emit(row("1", "ok")).covary[IO] ++ Stream.never[IO])
+      upstream = built._1
+      opened = built._2
+      rbac = new PolicyRbacPreCheck[IO](policy, _ => IO.pure(ClusterFlags.Writable), logger)
+      outcome <- GatewayTestServer
+        .resource(basePath = "/api/v1", extraRoutes = KsqlStreamRoutes[IO](upstream, rbac))
+        .use { server =>
+          for {
+            now <- IO.realTimeInstant
+            session <- server.sessions.create(devPrincipal, now)
+            cookie = s"${SessionMiddleware.CookieName}=${session.id.value}"
+            prodUri = server
+              .at("/api/v1/api/v1/clusters/prod/ksql/stream")
+              .addParam(KsqlStreamEndpoint.StatementParam, statement)
+            prodRefused <- basicRequest
+              .get(prodUri)
+              .header("Cookie", cookie)
+              .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+              .send(server.backend)
+              .flatMap(response =>
+                response.body
+                  .interruptAfter(BodyWindow)
+                  .compile
+                  .to(Array)
+                  .map(bytes => response.code.code -> new String(bytes, StandardCharsets.UTF_8))
+              )
+            callsAfterProd <- opened.get
+          } yield (prodRefused, callsAfterProd)
+        }
+    } yield {
+      val ((prodStatus, prodBody), callsAfterProd) = outcome
+      assertEquals(prodStatus, 403, prodBody)
+      val envelope = decode[ErrorEnvelope](prodBody).fold(error => fail(error.getMessage), identity)
+      assertEquals(envelope.code, ErrorCode.Forbidden.wire)
+      assertEquals(
+        callsAfterProd,
+        Nil,
+        "dev-only principal opened a prod ksql stream under basePath = /api/v1"
+      )
+    }
+  }
 }

@@ -3,6 +3,7 @@ package kui.http.principal
 import java.nio.charset.StandardCharsets
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.{Failure, Success, Try}
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Resource, Temporal}
@@ -11,7 +12,7 @@ import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.config.PrincipalKeyConfig
-import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey}
+import kui.security.{JwsPrincipalCodec, PrincipalCodec, SigningKey, SigningKeyError}
 
 /** Deciding what a KUI service process will believe about who is calling it.
   *
@@ -63,16 +64,8 @@ object ProcessPrincipalCodec {
     * Like the refusal for a weak key, it names the key and not the setting: the gateway, whose own setting
     * this is, adds `kui.gateway.principalKeys:` in front of every refusal from [[make]].
     */
-  def duplicateKeyIdsRefusal(kids: NonEmptyList[String]): String = {
-    val named = kids.toList.map(kid => s"'$kid'").mkString(", ")
-    val subject =
-      if kids.tail.isEmpty then s"principal key id $named is configured more than once"
-      else s"principal key ids $named are each configured more than once"
-
-    s"$subject. Every key needs an id of its own: a token names its key only by id, so two secrets under " +
-      "one id let the gateway sign with one while a service verifies with the other, and every internal " +
-      "call is refused from the instant the gateway switches between them."
-  }
+  def duplicateKeyIdsRefusal(kids: NonEmptyList[String]): String =
+    SigningKeyError.DuplicateKeyIds(kids).message
 
   /** Builds the codec, or says in one sentence why the process must not start.
     *
@@ -94,16 +87,9 @@ object ProcessPrincipalCodec {
     NonEmptyList.fromList(keys) match {
       case Some(configured) =>
         val signingKeys = configured.map(signingKey)
-
-        NonEmptyList
-          .fromList(JwsPrincipalCodec.duplicateKeyIds(signingKeys))
-          .map(duplicateKeyIdsRefusal)
-          .toLeft(signingKeys)
-          .flatMap(
-            JwsPrincipalCodec
-              .make[F](_, Issuer)
-              .bimap(weak => weak.message, codec => Resource.pure[F, PrincipalCodec[F]](codec))
-          )
+        JwsPrincipalCodec
+          .makeValidated[F](signingKeys, Issuer)
+          .bimap(_.message, codec => Resource.pure[F, PrincipalCodec[F]](codec))
 
       case None if allowsUnsigned(env) =>
         Right(unsigned[F](logger))
@@ -120,11 +106,20 @@ object ProcessPrincipalCodec {
     * than a minute into it — the log line has to be there when someone reads the first screen of output, not
     * only when they leave the process running.
     */
-  def unsigned[F[_]: Temporal](logger: StructuredLogger[F]): Resource[F, PrincipalCodec[F]] =
+  def unsigned[F[_]: Temporal](logger: StructuredLogger[F]): Resource[F, PrincipalCodec[F]] = {
+    val warnOnce: F[Unit] =
+      Temporal[F].unit.flatMap { _ =>
+        Try(logger.warn(UnsignedWarning)) match {
+          case Success(effect) => effect.handleError(_ => ())
+          case Failure(_) => Temporal[F].unit
+        }
+      }
+
     Resource
-      .eval(logger.warn(UnsignedWarning))
-      .flatMap(_ => (Temporal[F].sleep(WarningInterval) *> logger.warn(UnsignedWarning)).foreverM.background)
+      .eval(warnOnce)
+      .flatMap(_ => (Temporal[F].sleep(WarningInterval) *> warnOnce).foreverM.background)
       .as(PrincipalCodec.unsigned[F])
+  }
 
   /** A configured key, in the form the JWS codec wants.
     *

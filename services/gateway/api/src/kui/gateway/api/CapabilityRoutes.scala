@@ -20,7 +20,7 @@ import kui.gateway.contract.{CapabilityEndpoints, GatewayEndpoints}
 import kui.http.ErrorInterceptor
 import kui.http.sse.{Sse, SseConfig, SseEvent}
 import kui.kernel.ServiceId
-import kui.kernel.error.{ApplicationError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.observability.{Correlation, Telemetry}
 import kui.security.Principal
 import kui.security.rbac.{AccessRequest, ClusterFlags, Rbac, RbacPolicy}
@@ -186,22 +186,38 @@ object CapabilityRoutes {
   // Without this, a failure raised after the response headers are already on the wire reaches
   // the browser as a truncated body: `EventSource` reconnects, re-runs the same failing
   // subscription and loops, with nothing on screen or in the client's hands to say why. ADR-035
-  // requires exactly one terminal `done` or `error` event, and this is the `error` half. The
-  // logging form, under the stream's own name, so the correlation id the event carries leads to
-  // the one log entry holding the cause; the cause itself never reaches the wire (ADR-034).
+  // requires exactly one terminal `done` or `error` event, and this is the `error` half.
+  // Expected backpressure (`SubscriberLimitExceeded`, already logged at WARN by the registry)
+  // is mapped to a retryable `KUI-UPSTREAM-UNAVAILABLE` error event without emitting a duplicate
+  // ERROR log; all other unexpected failures delegate to `Sse.withErrorEvent` so the correlation
+  // id leads to the one ERROR log entry holding the cause while keeping the cause off the wire
+  // (ADR-034).
   private def guardedEvents[F[_]: Async](
       registry: CapabilityRegistry[F],
       rbac: RbacPolicy,
       principal: Principal,
       correlationId: kui.kernel.CorrelationId,
       logger: StructuredLogger[F]
-  ): Stream[F, SseEvent] =
-    Sse.withErrorEvent(
-      snapshotThenChanges(registry, visible(rbac, principal)),
-      correlationId,
-      logger,
-      EventName
-    )
+  ): Stream[F, SseEvent] = {
+    val events = snapshotThenChanges(registry, visible(rbac, principal)).handleErrorWith {
+      case _: CapabilityRegistry.SubscriberLimitExceeded =>
+        Stream.eval(Clock[F].realTimeInstant).map { now =>
+          SseEvent.error(
+            ErrorInterceptor.envelope(
+              ErrorCode.UpstreamUnavailable,
+              "capability stream subscriber limit reached; retry shortly",
+              Nil,
+              correlationId,
+              now
+            )
+          )
+        }
+      case other =>
+        Stream.raiseError[F](other)
+    }
+
+    Sse.withErrorEvent(events, correlationId, logger, EventName)
+  }
 
   /** `POST /capabilities/{service}/probe`: the "Retry now" button.
     *

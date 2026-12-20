@@ -294,6 +294,54 @@ final class FieldCryptoSuite extends KuiSuite {
     )
   }
 
+  test("encryptPayloadRejectsPreExistingCipherMarkers") {
+    val encrypted = crypto.encryptPayload(recordKey, payloadWith("hunter2", "trustme")).unsafeRunSync()
+
+    // Pure $enc payload (e.g. replayed ciphertext) must be rejected before writing.
+    crypto.encryptPayload(recordKey, encrypted).attempt.unsafeRunSync() match {
+      case Left(failure: StoreFailure) =>
+        failure.error match {
+          case StoreError.MalformedRecord(key, reason) =>
+            assertEquals(key, recordKey.render)
+            assert(reason.contains("security.password"), reason)
+            assert(reason.contains("security.truststorePassword"), reason)
+            assert(!reason.contains("hunter2"), reason)
+            assert(!reason.contains("trustme"), reason)
+          case other => fail(s"expected MalformedRecord, got $other")
+        }
+      case other => fail(s"expected StoreFailure(MalformedRecord), got $other")
+    }
+
+    // Mixed payload carrying both a $secret marker and a pre-existing $enc marker must also be rejected.
+    val mixed = encrypted.hcursor
+      .downField("security")
+      .downField("password")
+      .set(marker("fresh-secret-canary"))
+      .top
+      .getOrElse(fail("could not replace password with plaintext marker"))
+
+    crypto.encryptPayload(recordKey, mixed).attempt.unsafeRunSync() match {
+      case Left(failure: StoreFailure) =>
+        failure.error match {
+          case StoreError.MalformedRecord(key, reason) =>
+            assertEquals(key, recordKey.render)
+            assert(reason.contains("security.truststorePassword"), reason)
+            assert(!reason.contains("fresh-secret-canary"), reason)
+          case other => fail(s"expected MalformedRecord, got $other")
+        }
+      case other => fail(s"expected StoreFailure(MalformedRecord) for mixed payload, got $other")
+    }
+
+    // Non-marker objects containing `$enc` alongside sibling keys remain accepted even when another field
+    // holds a genuine `$secret` marker.
+    val withSiblingEnc = Json.obj(
+      "password" -> marker("real-secret"),
+      "metadata" -> Json.obj(SecretJson.CipherField -> Json.fromString("literal"), "sibling" -> Json.True)
+    )
+    val reEncrypted = crypto.encryptPayload(recordKey, withSiblingEnc).unsafeRunSync()
+    assertEquals(crypto.decryptPayload(recordKey, reEncrypted).unsafeRunSync(), Right(withSiblingEnc))
+  }
+
   test("decryptPayloadRejectsPreExistingPlaintextSecretDowngrade") {
     val downgraded = payloadWith("attacker-password", "attacker-truststore")
     crypto.decryptPayload(recordKey, downgraded).unsafeRunSync() match {

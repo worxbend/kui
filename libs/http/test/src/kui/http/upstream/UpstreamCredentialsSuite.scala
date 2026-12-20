@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{Executors, TimeoutException}
 
 import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Fiber, Outcome, Resource, Unique}
@@ -15,6 +16,9 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import io.opentelemetry.api.common.AttributeKey
+import org.typelevel.otel4s.oteljava.testkit.metrics.MetricsTestkit
+import org.typelevel.otel4s.trace.TracerProvider
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -25,7 +29,7 @@ import sttp.model.StatusCode
 import kui.config.{SafeUrl, UpstreamAuthConfig, UrlPolicy}
 import kui.kernel.error.{ErrorCode, InfrastructureError}
 import kui.kernel.{Secret, ServiceId}
-import kui.observability.Telemetry
+import kui.observability.{MetricNames, Telemetry, UpstreamOutcome}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -959,6 +963,77 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
         fromUpstreamDeadline.left.toOption,
         Some(UpstreamCredentials.Failure.TimedOut(settings.requestTimeout))
       )
+    }
+  }
+
+  test(
+    "consecutive hangs through resilientResource record Timeout, open the circuit breaker, and fail fast"
+  ) {
+    val settings = UpstreamCredentials.Settings(requestTimeout = 2.seconds)
+    val outcomeKey = AttributeKey.stringKey(MetricNames.Attr.Outcome)
+
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(TracerProvider.noop[IO], testkit.meterProvider)
+      for {
+        calls <- Ref.of[IO, Int](0)
+        logger <- FakeStructuredLogger[IO]
+        hanging: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespondF(_ => calls.update(_ + 1) *> IO.never)
+        observed <- UpstreamCredentials
+          .resilientOAuthWithClient[IO](
+            oauth = oauthConfig,
+            upstreamName = "oauth-hang-test",
+            transport = Resource.pure(hanging),
+            telemetry = telemetry,
+            serviceName = ServiceId.unsafe("schema"),
+            logger = logger,
+            settings = settings,
+            policy = UrlPolicy.Strict,
+            maxRetries = 0
+          )
+          .use { case (credential, upstream) =>
+            for {
+              // Default UpstreamConfig failureThreshold is 5. Five consecutive hangs must record
+              // Timeout (never Canceled) and open the breaker.
+              timedOut <- credential.authenticate(request).timed.replicateA(5)
+              stateAfterFive <- upstream.currentState
+              callsBeforeOpen <- calls.get
+              // Once open, subsequent calls must fail fast (0ms) without touching the transport.
+              fastFail <- credential.authenticate(request).timed
+              callsAfterOpen <- calls.get
+            } yield (timedOut, stateAfterFive, callsBeforeOpen, fastFail, callsAfterOpen)
+          }
+        metrics <- testkit.collectMetrics
+      } yield (observed, metrics)
+    }
+
+    TestControl.executeEmbed(program).map {
+      case (
+            (timedOut, stateAfterFive, callsBeforeOpen, (fastElapsed, fastResult), callsAfterOpen),
+            metrics
+          ) =>
+        assertEquals(
+          timedOut.map(_._1),
+          List.fill(5)(settings.requestTimeout)
+        )
+        assertEquals(
+          timedOut.map(_._2.left.toOption),
+          List.fill(5)(Some(UpstreamCredentials.Failure.TimedOut(settings.requestTimeout)))
+        )
+        assertEquals(stateAfterFive, CircuitState.Open)
+        assertEquals(callsBeforeOpen, 5)
+        assertEquals(fastElapsed, 0.millis, "open circuit must fail fast without waiting for timeout")
+        assertEquals(fastResult.left.toOption, Some(UpstreamCredentials.Failure.Transport))
+        assertEquals(callsAfterOpen, 5, "open circuit must not invoke underlying token transport")
+
+        val outcomes = metrics
+          .filter(_.getName == MetricNames.UpstreamDuration)
+          .flatMap(_.getHistogramData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(outcomeKey) -> point.getCount)
+          .toMap
+        assertEquals(outcomes.get(UpstreamOutcome.Timeout.wire), Some(5L), outcomes.toString)
+        assertEquals(outcomes.get(UpstreamOutcome.CircuitOpen.wire), Some(1L), outcomes.toString)
+        assertEquals(outcomes.get(UpstreamOutcome.Canceled.wire), None, outcomes.toString)
     }
   }
 

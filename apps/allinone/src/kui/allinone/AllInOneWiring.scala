@@ -4,7 +4,7 @@ import java.time.Instant
 
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
-import cats.{FlatMap, Functor, Parallel}
+import cats.{FlatMap, Functor, Monad, Parallel}
 import fs2.io.file.Files
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
@@ -49,6 +49,7 @@ import kui.observability.Telemetry
 import kui.schema.api.SchemaApi
 import kui.schema.app.SchemaWiring
 import kui.security.PrincipalCodec
+import kui.security.masking.MaskingRule
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
 import kui.topic.api.TopicApi
 import kui.topic.app.TopicWiring
@@ -153,6 +154,7 @@ object AllInOneWiring {
   ): Resource[F, GatewayServer[F]] =
     for {
       _ <- Resource.eval(warnAboutIgnoredKeys[F](logger, config))
+      _ <- Resource.eval(warnAboutRiskyMaskingPatterns[F](logger, config))
       principals <- Resource.eval(inProcessPrincipals[F](logger))
       policy <- resolveUrlPolicy[F](urlPolicy)
       // The cluster service's own configuration, taken from the same loaded file this process read.
@@ -524,19 +526,19 @@ object AllInOneWiring {
     * absent from `profiles` (unknown or deleted at runtime) resolves to [[ClusterFlags.Writable]] so the
     * gateway does not mask a downstream 404 `KUI-CLUSTER-NOT-FOUND` with a stale startup 403 `KUI-FORBIDDEN`.
     */
-  private[allinone] def liveClusterFlags[F[_]: FlatMap](
+  private[allinone] def liveClusterFlags[F[_]: Monad](
       startupClusters: List[ClusterConfig],
       profiles: ClusterProfiles[F]
   ): ClusterId => F[ClusterFlags] = {
     val fallback = startupClusters.map(cluster => cluster.id -> ClusterFlags(cluster.readOnly)).toMap
     cluster =>
-      profiles.health.flatMap { health =>
-        profiles.get(cluster).map {
-          case Some(profile) => ClusterFlags(profile.readOnly)
-          case None =>
+      profiles.get(cluster).flatMap {
+        case Some(profile) => ClusterFlags(profile.readOnly).pure[F]
+        case None =>
+          profiles.health.map { health =>
             if health.lastSuccessAt.isDefined then ClusterFlags.Writable
             else fallback.getOrElse(cluster, ClusterFlags.Writable)
-        }
+          }
       }
   }
 
@@ -582,6 +584,23 @@ object AllInOneWiring {
     logger.warn(IgnoredPrincipalKeys).whenA(config.hasIgnoredPrincipalKeys) *>
       logger.warn(IgnoredServiceUrls).whenA(config.hasIgnoredServiceUrls) *>
       logger.warn(IgnoredClusterProfiles).whenA(config.hasIgnoredClusterProfiles)
+
+  /** Emits startup diagnostic warnings for any ReDoS-prone masking regex configured on any cluster.
+    *
+    * RBAC pattern warnings are emitted by [[GatewayWiring.over]] so they are logged once in both distributed
+    * and all-in-one deployments.
+    */
+  def warnAboutRiskyMaskingPatterns[F[_]: cats.Applicative](
+      logger: StructuredLogger[F],
+      config: AllInOneConfig
+  ): F[Unit] =
+    config.clusters
+      .flatMap(cluster =>
+        MaskingRule
+          .patternWarnings(cluster.masking.rules)
+          .map(warning => s"cluster '${cluster.id.value}' $warning")
+      )
+      .traverse_(logger.warn(_))
 
   /** The one INFO line this process writes as it starts.
     *

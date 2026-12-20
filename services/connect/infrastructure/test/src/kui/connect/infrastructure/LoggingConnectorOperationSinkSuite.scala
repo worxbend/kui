@@ -210,4 +210,30 @@ final class LoggingConnectorOperationSinkSuite extends KuiIOSuite {
       )
     }
   }
+
+  test("fromAuditSink maps every ConnectorOperation to its MutationKind and isolates synchronous throws") {
+    import cats.effect.Ref
+    import kui.security.audit.{AuditSink, MutationKind, MutationRecord}
+
+    val throwingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = throw new RuntimeException("sync sink blowup")
+    }
+
+    for {
+      recorded <- Ref.of[IO, List[MutationRecord]](Nil)
+      capturing = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = recorded.update(_ :+ entry)
+      }
+      sink = LoggingConnectorOperationSink.fromAuditSink[IO](capturing)
+      _ <- ConnectorOperation.values.toList.traverse(op => sink.record(record.copy(operation = op)))
+      _ <- LoggingConnectorOperationSink.fromAuditSink[IO](throwingSink).record(record)
+      entries <- recorded.get
+    } yield {
+      assertEquals(
+        entries.map(_.kind),
+        List(MutationKind.PauseConnector, MutationKind.ResumeConnector, MutationKind.RestartConnector)
+      )
+      assertEquals(entries.map(_.resource).distinct, List("payments/elastic-sink"))
+    }
+  }
 }

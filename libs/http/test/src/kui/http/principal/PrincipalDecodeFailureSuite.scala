@@ -7,6 +7,7 @@ import cats.syntax.all.*
 import io.circe.parser.parse
 import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.KuiTestFailingCounter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -20,7 +21,7 @@ import kui.kernel.error.KuiError
 import kui.kernel.{RoleName, ServiceId, UserName}
 import kui.observability.{ContextKeys, Correlation, MetricNames, Telemetry}
 import kui.security.*
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** Which decode failure `PrincipalInterceptor` converts into a 401, asserted in the module that owns it,
   * including end-to-end verification alongside [[ErrorInterceptor]].
@@ -359,6 +360,94 @@ final class PrincipalDecodeFailureSuite extends CatsEffectSuite {
           .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
           .toMap
         assertEquals(counts, Map("missing" -> 1L, "malformed" -> 1L))
+      }
+    }
+  }
+
+  test(
+    "PrincipalInterceptor still returns uniform 401 KUI-UNAUTHENTICATED when counter or logger fails or throws"
+  ) {
+    val failingLogger = new FailingStructuredLogger[IO](new IllegalStateException("logger down"))
+    val raisingCounter = KuiTestFailingCounter(IO.raiseError(new IllegalStateException("counter raised")))
+    val throwingCounter = KuiTestFailingCounter(throw new IllegalStateException("counter threw"))
+
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("test")
+        workingCounter <- PrincipalVerification.rejectionCounter[IO](meter)
+        workingLogger <- FakeStructuredLogger[IO]
+
+        // Case 1: failing logger, working counter -> 401 envelope AND counter still incremented.
+        secured1 = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, workingCounter, failingLogger)
+        backend1 = TapirStubInterpreter(
+          PrincipalInterceptor.interceptor[IO](failingLogger, workingCounter) ::
+            ErrorInterceptor.interceptors[IO](failingLogger),
+          BackendStub[IO](summon)
+        ).whenServerEndpointRunLogic(
+          secured1(securedEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO])
+        ).backend()
+        resp1 <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .header(Correlation.HeaderName, "corr-bad-logger")
+          .response(asStringAlways)
+          .send(backend1)
+
+        // Case 2: raising counter, working logger -> 401 envelope AND warning still logged.
+        secured2 = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, raisingCounter, workingLogger)
+        backend2 = TapirStubInterpreter(
+          PrincipalInterceptor.interceptor[IO](workingLogger, raisingCounter) ::
+            ErrorInterceptor.interceptors[IO](workingLogger),
+          BackendStub[IO](summon)
+        ).whenServerEndpointRunLogic(
+          secured2(securedEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO])
+        ).backend()
+        resp2 <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .header(Correlation.HeaderName, "corr-bad-counter")
+          .response(asStringAlways)
+          .send(backend2)
+
+        // Case 3: both throwing counter and failing logger -> still uniform 401 envelope.
+        secured3 = new SecuredRoutes[IO](
+          PrincipalCodec.inProcess[IO],
+          Service,
+          throwingCounter,
+          failingLogger
+        )
+        backend3 = TapirStubInterpreter(
+          PrincipalInterceptor.interceptor[IO](failingLogger, throwingCounter) ::
+            ErrorInterceptor.interceptors[IO](failingLogger),
+          BackendStub[IO](summon)
+        ).whenServerEndpointRunLogic(
+          secured3(securedEndpoint)(_ => _ => "ok".asRight[KuiError].pure[IO])
+        ).backend()
+        resp3 <- basicRequest
+          .get(uri"http://topic/internal/v1/topics")
+          .header(Correlation.HeaderName, "corr-both-bad")
+          .response(asStringAlways)
+          .send(backend3)
+
+        metrics <- testkit.collectMetrics
+        logs <- workingLogger.entries
+      } yield {
+        List(resp1 -> "corr-bad-logger", resp2 -> "corr-bad-counter", resp3 -> "corr-both-bad").foreach {
+          case (resp, expectedCorr) =>
+            assertEquals(resp.code.code, 401)
+            assertEquals(resp.header(Correlation.HeaderName), Some(expectedCorr))
+            val env = parse(resp.body).flatMap(_.as[ErrorEnvelope]).fold(f => fail(f.toString), identity)
+            assertEquals(env.code, "KUI-UNAUTHENTICATED")
+            assertEquals(env.message, "Unauthenticated")
+            assertEquals(env.correlationId, expectedCorr)
+        }
+
+        val reasonKey = AttributeKey.stringKey(MetricNames.Attr.Reason)
+        val counts = metrics
+          .filter(_.getName == MetricNames.PrincipalRejected)
+          .flatMap(_.getLongSumData.getPoints.asScala.toList)
+          .map(point => point.getAttributes.get(reasonKey) -> point.getValue)
+          .toMap
+        assertEquals(counts, Map("missing" -> 1L))
+        assertEquals(logs.count(_.level == "warn"), 1, logs.toString)
       }
     }
   }

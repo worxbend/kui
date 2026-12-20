@@ -42,7 +42,18 @@ object EndpointDecision {
       cluster: Option[ClusterId],
       requestSegments: List[String]
   ): Either[String, Decision] =
-    EndpointAuthorization.resolveForDecision(endpoint, cluster, requestSegments).map { resolved =>
+    decide(policy, principal, flags, EndpointAuthorization.compile(endpoint), cluster, requestSegments)
+
+  /** Precompiled overload of [[decide]] avoiding per-request Tapir `EndpointInput` AST traversal. */
+  def decide(
+      policy: RbacPolicy,
+      principal: Principal,
+      flags: ClusterFlags,
+      compiled: EndpointAuthorization.Compiled,
+      cluster: Option[ClusterId],
+      requestSegments: List[String]
+  ): Either[String, Decision] =
+    EndpointAuthorization.resolveForDecision(compiled, cluster, requestSegments).map { resolved =>
       Rbac.decide(policy, principal, effectiveFlags(resolved.declared, flags), resolved.request)
     }
 
@@ -63,8 +74,28 @@ object EndpointDecision {
       requestSegments: List[String],
       bodyResources: Map[String, List[String]]
   ): Either[String, Decision] =
+    decideWithBody(
+      policy,
+      principal,
+      flags,
+      EndpointAuthorization.compile(endpoint),
+      cluster,
+      requestSegments,
+      bodyResources
+    )
+
+  /** Precompiled overload of [[decideWithBody]] avoiding per-request Tapir `EndpointInput` AST traversal. */
+  def decideWithBody(
+      policy: RbacPolicy,
+      principal: Principal,
+      flags: ClusterFlags,
+      compiled: EndpointAuthorization.Compiled,
+      cluster: Option[ClusterId],
+      requestSegments: List[String],
+      bodyResources: Map[String, List[String]]
+  ): Either[String, Decision] =
     EndpointAuthorization
-      .resolveForDecisionWithBody(endpoint, cluster, requestSegments, bodyResources)
+      .resolveForDecisionWithBody(compiled, cluster, requestSegments, bodyResources)
       .map { resolved =>
         Rbac.decide(policy, principal, effectiveFlags(resolved.declared, flags), resolved.request)
       }

@@ -7,10 +7,10 @@ import cats.effect.{Async, Resource}
 import fs2.io.file.Files
 import fs2.kafka.*
 
-import kui.config.{StoreConfig, StoreKafkaConfig}
+import kui.config.{ConfigLayers, StoreConfig, StoreKafkaConfig}
 import kui.kafka.auth.{ClientPurpose, ConnectionProperties}
 import kui.kernel.ClusterId
-import kui.kernel.cluster.{AdminTuning, ClientProperties, ClusterConnection}
+import kui.kernel.cluster.{AdminTuning, ClusterConnection}
 
 /** The store's own Kafka clients: an admin client, a consumer and a producer, built from `kui.store.kafka.*`.
   *
@@ -31,12 +31,12 @@ object StoreClients {
     */
   val StoreClusterId: ClusterId = ClusterId.unsafe("kui-store")
 
-  private def connection(config: StoreKafkaConfig): ClusterConnection =
+  private[config] def connection(config: StoreKafkaConfig): ClusterConnection =
     ClusterConnection(
       id = StoreClusterId,
       bootstrapServers = config.bootstrapServers,
       security = config.security,
-      overrides = ClientProperties.fromRaw(config.properties),
+      overrides = ConfigLayers.classifyClientProperties(config.properties),
       admin = AdminTuning.default
     )
 

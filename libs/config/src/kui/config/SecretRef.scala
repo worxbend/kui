@@ -57,6 +57,11 @@ object SecretRef {
   private val EnvPrefix: String = "env:"
   private val FilePrefix: String = "file:"
 
+  /** Upper bound on bytes read from a `file:` secret reference (4 MiB). Prevents a misconfigured reference to
+    * an oversized file from exhausting heap memory at startup.
+    */
+  val MaxFileBytes: Int = 4 * 1024 * 1024
+
   /** Reads the `env:` / `file:` prefixes; anything else is the secret itself. */
   def parse(raw: String): SecretRef =
     if raw.startsWith(EnvPrefix) then FromEnv(raw.drop(EnvPrefix.length).trim)
@@ -87,14 +92,34 @@ object SecretRef {
         )
 
       case FromFile(path) =>
-        Sync[F]
-          .blocking(new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8))
-          .attempt
-          .map {
-            case Right(contents) => nonEmpty(contents.trim, s"file $path")
-            case Left(_) => Left(s"references file $path, which could not be read")
-          }
+        val trimmed = path.trim
+        if trimmed.isEmpty then Sync[F].pure(Left("references a file with an empty path"))
+        else
+          Sync[F]
+            .blocking(readRegularFile(trimmed))
+            .attempt
+            .map {
+              case Right(result) => result
+              case Left(_) => Left(s"references file $trimmed, which could not be read")
+            }
     }
+
+  private def readRegularFile(path: String): Either[String, Secret[String]] = {
+    val target = Paths.get(path)
+    if !Files.exists(target) then Left(s"references file $path, which could not be read")
+    else if !Files.isRegularFile(target) then Left(s"references file $path, which is not a regular file")
+    else if Files.size(target) > MaxFileBytes.toLong then
+      Left(s"references file $path, which exceeds the $MaxFileBytes byte limit")
+    else {
+      val in = Files.newInputStream(target)
+      try {
+        val bytes = in.readNBytes(MaxFileBytes + 1)
+        if bytes.length > MaxFileBytes then
+          Left(s"references file $path, which exceeds the $MaxFileBytes byte limit")
+        else nonEmpty(new String(bytes, StandardCharsets.UTF_8).trim, s"file $path")
+      } finally in.close()
+    }
+  }
 
   private def nonEmpty(value: String, what: String): Either[String, Secret[String]] =
     if value.nonEmpty then Right(Secret(value)) else Left(s"resolves to an empty value from $what")

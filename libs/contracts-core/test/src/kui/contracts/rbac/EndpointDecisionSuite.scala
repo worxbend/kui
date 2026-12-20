@@ -1483,4 +1483,154 @@ final class EndpointDecisionSuite extends FunSuite {
         .isLeft
     )
   }
+
+  test("NameSource.PathParam rejects blank captures and attaches parent Connect fallback for connectors") {
+    val topicEndpoint = readTopic
+    val wildcardTopic = policyGranting(".*", Action.TopicView)
+
+    List(" ", "\t", "   ").foreach { blank =>
+      val outcome = EndpointDecision.decide(
+        wildcardTopic,
+        principal("reader"),
+        ClusterFlags.Writable,
+        topicEndpoint,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "topics", blank)
+      )
+      assert(outcome.isLeft, s"expected blank PathParam '$blank' to fail closed, got $outcome")
+    }
+
+    val connectorParamEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "connectors" / path[String]("name"))
+        .name("connector.byFullName")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "connector.byFullName",
+            ResourceRequirement.named(Resource.Connector, "name", Action.ConnectorOperate)
+          )
+        )
+
+    val validSegments = List("api", "v1", "clusters", "local", "connectors", "payments/orders-sink")
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments", Action.ConnectOperate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        connectorParamEndpoint,
+        Some(cluster),
+        validSegments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments/orders-sink", Action.ConnectorOperate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        connectorParamEndpoint,
+        Some(cluster),
+        validSegments
+      ),
+      Right(Decision.Allowed)
+    )
+
+    List("orders-sink", "/orders-sink", "payments/", " /sink", "payments/ ", "payments/a/b").foreach { bad =>
+      val outcome = EndpointDecision.decide(
+        policyGranting("payments", Action.ConnectOperate),
+        principal("reader"),
+        ClusterFlags.Writable,
+        connectorParamEndpoint,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "connectors", bad)
+      )
+      assert(outcome.isLeft, s"expected malformed PathParam connector '$bad' to fail closed, got $outcome")
+    }
+  }
+
+  test("NameSource.ConnectorPath rejects blank connect or connector path captures") {
+    val wildcardConnect = policyGranting(".*", Action.ConnectOperate)
+    List(
+      List("api", "v1", "clusters", "local", "connect", "   ", "connectors", "orders-sink", "restart"),
+      List("api", "v1", "clusters", "local", "connect", "payments", "connectors", "  \t ", "restart")
+    ).foreach { segments =>
+      val outcome = EndpointDecision.decide(
+        wildcardConnect,
+        principal("reader"),
+        ClusterFlags.Writable,
+        operateConnector,
+        Some(cluster),
+        segments
+      )
+      assert(outcome.isLeft, s"expected blank ConnectorPath capture to fail closed, got $outcome")
+    }
+  }
+
+  test(
+    "EndpointAuthorization.Compiled matches AnyEndpoint behavior across pathValue, decide, and decideWithBody"
+  ) {
+    val compiledRead = EndpointAuthorization.compile(readTopic)
+    val compiledCreate = EndpointAuthorization.compile(createTopic)
+    val compiledUndeclared = EndpointAuthorization.compile(undeclared)
+
+    assertEquals(compiledRead.pathLength, EndpointAuthorization.pathLength(readTopic))
+    assertEquals(compiledRead.pathParameters, EndpointAuthorization.pathParameters(readTopic))
+    assert(compiledRead.hasParameter("clusterId"))
+    assert(compiledRead.hasParameter("topicName"))
+    assert(!compiledRead.hasParameter("missing"))
+    assert(compiledRead.hasFixedPrefix(List("internal", "v1", "clusters")))
+    assert(!compiledRead.hasFixedPrefix(List("api", "v1", "clusters")))
+    assertEquals(compiledRead.parameterAt(3), Some("clusterId"))
+    assertEquals(compiledRead.parameterAt(5), Some("topicName"))
+    assertEquals(compiledRead.parameterAt(0), None)
+    assertEquals(
+      compiledRead.renderPath(name => if name.contains("clusterId") then "local" else "_"),
+      Some("/internal/v1/clusters/local/topics/_")
+    )
+
+    val topicSegs = List("kui", "api", "v1", "clusters", "local", "topics", "payments.orders")
+    assertEquals(compiledRead.pathValue("topicName", topicSegs), Some("payments.orders"))
+    assertEquals(compiledRead.pathValue("clusterId", topicSegs), Some("local"))
+    assertEquals(compiledRead.pathValue("topicName", List("api", "v1", "topics", "payments.orders")), None)
+
+    val policy = policyGranting("payments\\..*", Action.TopicView, Action.TopicCreate)
+    assertEquals(
+      EndpointDecision
+        .decide(policy, principal("reader"), ClusterFlags.Writable, compiledRead, Some(cluster), topicSegs),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      compiledRead.accessRequest(Some(cluster), topicSegs),
+      EndpointAuthorization.accessRequest(readTopic, Some(cluster), topicSegs)
+    )
+
+    val createSegs = List("internal", "v1", "clusters", "local", "topics")
+    assertEquals(
+      EndpointDecision.decideWithBody(
+        policy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        compiledCreate,
+        Some(cluster),
+        createSegs,
+        Map("name" -> List("payments.orders"))
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      compiledCreate.accessRequestWithBody(Some(cluster), createSegs, Map("name" -> List("payments.orders"))),
+      EndpointAuthorization.accessRequestWithBody(
+        createTopic,
+        Some(cluster),
+        createSegs,
+        Map("name" -> List("payments.orders"))
+      )
+    )
+    assert(
+      EndpointDecision
+        .decide(policy, principal("reader"), ClusterFlags.Writable, compiledUndeclared, Some(cluster), Nil)
+        .isLeft
+    )
+  }
 }

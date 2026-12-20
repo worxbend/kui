@@ -4,7 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
-import kui.contracts.capability.{CapabilityState, DegradedReason, ReasonCode}
+import kui.contracts.capability.{CapabilityState, ClusterCapability, DegradedReason, ReasonCode}
 import kui.http.upstream.CircuitState
 
 /** The one function that decides whether a feature of KUI is usable.
@@ -102,8 +102,13 @@ object CapabilityFold {
       inputs: CapabilityInputs,
       now: Instant
   ): Option[(ReasonCode, String, Instant)] =
-    inputs.serviceReport.filter(_.status == Status.Unavailable).map { report =>
-      (ReasonCode.UpstreamUnavailable, s"the service reports itself ${report.status}", now)
+    inputs.serviceReport.flatMap { report =>
+      ReportedStatus.parse(report.status) match {
+        case ReportedStatus.Unavailable =>
+          Some((ReasonCode.UpstreamUnavailable, reportMessage(report), now))
+        case ReportedStatus.Available | ReportedStatus.Degraded | ReportedStatus.Unknown(_) =>
+          None
+      }
     }
 
   /** `since` is set once, on the way in, and preserved while the state stays `Unavailable`. */
@@ -133,13 +138,22 @@ object CapabilityFold {
     * has never heard of is a real signal, and dropping it would hide a version mismatch.
     */
   private def reportedDegraded(inputs: CapabilityInputs): Option[DegradedReason] =
-    inputs.serviceReport.filterNot(_.status == Status.Available).map { report =>
-      // The service's own words when it gave any. "The service reports itself degraded" is true and
-      // useless; "the cluster could not be reached" is what an operator needs off the switcher's tooltip
-      // without opening a page.
-      val message = report.reason.getOrElse(s"the service reports itself ${report.status}")
-      DegradedReason(ReasonCode.Unknown, message, None, None)
+    inputs.serviceReport.flatMap { report =>
+      ReportedStatus.parse(report.status) match {
+        case ReportedStatus.Degraded | ReportedStatus.Unknown(_) =>
+          Some(DegradedReason(ReasonCode.Unknown, reportMessage(report), None, None))
+        case ReportedStatus.Available | ReportedStatus.Unavailable =>
+          None
+      }
     }
+
+  /** The service's own words when it gave a non-empty reason, falling back to its reported status.
+    *
+    * "The service reports itself degraded" is true and useless; "the cluster could not be reached" is what an
+    * operator needs off the switcher's tooltip without opening a page.
+    */
+  private def reportMessage(report: ClusterCapability): String =
+    report.reason.filter(_.nonEmpty).getOrElse(s"the service reports itself ${report.status}")
 
   private def slow(inputs: CapabilityInputs, threshold: FiniteDuration): Option[DegradedReason] =
     inputs.p95.filter(_ > threshold).map { p95 =>
@@ -153,8 +167,27 @@ object CapabilityFold {
 
   /** The statuses a service may report about itself, matching `ClusterCapability.status` on the wire. */
   object Status {
-    val Available: String = "available"
-    val Degraded: String = "degraded"
-    val Unavailable: String = "unavailable"
+    val Available: String = CapabilityState.AvailableStatus
+    val Degraded: String = CapabilityState.DegradedStatus
+    val Unavailable: String = CapabilityState.UnavailableStatus
+    val NotConfigured: String = CapabilityState.NotConfiguredStatus
+  }
+
+  /** Closed classification of `ClusterCapability.status` so unavailable and degraded folding share one
+    * exhaustive vocabulary instead of uncoordinated string predicates.
+    */
+  private enum ReportedStatus {
+    case Available, Degraded, Unavailable
+    case Unknown(raw: String)
+  }
+
+  private object ReportedStatus {
+    def parse(raw: String): ReportedStatus =
+      raw match {
+        case Status.Available => Available
+        case Status.Degraded => Degraded
+        case Status.Unavailable => Unavailable
+        case other => Unknown(other)
+      }
   }
 }

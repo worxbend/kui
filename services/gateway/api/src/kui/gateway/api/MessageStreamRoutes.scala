@@ -1,5 +1,6 @@
 package kui.gateway.api
 
+import cats.Id
 import cats.effect.kernel.Async
 import fs2.Stream
 import sttp.capabilities.fs2.Fs2Streams
@@ -8,10 +9,12 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.{AnyEndpoint, Endpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.routing.{ClusterScope, RbacPreCheck, RequestSegments}
+import kui.contracts.rbac.EndpointAuthorization
+import kui.gateway.api.routing.{ContractRouting, RbacPreCheck, RequestSegments}
 import kui.gateway.application.GatewayServices
 import kui.gateway.application.capability.CapabilitySignals
 import kui.gateway.application.client.ServiceClient
+import kui.kernel.ClusterId
 import kui.message.contract.{BrowseStreamParams, MessageEndpoints}
 
 /** `GET /api/v1/clusters/{clusterId}/topics/{topicName}/messages/stream`, relayed to the message service.
@@ -84,10 +87,16 @@ object MessageStreamRoutes {
   /** Every endpoint this file serves, for the merged OpenAPI document. */
   def endpoints[F[_]]: List[AnyEndpoint] = List(publicEndpoint[F])
 
+  private val compiledBrowseStream: EndpointAuthorization.Compiled =
+    EndpointAuthorization.compile(MessageEndpoints.browseStream[Id])
+
   /** The cluster a request is about, for anything that keys on it. It comes from the path, never from an
     * inbound header, which the edge strips (ADR-040) so that a caller cannot label another cluster's metrics
-    * as its own — and from the path the router matched, so a stray `//` cannot hide the cluster from it.
+    * as its own — and is right-aligned against the compiled browse-stream path template over the router's
+    * normalized segments, so neither a stray `//` nor a base path containing `/api/v1` can misalign it.
     */
-  def clusterOf(request: ServerRequest): Option[kui.kernel.ClusterId] =
-    ClusterScope.clusterOf(ClusterScope.of(RequestSegments.of(request)))
+  def clusterOf(request: ServerRequest): Option[ClusterId] =
+    compiledBrowseStream
+      .pathValue(ContractRouting.ClusterIdField, RequestSegments.of(request))
+      .flatMap(ClusterId.from(_).toOption)
 }

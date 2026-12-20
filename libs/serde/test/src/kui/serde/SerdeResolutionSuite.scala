@@ -3,8 +3,8 @@ package kui.serde
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kernel.TopicName
 import kui.kernel.error.ErrorCode
+import kui.kernel.{ClusterId, TopicName}
 import kui.serde.SerdeResolution.{PatternRule, Rules}
 import kui.testkit.KuiSuite
 
@@ -123,6 +123,130 @@ final class SerdeResolutionSuite extends KuiSuite {
     forAll(topics, targets) { (t, target) =>
       SerdeResolution.resolve(rules, available, t, target, None) ==
         SerdeResolution.resolve(rules, available, t, target, None)
+    }
+  }
+
+  private val genSerdeName: Gen[SerdeName] =
+    Gen.oneOf(
+      SerdeName.String,
+      SerdeName.Json,
+      SerdeName.Hex,
+      SerdeName.Base64,
+      SerdeName.SchemaRegistry
+    )
+
+  private val genPatternText: Gen[String] =
+    for {
+      prefix <- Gen.oneOf("", "(?i)", "(?m)", "(?is)")
+      pattern <- Gen.oneOf("orders.*", "payments-[0-9]+", "^audit\\..*$", "events\\.v[12]")
+    } yield s"$prefix$pattern"
+
+  private val genRuleSpec: Gen[(String, SerdeName, Target)] =
+    for {
+      pattern <- genPatternText
+      serde <- genSerdeName
+      target <- targets
+    } yield (pattern, serde, target)
+
+  private def makeRule(pattern: String, serde: SerdeName, target: Target): PatternRule =
+    PatternRule(pattern.r, serde, target)
+
+  private val genRulesSpec: Gen[(List[(String, SerdeName, Target)], Option[SerdeName], Option[SerdeName])] =
+    for {
+      specs <- Gen.chooseNum(0, 4).flatMap(n => Gen.listOfN(n, genRuleSpec))
+      defaultKey <- Gen.option(genSerdeName)
+      defaultValue <- Gen.option(genSerdeName)
+    } yield (specs, defaultKey, defaultValue)
+
+  test("PatternRule, Rules, and SerdeProfile compare equal structurally across distinct Regex instances") {
+    val _ = summon[CanEqual[PatternRule, PatternRule]]
+    val _ = summon[CanEqual[Rules, Rules]]
+    val _ = summon[CanEqual[SerdeProfile, SerdeProfile]]
+
+    val r1 = PatternRule("orders.*".r, SerdeName.SchemaRegistry, Target.Value)
+    val r2 = PatternRule("orders.*".r, SerdeName.SchemaRegistry, Target.Value)
+    assertEquals(r1, r2)
+    assertEquals(r1.hashCode, r2.hashCode)
+    assertEquals(Set(r1, r2).size, 1)
+    assertEquals(Map(r1 -> "matched").get(r2), Some("matched"))
+
+    val differentPattern = PatternRule("payments.*".r, SerdeName.SchemaRegistry, Target.Value)
+    val differentFlags = PatternRule("(?i)orders.*".r, SerdeName.SchemaRegistry, Target.Value)
+    val differentFlagsCopy = PatternRule("(?i)orders.*".r, SerdeName.SchemaRegistry, Target.Value)
+    val differentSerde = PatternRule("orders.*".r, SerdeName.Json, Target.Value)
+    val differentTarget = PatternRule("orders.*".r, SerdeName.SchemaRegistry, Target.Key)
+
+    assertEquals(differentFlags, differentFlagsCopy)
+    assertEquals(differentFlags.hashCode, differentFlagsCopy.hashCode)
+    assertNotEquals(r1, differentPattern)
+    assertNotEquals(r1, differentFlags)
+    assertNotEquals(r1, differentSerde)
+    assertNotEquals(r1, differentTarget)
+    assert(!r1.equals("not a pattern rule"))
+
+    val rules1 = Rules(List(r1), Some(SerdeName.String), Some(SerdeName.Json))
+    val rules2 = Rules(List(r2), Some(SerdeName.String), Some(SerdeName.Json))
+    assertEquals(rules1, rules2)
+    assertEquals(rules1.hashCode, rules2.hashCode)
+    assertEquals(Set(rules1, rules2).size, 1)
+    assertEquals(Map(rules1 -> 1).get(rules2), Some(1))
+
+    val cluster = ClusterId.unsafe("prod")
+    val profile1 = SerdeProfile(cluster, 7L, rules1, Map("schema.registry.url" -> "http://sr:8081"))
+    val profile2 = SerdeProfile(cluster, 7L, rules2, Map("schema.registry.url" -> "http://sr:8081"))
+    assertEquals(profile1, profile2)
+    assertEquals(profile1.hashCode, profile2.hashCode)
+    assertEquals(Set(profile1, profile2).size, 1)
+    assertEquals(Map(profile1 -> "cached").get(profile2), Some("cached"))
+  }
+
+  property(
+    "PatternRule, Rules, and SerdeProfile satisfy equals/hashCode/Set/Map laws across distinct Regex instances"
+  ) {
+    forAll(genRulesSpec, Gen.chooseNum(1L, 100L)) { (spec, version) =>
+      val ruleSpecs = spec._1
+      val defaultKey = spec._2
+      val defaultValue = spec._3
+
+      val aRules = Rules(
+        ruleSpecs.map((p, s, t) => makeRule(p, s, t)),
+        defaultKey,
+        defaultValue
+      )
+      val bRules = Rules(
+        ruleSpecs.map((p, s, t) => makeRule(p, s, t)),
+        defaultKey,
+        defaultValue
+      )
+      val cRules = Rules(
+        ruleSpecs.map((p, s, t) => makeRule(p, s, t)),
+        defaultKey,
+        defaultValue
+      )
+
+      // Reflexivity, symmetry, transitivity, hashCode consistency, Set/Map behavior on Rules
+      assertEquals(aRules, aRules)
+      assertEquals(aRules, bRules)
+      assertEquals(bRules, aRules)
+      assertEquals(bRules, cRules)
+      assertEquals(aRules, cRules)
+      assertEquals(aRules.hashCode, bRules.hashCode)
+      assertEquals(Set(aRules, bRules, cRules).size, 1)
+      assertEquals(Map(aRules -> "v").get(bRules), Some("v"))
+
+      // Same laws transitively on SerdeProfile
+      val cluster = ClusterId.unsafe("prod")
+      val p1 = SerdeProfile(cluster, version, aRules, Map("k" -> "v"))
+      val p2 = SerdeProfile(cluster, version, bRules, Map("k" -> "v"))
+      val p3 = SerdeProfile(cluster, version, cRules, Map("k" -> "v"))
+      assertEquals(p1, p1)
+      assertEquals(p1, p2)
+      assertEquals(p2, p1)
+      assertEquals(p2, p3)
+      assertEquals(p1, p3)
+      assertEquals(p1.hashCode, p2.hashCode)
+      assertEquals(Set(p1, p2, p3).size, 1)
+      assertEquals(Map(p1 -> version).get(p2), Some(version))
     }
   }
 }

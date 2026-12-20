@@ -240,4 +240,118 @@ final class CompatibilityAuditSuite extends CatsEffectSuite {
       written <- audit.records.get
     } yield assertEquals(written, Nil)
   }
+
+  test("pre-dispatch cancellation during globalCompatibility read does not audit Unknown") {
+    for {
+      entered <- Deferred[IO, Unit]
+      registry <- SchemaRig.registry(globalLevel = CompatibilityLevel.Backward)
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      port = new SchemaRegistryPort[IO] {
+        export registry.{
+          subjects,
+          summary,
+          versions,
+          schema,
+          subjectCompatibility,
+          register,
+          setGlobalCompatibility,
+          setSubjectCompatibility,
+          checkCompatibility
+        }
+        def globalCompatibility: IO[Either[KuiError, CompatibilityLevel]] =
+          entered.complete(()) >> IO.never
+      }
+      useCase = SetCompatibilityUseCase.make[IO](registriesWith(port), audit, logger)
+      fiber <- useCase.setGlobal(Caller, SchemaRig.WithRegistry, CompatibilityLevel.Full).start
+      _ <- entered.get
+      _ <- fiber.cancel
+      written <- audit.records.get
+      writes <- registry.writes.get
+    } yield {
+      assertEquals(written, Nil)
+      assertEquals(writes, Nil)
+    }
+  }
+
+  test("pre-dispatch cancellation during subjectCompatibility read does not audit Unknown") {
+    val subject = Subject.unsafe("orders-value")
+    for {
+      entered <- Deferred[IO, Unit]
+      registry <- SchemaRig.registry(globalLevel = CompatibilityLevel.Backward)
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      port = new SchemaRegistryPort[IO] {
+        export registry.{
+          subjects,
+          summary,
+          versions,
+          schema,
+          globalCompatibility,
+          register,
+          setGlobalCompatibility,
+          setSubjectCompatibility,
+          checkCompatibility
+        }
+        def subjectCompatibility(target: Subject): IO[Either[KuiError, Option[CompatibilityLevel]]] =
+          entered.complete(()) >> IO.never
+      }
+      useCase = SetCompatibilityUseCase.make[IO](registriesWith(port), audit, logger)
+      fiber <- useCase.setForSubject(Caller, SchemaRig.WithRegistry, subject, CompatibilityLevel.Full).start
+      _ <- entered.get
+      _ <- fiber.cancel
+      written <- audit.records.get
+      writes <- registry.writes.get
+    } yield {
+      assertEquals(written, Nil)
+      assertEquals(writes, Nil)
+    }
+  }
+
+  test("post-dispatch cancellation preserves the observed before value in the Unknown audit record") {
+    val subject = Subject.unsafe("orders-value")
+    for {
+      globalStarted <- Deferred[IO, Unit]
+      subjectStarted <- Deferred[IO, Unit]
+      registry <- SchemaRig.registry(globalLevel = CompatibilityLevel.Backward)
+      audit <- Ref.of[IO, List[MutationRecord]](Nil).map(new RecordingAudit(_))
+      logger <- FakeStructuredLogger[IO]
+      port = new SchemaRegistryPort[IO] {
+        export registry.{
+          subjects,
+          summary,
+          versions,
+          schema,
+          globalCompatibility,
+          subjectCompatibility,
+          register,
+          checkCompatibility
+        }
+        def setGlobalCompatibility(level: CompatibilityLevel): IO[Either[KuiError, Unit]] =
+          globalStarted.complete(()) >> IO.never
+        def setSubjectCompatibility(
+            target: Subject,
+            level: CompatibilityLevel
+        ): IO[Either[KuiError, Unit]] =
+          subjectStarted.complete(()) >> IO.never
+      }
+      useCase = SetCompatibilityUseCase.make[IO](registriesWith(port), audit, logger)
+      globalFiber <- useCase.setGlobal(Caller, SchemaRig.WithRegistry, CompatibilityLevel.Full).start
+      _ <- globalStarted.get
+      _ <- globalFiber.cancel
+      subjectFiber <- useCase
+        .setForSubject(Caller, SchemaRig.WithRegistry, subject, CompatibilityLevel.None)
+        .start
+      _ <- subjectStarted.get
+      _ <- subjectFiber.cancel
+      written <- audit.records.get
+    } yield {
+      assertEquals(written.map(_.outcome), List(MutationOutcome.Unknown, MutationOutcome.Unknown))
+      assertEquals(
+        written.map(_.before),
+        List(Some("BACKWARD"), Some("inherited from the global level"))
+      )
+      assertEquals(written.map(_.after), List(Some("FULL"), Some("NONE")))
+    }
+  }
 }

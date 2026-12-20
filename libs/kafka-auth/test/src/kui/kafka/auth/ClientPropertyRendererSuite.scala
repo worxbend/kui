@@ -323,14 +323,14 @@ final class ClientPropertyRendererSuite extends KuiSuite {
           truststore = Some(
             TrustStoreRef(
               inlinePem(certificate),
-              Some(Secret("kUiS3cr3t-pem-truststore")),
+              None,
               StoreType.Pem
             )
           ),
           keystore = Some(
             KeyStoreRef(
               inlinePem(s"$privateKey\n$certificate"),
-              Some(Secret("kUiS3cr3t-pem-keystore")),
+              None,
               Some(Secret("kUiS3cr3t-pem-key")),
               StoreType.Pem
             )
@@ -424,7 +424,7 @@ final class ClientPropertyRendererSuite extends KuiSuite {
           certSecret <- genPemBodySecret
           pem = s"-----BEGIN CERTIFICATE-----\n$certSecret\n-----END CERTIFICATE-----"
           source = encodeInlinePem(pem)
-        } yield (TrustStoreRef(source, password, StoreType.Pem), List(certSecret, pem)),
+        } yield (TrustStoreRef(source, None, StoreType.Pem), List(certSecret, pem)),
         for {
           storeType <- Gen.oneOf(StoreType.Jks, StoreType.Pkcs12)
           secret <- ClusterGenerators.genSecretString
@@ -432,7 +432,11 @@ final class ClientPropertyRendererSuite extends KuiSuite {
         for {
           storeType <- ClusterGenerators.genStoreType
           host <- ClusterGenerators.genHost
-        } yield (TrustStoreRef(StoreSource.FromPath(s"/etc/kui/$host.store"), password, storeType), Nil)
+          effectivePassword = if storeType == StoreType.Pem then None else password
+        } yield (
+          TrustStoreRef(StoreSource.FromPath(s"/etc/kui/$host.store"), effectivePassword, storeType),
+          Nil
+        )
       )
     } yield entry
 
@@ -448,7 +452,7 @@ final class ClientPropertyRendererSuite extends KuiSuite {
           certBlock = s"-----BEGIN CERTIFICATE-----\n$certSecret\n-----END CERTIFICATE-----"
           source = encodeInlinePem(s"$keyBlock\n$certBlock")
         } yield (
-          KeyStoreRef(source, password, keyPassword, StoreType.Pem),
+          KeyStoreRef(source, None, keyPassword, StoreType.Pem),
           List(keySecret, certSecret, keyBlock, certBlock)
         ),
         for {
@@ -458,8 +462,14 @@ final class ClientPropertyRendererSuite extends KuiSuite {
         for {
           storeType <- ClusterGenerators.genStoreType
           host <- ClusterGenerators.genHost
+          effectivePassword = if storeType == StoreType.Pem then None else password
         } yield (
-          KeyStoreRef(StoreSource.FromPath(s"/etc/kui/$host.store"), password, keyPassword, storeType),
+          KeyStoreRef(
+            StoreSource.FromPath(s"/etc/kui/$host.store"),
+            effectivePassword,
+            keyPassword,
+            storeType
+          ),
           Nil
         )
       )
@@ -584,6 +594,18 @@ final class ClientPropertyRendererSuite extends KuiSuite {
         None
       ),
       List(secret, badUrl)
+    ),
+    // Valid PEM truststore and keystore carrying forbidden store passwords
+    for {
+      tsSecret <- genPemBodySecret
+      ksSecret <- genPemBodySecret
+      cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+      key = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+      trust = TrustStoreRef(encodeInlinePem(cert), Some(Secret(tsSecret)), StoreType.Pem)
+      keyStore = KeyStoreRef(encodeInlinePem(s"$key\n$cert"), Some(Secret(ksSecret)), None, StoreType.Pem)
+    } yield (
+      ClusterSecurity.Ssl(TlsConfig.default.copy(truststore = Some(trust), keystore = Some(keyStore))),
+      List(tsSecret, ksSecret)
     )
   )
 
@@ -929,6 +951,142 @@ final class ClientPropertyRendererSuite extends KuiSuite {
         )
       )
     )
+  }
+
+  test("pemStoresRejectStorePasswordsWithRedactedErrorsWhileAllowingKeyPassword") {
+    val certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    val privateKey = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"
+    val trustPasswordRaw = "kUiS3cr3t-pem-truststore-pass"
+    val keyStorePasswordRaw = "kUiS3cr3t-pem-keystore-pass"
+    val keyPasswordRaw = "kUiS3cr3t-pem-key-pass"
+    val trustPassword = Secret(trustPasswordRaw)
+    val keyStorePassword = Secret(keyStorePasswordRaw)
+    val keyPassword = Secret(keyPasswordRaw)
+
+    // Inline PEM truststore + keystore with store passwords are both rejected and secrets are never echoed.
+    val inlineWithStorePasswords = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(encodeInlinePem(certificate), Some(trustPassword), StoreType.Pem)),
+        keystore = Some(
+          KeyStoreRef(
+            encodeInlinePem(s"$privateKey\n$certificate"),
+            Some(keyStorePassword),
+            Some(keyPassword),
+            StoreType.Pem
+          )
+        )
+      )
+    )
+
+    ClientPropertyRenderer.render(
+      connection(inlineWithStorePasswords),
+      ClientPurpose.Admin,
+      "kui-admin-prod"
+    ) match {
+      case Right(props) => fail(s"expected PEM store passwords to be rejected, got ${props.render}")
+      case Left(errors) =>
+        assertEquals(
+          errors.toList.map(_.fieldName),
+          List("ssl.truststore.password", "ssl.keystore.password")
+        )
+        errors.toList.foreach {
+          case ValidationError.Invariant(_, reason) => assert(reason.contains("PEM"), reason)
+          case other => fail(s"expected ValidationError.Invariant, got $other")
+        }
+        assert(
+          errors.toList
+            .find(_.fieldName == "ssl.keystore.password")
+            .exists(_.message.contains("ssl.key.password")),
+          errors.toList.map(_.message).mkString("; ")
+        )
+        val renderedErrors = errors.toList.map(e => s"${e.message} (${e.toString})").mkString("\n")
+        RedactionAssertions.assertNoLeak(renderedErrors, trustPasswordRaw)
+        RedactionAssertions.assertNoLeak(renderedErrors, keyStorePasswordRaw)
+        RedactionAssertions.assertNoLeak(renderedErrors, keyPasswordRaw)
+    }
+
+    // File-backed (FromPath) PEM stores with store passwords are also rejected.
+    val fromPathWithStorePasswords = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(
+          TrustStoreRef(StoreSource.FromPath("/etc/kui/ca.pem"), Some(trustPassword), StoreType.Pem)
+        ),
+        keystore = Some(
+          KeyStoreRef(
+            StoreSource.FromPath("/etc/kui/client.pem"),
+            Some(keyStorePassword),
+            Some(keyPassword),
+            StoreType.Pem
+          )
+        )
+      )
+    )
+    assertEquals(
+      render(fromPathWithStorePasswords),
+      Left(List("ssl.truststore.password", "ssl.keystore.password"))
+    )
+
+    // Store password errors accumulate alongside invalid PEM content or blank path errors.
+    val accumulated = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(StoreSource.FromPath("  "), Some(trustPassword), StoreType.Pem)),
+        keystore = Some(
+          KeyStoreRef(encodeInlinePem(certificate), Some(keyStorePassword), None, StoreType.Pem)
+        )
+      )
+    )
+    assertEquals(
+      render(accumulated),
+      Left(
+        List(
+          "ssl.truststore.location",
+          "ssl.truststore.password",
+          "ssl.keystore.key",
+          "ssl.keystore.password"
+        )
+      )
+    )
+
+    // PEM keystore with password = None and keyPassword = Some(...) renders cleanly for both inline and path.
+    val validInlinePemWithKeyPass = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(encodeInlinePem(certificate), None, StoreType.Pem)),
+        keystore = Some(
+          KeyStoreRef(
+            encodeInlinePem(s"$privateKey\n$certificate"),
+            None,
+            Some(keyPassword),
+            StoreType.Pem
+          )
+        )
+      )
+    )
+    val inlineRendered =
+      render(validInlinePemWithKeyPass).fold(errors => fail(errors.mkString(", ")), identity)
+    assertEquals(inlineRendered.get("ssl.key.password"), Some(PropertyValue.Sensitive(keyPassword)))
+    assert(!inlineRendered.keys.contains("ssl.truststore.password"))
+    assert(!inlineRendered.keys.contains("ssl.keystore.password"))
+
+    val validPathPemWithKeyPass = ClusterSecurity.Ssl(
+      TlsConfig.default.copy(
+        truststore = Some(TrustStoreRef(StoreSource.FromPath("/etc/kui/ca.pem"), None, StoreType.Pem)),
+        keystore = Some(
+          KeyStoreRef(
+            StoreSource.FromPath("/etc/kui/client.pem"),
+            None,
+            Some(keyPassword),
+            StoreType.Pem
+          )
+        )
+      )
+    )
+    val pathRendered =
+      render(validPathPemWithKeyPass).fold(errors => fail(errors.mkString(", ")), identity)
+    assertEquals(pathRendered.get("ssl.truststore.type"), Some(PropertyValue.Plain("PEM")))
+    assertEquals(pathRendered.get("ssl.keystore.type"), Some(PropertyValue.Plain("PEM")))
+    assertEquals(pathRendered.get("ssl.key.password"), Some(PropertyValue.Sensitive(keyPassword)))
+    assert(!pathRendered.keys.contains("ssl.truststore.password"))
+    assert(!pathRendered.keys.contains("ssl.keystore.password"))
   }
 
   property("validationErrorsNeverLeakSecrets") {

@@ -98,8 +98,8 @@ object BrowseAddress {
     */
   object Events {
     val Phase: String = SseEventName.Phase
-    val Message: String = "message"
-    val Consumed: String = "consumed"
+    val Message: String = SseEventName.Message
+    val Consumed: String = SseEventName.Consumed
 
     /** What a browse client subscribes to. The shared names are deliberately absent: the kernel's `Sse`
       * handles `error`, `done` and `heartbeat` itself and rejects callers that list them.

@@ -1,10 +1,13 @@
 package kui.topic.application
 
+import java.util.Arrays
+
 import scala.annotation.tailrec
+import scala.collection.mutable
 
 import kui.kernel.search.SearchMode
-import kui.kernel.{Page, TopicName}
-import kui.topic.domain.{TopicSnapshot, TopicSummary}
+import kui.kernel.{Page, Sort, SortOrder, TopicName}
+import kui.topic.domain.{TopicSnapshot, TopicSortField, TopicSummary}
 
 /** The one place a topic list is produced.
   *
@@ -35,82 +38,203 @@ object ListTopics {
 
   def apply(snapshot: TopicSnapshot, query: TopicListQuery): Page[TopicSummary] = {
     val term = query.term
-
-    // 1, 2, and 3. Filter and search before anything counts anything.
-    // When a search term is present, consulting the index first avoids scanning and evaluating RBAC over
-    // non-matching topics while still enforcing `visible` and `showInternal` on every hit before counting.
-    val matched: Vector[TopicSummary] = term match {
-      case None =>
-        if query.showInternal && (query.visible eq TopicListQuery.EverythingVisible) then snapshot.topics
-        else
-          snapshot.topics.iterator
-            .filter(row => query.visible(row.name) && (query.showInternal || !row.isInternal))
-            .toVector
-      case Some(needle) =>
-        search(snapshot, query, needle)
-    }
-
-    // 4. The sort. Relevance order — the order `search` returned — is honoured only when the request named
-    // no sort field, so that an explicit `sort` is never silently ignored in `fts` mode.
-    val ordered = (query.sort, term) match {
-      case (Some(sort), _) => sortIfNeeded(matched, TopicOrdering.of(sort))
-      case (None, Some(_)) if query.mode == SearchMode.Fts => matched
-      case (None, _) => sortIfNeeded(matched, TopicOrdering.byName)
-    }
-
-    // 5. The page, sliced directly from the filtered & sorted Vector without converting all rows to a List.
-    val offset = query.page.offset
     val size = query.page.pageSize.value
-    val end = math.min(offset.toLong + size.toLong, ordered.length.toLong).toInt
-    val items = if offset >= ordered.length then Nil else ordered.slice(offset, end).toList
+    val offsetLong = query.page.offset.toLong
+    val endLong = offsetLong + size.toLong
+
+    // 1..5: Filter, search, order, and slice in a single pass whenever the snapshot's existing order or
+    // the search index's hit order already matches the requested sort; otherwise sort a single flat Array
+    // and slice only the requested page window.
+    val result: (List[TopicSummary], Long) = (term, query.sort) match {
+      case (None, None | Some(Sort(TopicSortField.Name, SortOrder.Asc))) if snapshot.isSortedByName =>
+        scanSorted(snapshot.topics, query, offsetLong, endLong, reverse = false)
+      case (None, Some(Sort(TopicSortField.Name, SortOrder.Desc))) if snapshot.isStrictlySortedByName =>
+        scanSorted(snapshot.topics, query, offsetLong, endLong, reverse = true)
+      case (Some(needle), None) if query.mode == SearchMode.Fts =>
+        scanSearchHits(snapshot, snapshot.index.search(needle, query.mode), query, offsetLong, endLong)
+      case (Some(needle), None | Some(Sort(TopicSortField.Name, SortOrder.Asc)))
+          if query.mode == SearchMode.Plain && snapshot.isSortedByName =>
+        scanSearchHits(snapshot, snapshot.index.search(needle, query.mode), query, offsetLong, endLong)
+      case (_, Some(sort)) =>
+        collectAndSort(snapshot, query, term, TopicOrdering.of(sort), offsetLong, endLong)
+      case (_, None) =>
+        collectAndSort(snapshot, query, term, TopicOrdering.byName, offsetLong, endLong)
+    }
 
     Page(
-      items = items,
+      items = result._1,
       page = query.page.page.value,
       pageSize = size,
-      totalItems = Some(ordered.length.toLong),
+      totalItems = Some(result._2),
       nextPageToken = None
     )
   }
 
-  /** Matches `term` against the snapshot's index and keeps only rows that survive `visible` and
-    * `showInternal`.
-    *
-    * The index is built over every name in the snapshot, including ones this query filters out, because it
-    * belongs to the snapshot rather than to the request — building a per-request index over ten thousand
-    * names would rebuild it on every keystroke. Restricting each hit through `snapshot.get` and the query
-    * predicates afterwards keeps the result identical to filtering first while evaluating RBAC only on hits.
-    *
-    * The order the index returned is preserved, which is what makes relevance ranking available to step 4.
+  private def matchesFilter(row: TopicSummary, query: TopicListQuery): Boolean =
+    query.visible(row.name) && (query.showInternal || !row.isInternal)
+
+  /** Scans an already name-sorted snapshot forward (`Name:Asc` / default) or in reverse (`Name:Desc`),
+    * counting every surviving row while retaining only `[offsetLong, endLong)`.
     */
-  private def search(
-      snapshot: TopicSnapshot,
+  private def scanSorted(
+      topics: Vector[TopicSummary],
       query: TopicListQuery,
-      term: String
-  ): Vector[TopicSummary] =
-    snapshot.index
-      .search(term, query.mode)
-      .iterator
-      .flatMap(name => snapshot.get(TopicName.unsafe(name)))
-      .filter(row => query.visible(row.name) && (query.showInternal || !row.isInternal))
-      .toVector
+      offsetLong: Long,
+      endLong: Long,
+      reverse: Boolean
+  ): (List[TopicSummary], Long) = {
+    val len = topics.length
+    if query.showInternal && (query.visible eq TopicListQuery.EverythingVisible) then {
+      val items =
+        if offsetLong >= len.toLong then Nil
+        else if !reverse then sliceVector(topics, offsetLong.toInt, math.min(endLong, len.toLong).toInt)
+        else sliceVectorReverse(topics, offsetLong.toInt, math.min(endLong, len.toLong).toInt)
+      (items, len.toLong)
+    } else {
+      val pageItems = List.newBuilder[TopicSummary]
+      val step = if reverse then -1 else 1
+      val startIdx = if reverse then len - 1 else 0
 
-  private def sortIfNeeded(
-      rows: Vector[TopicSummary],
-      ord: Ordering[TopicSummary]
-  ): Vector[TopicSummary] =
-    if isSorted(rows, ord) then rows else rows.sorted(using ord)
+      @tailrec
+      def loop(index: Int, matched: Long): Long =
+        if index < 0 || index >= len then matched
+        else {
+          val row = topics(index)
+          if matchesFilter(row, query) then {
+            if matched >= offsetLong && matched < endLong then {
+              val _ = pageItems.addOne(row)
+            }
+            loop(index + step, matched + 1L)
+          } else loop(index + step, matched)
+        }
 
-  private def isSorted(rows: Vector[TopicSummary], ord: Ordering[TopicSummary]): Boolean = {
-    val len = rows.length
+      val total = loop(startIdx, 0L)
+      (pageItems.result(), total)
+    }
+  }
+
+  /** Streams over index hits in the order the index returned them, evaluating `visible` and `showInternal`
+    * only on hits and retaining only `[offsetLong, endLong)`.
+    */
+  private def scanSearchHits(
+      snapshot: TopicSnapshot,
+      hits: List[String],
+      query: TopicListQuery,
+      offsetLong: Long,
+      endLong: Long
+  ): (List[TopicSummary], Long) = {
+    val pageItems = List.newBuilder[TopicSummary]
 
     @tailrec
-    def loop(index: Int): Boolean =
-      if index >= len then true
-      else if ord.compare(rows(index - 1), rows(index)) > 0 then false
-      else loop(index + 1)
+    def loop(remaining: List[String], matched: Long): Long =
+      remaining match {
+        case Nil => matched
+        case name :: tail =>
+          snapshot.get(TopicName.unsafe(name)) match {
+            case Some(row) if matchesFilter(row, query) =>
+              if matched >= offsetLong && matched < endLong then {
+                val _ = pageItems.addOne(row)
+              }
+              loop(tail, matched + 1L)
+            case _ =>
+              loop(tail, matched)
+          }
+      }
 
-    loop(1)
+    val total = loop(hits, 0L)
+    (pageItems.result(), total)
+  }
+
+  /** Collects surviving rows into a single flat `Array[TopicSummary]`, sorts in-place with Java's stable
+    * TimSort, and slices `[offsetLong, endLong)` directly to `List`.
+    */
+  private def collectAndSort(
+      snapshot: TopicSnapshot,
+      query: TopicListQuery,
+      term: Option[String],
+      ord: Ordering[TopicSummary],
+      offsetLong: Long,
+      endLong: Long
+  ): (List[TopicSummary], Long) = {
+    val arr: Array[TopicSummary] = term match {
+      case None =>
+        if query.showInternal && (query.visible eq TopicListQuery.EverythingVisible) then
+          snapshot.topics.toArray
+        else {
+          val buf = new mutable.ArrayBuffer[TopicSummary]()
+          val topics = snapshot.topics
+          val len = topics.length
+
+          @tailrec
+          def collect(index: Int): Unit =
+            if index >= len then ()
+            else {
+              val row = topics(index)
+              if matchesFilter(row, query) then {
+                val _ = buf.addOne(row)
+              }
+              collect(index + 1)
+            }
+
+          collect(0)
+          buf.toArray
+        }
+      case Some(needle) =>
+        val buf = new mutable.ArrayBuffer[TopicSummary]()
+        val hits = snapshot.index.search(needle, query.mode)
+
+        @tailrec
+        def collect(remaining: List[String]): Unit =
+          remaining match {
+            case Nil => ()
+            case name :: tail =>
+              snapshot.get(TopicName.unsafe(name)) match {
+                case Some(row) if matchesFilter(row, query) =>
+                  val _ = buf.addOne(row)
+                case _ => ()
+              }
+              collect(tail)
+          }
+
+        collect(hits)
+        buf.toArray
+    }
+
+    val total = arr.length
+    if total > 1 then Arrays.sort(arr, ord)
+    val items =
+      if offsetLong >= total.toLong then Nil
+      else sliceArray(arr, offsetLong.toInt, math.min(endLong, total.toLong).toInt)
+    (items, total.toLong)
+  }
+
+  private def sliceVector(topics: Vector[TopicSummary], offset: Int, end: Int): List[TopicSummary] = {
+    @tailrec
+    def loop(index: Int, acc: List[TopicSummary]): List[TopicSummary] =
+      if index < offset then acc
+      else loop(index - 1, topics(index) :: acc)
+
+    loop(end - 1, Nil)
+  }
+
+  private def sliceVectorReverse(topics: Vector[TopicSummary], offset: Int, end: Int): List[TopicSummary] = {
+    val last = topics.length - 1
+
+    @tailrec
+    def loop(pos: Int, acc: List[TopicSummary]): List[TopicSummary] =
+      if pos < offset then acc
+      else loop(pos - 1, topics(last - pos) :: acc)
+
+    loop(end - 1, Nil)
+  }
+
+  private def sliceArray(rows: Array[TopicSummary], offset: Int, end: Int): List[TopicSummary] = {
+    @tailrec
+    def loop(index: Int, acc: List[TopicSummary]): List[TopicSummary] =
+      if index < offset then acc
+      else loop(index - 1, rows(index) :: acc)
+
+    loop(end - 1, Nil)
   }
 
   /** Whether one row would survive this query's filters, exposed so that a suite can state the expected set

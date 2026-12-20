@@ -567,40 +567,11 @@ object RegistryHttp {
   private val ConfigPath: String = "config"
   private val NotJsonReason: String = "it is not JSON"
 
-  private val MaxUpstreamMessageLength: Int = 1024
-
-  private def isControlChar(c: Char): Boolean =
-    SubjectValidation.isControlChar(c)
-
   /** Bounds and sanitizes an upstream JSON error message before it enters error envelopes or `/capabilities`
-    * reasons. Truncates to [[MaxUpstreamMessageLength]] characters with `"..."` without splitting UTF-16
-    * surrogate pairs, and replaces ISO control characters and U+2028/U+2029.
+    * reasons. Delegates to [[UpstreamClient.sanitizeUpstreamMessage]].
     */
-  private[infrastructure] def sanitizeUpstreamMessage(raw: String): Option[String] = {
-    val trimmed = raw.trim
-    if trimmed.isEmpty then None
-    else {
-      val truncated = trimmed.length > MaxUpstreamMessageLength
-      val needsSanitize = truncated || trimmed.exists(isControlChar)
-      if !needsSanitize then Some(trimmed)
-      else {
-        val rawLimit = if truncated then MaxUpstreamMessageLength - 3 else trimmed.length
-        val limit =
-          if truncated && rawLimit > 0 && Character.isHighSurrogate(trimmed.charAt(rawLimit - 1)) then
-            rawLimit - 1
-          else rawLimit
-        val sb = new java.lang.StringBuilder(if truncated then MaxUpstreamMessageLength else limit)
-        0.until(limit).foreach { i =>
-          val c = trimmed.charAt(i)
-          val _ = sb.append(if isControlChar(c) then ' ' else c)
-        }
-        val cleaned = sb.toString
-        if cleaned.trim.isEmpty then None
-        else if truncated then Some(cleaned + "...")
-        else Some(cleaned.trim)
-      }
-    }
-  }
+  private[infrastructure] def sanitizeUpstreamMessage(raw: String): Option[String] =
+    UpstreamClient.sanitizeUpstreamMessage(raw)
 
   /** Validates that a subject name cannot alter upstream Schema Registry path resolution or inject query,
     * fragment, or control characters when interpolated as a single path segment.

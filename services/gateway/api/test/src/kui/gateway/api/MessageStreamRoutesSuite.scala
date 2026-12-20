@@ -12,10 +12,13 @@ import io.circe.parser.decode
 import munit.CatsEffectSuite
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
-import sttp.tapir.{Endpoint, PublicEndpoint}
+import sttp.model.{Header, Method, QueryParams, Uri}
+import sttp.tapir.model.{ConnectionInfo, ServerRequest}
+import sttp.tapir.{AttributeKey, Endpoint, PublicEndpoint}
 
 import kui.contracts.ErrorEnvelope
 import kui.contracts.capability.{CapabilityKey, ReasonCode}
+import kui.gateway.api.auth.SessionMiddleware
 import kui.gateway.api.client.SttpServiceClient
 import kui.gateway.api.routing.{PolicyRbacPreCheck, RbacPreCheck}
 import kui.gateway.application.capability.{
@@ -27,18 +30,19 @@ import kui.gateway.application.capability.{
 import kui.gateway.application.client.{CallContext, CapabilityReportingServiceClient, ServiceClient}
 import kui.http.sse.SseEvent
 import kui.http.upstream.CircuitEvent
-import kui.kernel.ServiceId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, RoleName, ServiceId, UserName}
 import kui.observability.Telemetry
-import kui.security.SignedPrincipal
 import kui.security.rbac.{
   Action,
   ClusterFlags,
   DefaultRole,
   RbacPolicy,
   Resource as RbacResource,
-  ResourcePattern
+  ResourcePattern,
+  Role
 }
+import kui.security.{Principal, PrincipalKind, SignedPrincipal}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** The browse relay's terminal-event promise, driven through a real listener.
@@ -324,5 +328,119 @@ final class MessageStreamRoutesSuite extends CatsEffectSuite {
       }
       assertEquals(appNotFound, Some(ReadinessSignal.Ready))
     }
+  }
+
+  test(
+    "under basePath = /api/v1 a dev-only principal cannot bypass cluster-scoped RBAC to open a prod stream"
+  ) {
+    val devCluster = ClusterId.unsafe("dev")
+    val devOnlyRole = RoleName.unsafe("dev-messages")
+    val policy = RbacPolicy(
+      roles = List(
+        Role(
+          name = devOnlyRole,
+          clusters = Set(devCluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(
+              RbacResource.Topic,
+              Some(ResourcePattern.Everything),
+              Set(Action.TopicMessagesRead)
+            )
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    val devPrincipal = Principal(UserName.unsafe("dev-user"), Set(devOnlyRole), PrincipalKind.Session)
+    val source =
+      Stream.emit(SseEvent.data("record", Json.obj("offset" -> Json.fromInt(1)))).covary[IO] ++
+        Stream.never[IO]
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      built <- client(source)
+      upstream = built._1
+      opened = built._2
+      rbac = new PolicyRbacPreCheck[IO](policy, _ => IO.pure(ClusterFlags.Writable), logger)
+      outcome <- GatewayTestServer
+        .resource(basePath = "/api/v1", extraRoutes = MessageStreamRoutes[IO](upstream, rbac))
+        .use { server =>
+          for {
+            now <- IO.realTimeInstant
+            session <- server.sessions.create(devPrincipal, now)
+            cookie = s"${SessionMiddleware.CookieName}=${session.id.value}"
+            prodRefused <- basicRequest
+              .get(server.at("/api/v1/api/v1/clusters/prod/topics/payments/messages/stream"))
+              .header("Cookie", cookie)
+              .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+              .send(server.backend)
+              .flatMap(response =>
+                response.body
+                  .interruptAfter(2.seconds)
+                  .compile
+                  .to(Array)
+                  .map(bytes => response.code.code -> new String(bytes, StandardCharsets.UTF_8))
+              )
+            callsAfterProd <- opened.get
+            devAllowed <- basicRequest
+              .get(server.at("/api/v1/api/v1/clusters/dev/topics/payments/messages/stream"))
+              .header("Cookie", cookie)
+              .response(asStreamAlwaysUnsafe(Fs2Streams[IO]))
+              .send(server.backend)
+              .flatMap(response => response.body.take(1).compile.drain.as(response.code.code))
+            callsAfterDev <- opened.get
+          } yield (prodRefused, callsAfterProd, devAllowed, callsAfterDev)
+        }
+    } yield {
+      val ((prodStatus, prodBody), callsAfterProd, devStatus, callsAfterDev) = outcome
+      assertEquals(prodStatus, 403, prodBody)
+      val envelope = decode[ErrorEnvelope](prodBody).fold(error => fail(error.getMessage), identity)
+      assertEquals(envelope.code, ErrorCode.Forbidden.wire)
+      assertEquals(callsAfterProd, 0, "dev-only principal opened a prod stream under basePath = /api/v1")
+      assertEquals(devStatus, 200)
+      assertEquals(callsAfterDev, 1)
+    }
+  }
+
+  test("clusterOf extracts the cluster id using right-aligned endpoint matching under basePath = /api/v1") {
+    def requestWithSegments(segments: List[String]): ServerRequest = new ServerRequest {
+      override def protocol: String = "HTTP/1.1"
+      override def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, None)
+      override def underlying: Any = ()
+      override def pathSegments: List[String] = segments
+      override def queryParameters: QueryParams = QueryParams.fromSeq(Nil)
+      override def method: Method = Method.GET
+      override def uri: Uri = Uri.unsafeParse("http://localhost/" + segments.mkString("/"))
+      override def headers: scala.collection.immutable.Seq[Header] = Nil
+      override def attribute[T](k: AttributeKey[T]): Option[T] = None
+      override def attribute[T](k: AttributeKey[T], v: T): ServerRequest = this
+      override def withUnderlying(underlying: Any): ServerRequest = this
+    }
+
+    assertEquals(
+      MessageStreamRoutes.clusterOf(
+        requestWithSegments(
+          List("api", "v1", "api", "v1", "clusters", "prod", "topics", "payments", "messages", "stream")
+        )
+      ),
+      Some(ClusterId.unsafe("prod"))
+    )
+    assertEquals(
+      MessageStreamRoutes.clusterOf(
+        requestWithSegments(
+          List("api", "v1", "", "clusters", "prod-eu", "topics", "orders", "messages", "stream", "")
+        )
+      ),
+      Some(ClusterId.unsafe("prod-eu"))
+    )
+    assertEquals(
+      MessageStreamRoutes.clusterOf(
+        requestWithSegments(
+          List("api", "v1", "clusters", "NOT A SLUG", "topics", "orders", "messages", "stream")
+        )
+      ),
+      None
+    )
   }
 }

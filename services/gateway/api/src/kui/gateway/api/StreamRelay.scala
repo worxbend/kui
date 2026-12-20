@@ -9,12 +9,19 @@ import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.{extractFromRequest, statusCode, Endpoint}
 
 import kui.contracts.ErrorEnvelope
-import kui.gateway.api.client.SttpServiceClient
+import kui.contracts.rbac.EndpointAuthorization
 import kui.gateway.api.routing.{ContractRouting, RbacPreCheck}
 import kui.gateway.application.capability.CapabilitySignals
-import kui.gateway.application.client.{CallContext, CapabilityReportingServiceClient, ServiceClient}
+import kui.gateway.application.client.{
+  CallContext,
+  CapabilityReportingServiceClient,
+  ServiceClient,
+  TypedStreamRejection
+}
+import kui.http.upstream.UpstreamFailure
 import kui.kernel.ClusterId
 import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.observability.UpstreamInstrumentation
 import kui.security.SignedPrincipal
 
 /** Shared scaffolding for hand-written SSE relay routes (`MessageStreamRoutes`, `AlertsStreamRoutes`,
@@ -53,11 +60,12 @@ private[api] object StreamRelay {
       rbac: RbacPreCheck[F],
       upstreamName: String,
       signals: Option[CapabilitySignals[F]]
-  )(clusterOf: I => ClusterId): ServerEndpoint[Fs2Streams[F], F] =
+  )(clusterOf: I => ClusterId): ServerEndpoint[Fs2Streams[F], F] = {
+    val compiled = EndpointAuthorization.compile(internal)
     publicEndpoint[F, I](internal)
       .errorOut(statusCode)
       .serverSecurityLogic[StreamAuthorization.Authorized, F](request =>
-        StreamAuthorization.authorize[F](request, internal, rbac)
+        StreamAuthorization.authorize[F](request, internal, compiled, rbac)
       )
       .serverLogicSuccess(authorized =>
         input =>
@@ -65,6 +73,7 @@ private[api] object StreamRelay {
             relay[F, I](internal, client, authorized, input, clusterOf(input), upstreamName, signals)
           )
       )
+  }
 
   def relay[F[_]: Async, I](
       internal: Endpoint[SignedPrincipal, I, ErrorEnvelope, Stream[F, Byte], Fs2Streams[F]],
@@ -113,16 +122,21 @@ private[api] object StreamRelay {
     *
     * A service that refuses a stream before it starts — a ksql statement that is not a push query, a browse
     * naming a topic that does not exist, a cursor combined with a seek — answers with a typed error response,
-    * which the client raises through the body as [[SttpServiceClient.UpstreamRejection]]. That error *is* the
-    * upstream's own answer, with its own code, message and retryability, so it is the one sent: rendering it
-    * as "the service could not be reached" told the user to wait for an outage that was not happening.
+    * which the client raises through the body as a [[TypedStreamRejection]] (such as
+    * `SttpServiceClient.UpstreamRejection`). Upstream transport wrappers may likewise raise an
+    * [[UpstreamFailure]] (carrying e.g. `CircuitOpen` or `Timeout`) or a timeout cause recognised by
+    * [[UpstreamInstrumentation.isTimeoutCause]]. Preserving those typed errors ensures the browser sees the
+    * actual code, message, and retryability rather than a generic "unreachable" fallback.
     *
     * Anything else — a connection that died mid-body, a clean close with nothing terminal — is the case the
     * fallback was written for, and the gateway genuinely does not know more than that the stream stopped.
     */
   private[api] def terminalErrorOf(failure: Option[Throwable], upstreamName: String): KuiError =
     failure match {
-      case Some(SttpServiceClient.UpstreamRejection(typed)) => typed
+      case Some(typed: TypedStreamRejection) => typed.error
+      case Some(UpstreamFailure(typed)) => typed
+      case Some(other) if UpstreamInstrumentation.isTimeoutCause(other) =>
+        InfrastructureError.Timeout(upstreamName, 0L)
       case _ => InfrastructureError.Unreachable(upstreamName, "the stream ended without saying why")
     }
 }

@@ -1,8 +1,12 @@
 package kui.testkit.kafka
 
+import java.time.Duration
+
+import scala.annotation.tailrec
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
+import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
@@ -13,6 +17,12 @@ import org.apache.kafka.clients.admin.{
   UserScramCredentialUpsertion
 }
 import org.apache.kafka.common.KafkaFuture
+import org.apache.kafka.common.errors.{
+  AuthenticationException,
+  AuthorizationException,
+  InvalidRequestException,
+  UnsupportedVersionException
+}
 
 /** Creates the SCRAM user the SASL fixture authenticates as, on a broker that is already running.
   *
@@ -38,6 +48,9 @@ object ScramProvisioner {
     */
   private val Attempts: Int = 20
   private val RetryDelay: FiniteDuration = 500.millis
+  private val MaxCauseDepth: Int = 16
+  private[kafka] val CloseTimeout: Duration = Duration.ofSeconds(5)
+  private[kafka] val ProvisionTimeout: FiniteDuration = 30.seconds
 
   def create[F[_]: Async](bootstrap: String, admin: ScramCredentials, user: ScramCredentials): F[Unit] = {
     val properties = Map(
@@ -53,16 +66,20 @@ object ScramProvisioner {
 
     val adminResource = Resource.make(
       Async[F].blocking(Admin.create(properties.map((key, value) => key -> (value: Object)).asJava))
-    )(client => Async[F].blocking(client.close()))
+    )(closeAdmin[F])
 
-    provisionWith(adminResource, user, Attempts, RetryDelay)
+    provisionWith(adminResource, user, Attempts, RetryDelay, ProvisionTimeout)
   }
+
+  private[kafka] def closeAdmin[F[_]: Async](client: Admin): F[Unit] =
+    Async[F].blocking(client.close(CloseTimeout))
 
   private[kafka] def provisionWith[F[_]: Async](
       adminResource: Resource[F, Admin],
       user: ScramCredentials,
       attempts: Int,
-      retryDelay: FiniteDuration
+      retryDelay: FiniteDuration,
+      timeout: FiniteDuration = ProvisionTimeout
   ): F[Unit] = {
     val upsert: UserScramCredentialAlteration = UserScramCredentialUpsertion(
       user.username,
@@ -70,23 +87,25 @@ object ScramProvisioner {
       user.password
     )
 
-    adminResource.use { client =>
-      retrying(attempts, retryDelay) {
-        Resource
-          .makeCase(Async[F].delay(client.alterUserScramCredentials(List(upsert).asJava))) {
-            case (_, Resource.ExitCase.Succeeded) => Async[F].unit
-            case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
-              Async[F].delay {
-                result.values().values().asScala.foreach { future =>
-                  if !future.isDone then {
-                    val _ = future.cancel(true)
+    adminResource
+      .use { client =>
+        retrying(attempts, retryDelay) {
+          Resource
+            .makeCase(Async[F].delay(client.alterUserScramCredentials(List(upsert).asJava))) {
+              case (_, Resource.ExitCase.Succeeded) => Async[F].unit
+              case (result, Resource.ExitCase.Errored(_) | Resource.ExitCase.Canceled) =>
+                Async[F].delay {
+                  result.values().values().asScala.foreach { future =>
+                    if !future.isDone then {
+                      val _ = future.cancel(true)
+                    }
                   }
                 }
-              }
-          }
-          .use(result => awaitVoid(Async[F].pure(result.all())))
+            }
+            .use(result => awaitVoid(Async[F].pure(result.all())))
+        }
       }
-    }
+      .timeout(timeout)
   }
 
   private[kafka] def awaitVoid[F[_]: Async](make: F[KafkaFuture[Void]]): F[Unit] =
@@ -109,10 +128,29 @@ object ScramProvisioner {
 
   /** One retry loop, written out rather than pulled in, because the only thing being retried is "the broker
     * is not quite listening yet" and the only sensible response to the last failure is to let it out.
+    * Permanent Kafka auth/protocol/request errors fail fast without sleeping.
     */
   private def retrying[F[_]: Async](attempts: Int, retryDelay: FiniteDuration)(action: F[Unit]): F[Unit] =
     action.handleErrorWith { error =>
-      if attempts <= 1 then Async[F].raiseError(error)
+      if attempts <= 1 || isPermanentError(error) then Async[F].raiseError(error)
       else Async[F].sleep(retryDelay) *> retrying(attempts - 1, retryDelay)(action)
     }
+
+  private[kafka] def isPermanentError(error: Throwable): Boolean = {
+    @tailrec
+    def loop(current: Throwable, remaining: Int): Boolean =
+      current match {
+        case _: AuthenticationException | _: AuthorizationException | _: InvalidRequestException |
+            _: UnsupportedVersionException =>
+          true
+        case _ if remaining <= 0 => false
+        case _ =>
+          Option(current.getCause) match {
+            case Some(cause) if cause ne current => loop(cause, remaining - 1)
+            case _ => false
+          }
+      }
+
+    loop(error, MaxCauseDepth)
+  }
 }

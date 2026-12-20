@@ -3,7 +3,6 @@ package kui.cluster.infrastructure
 import java.net.InetAddress
 
 import scala.concurrent.duration.*
-import scala.util.Try
 
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.std.Semaphore
@@ -35,7 +34,7 @@ final class ConnectivityProbeAdapter[F[_]] private (
     logger: StructuredLogger[F],
     bulkhead: Option[Semaphore[F]],
     urlPolicy: UrlPolicy,
-    resolve: String => Array[InetAddress]
+    resolve: String => F[Array[InetAddress]]
 )(using Async[F])
     extends ConnectivityProbe[F] {
 
@@ -47,7 +46,7 @@ final class ConnectivityProbeAdapter[F[_]] private (
       admin: Resource[F, adm.ClusterAdmin[F]],
       logger: StructuredLogger[F]
   )(using Async[F]) =
-    this(admin, logger, None, UrlPolicy.Dev, InetAddress.getAllByName)
+    this(admin, logger, None, UrlPolicy.Dev, host => Async[F].blocking(InetAddress.getAllByName(host)))
 
   def probe(profile: ClusterProfile): F[Connectivity] = {
     val bound = ConnectivityProbeAdapter.timeoutFor(profile)
@@ -116,16 +115,17 @@ final class ConnectivityProbeAdapter[F[_]] private (
         }
 
   private def checkResolvedHost(host: String): F[ConnectivityProbeAdapter.PolicyVerdict] =
-    Async[F]
-      .blocking(Try(resolve(host).toList).toOption)
-      .map {
-        case None => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-        case Some(Nil) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
-        case Some(addresses) =>
-          if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
-            ConnectivityProbeAdapter.PolicyVerdict.Allowed
-          else ConnectivityProbeAdapter.PolicyVerdict.Refused
-      }
+    resolve(host).attempt.map {
+      case Left(_) => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+      case Right(resolved) =>
+        resolved.toList match {
+          case Nil => ConnectivityProbeAdapter.PolicyVerdict.Unresolvable
+          case addresses =>
+            if addresses.forall(UrlPolicy.allowsAddress(_, urlPolicy)) then
+              ConnectivityProbeAdapter.PolicyVerdict.Allowed
+            else ConnectivityProbeAdapter.PolicyVerdict.Refused
+        }
+    }
 
   private def refused(
       profile: ClusterProfile,
@@ -163,6 +163,21 @@ object ConnectivityProbeAdapter {
       maxConcurrentProbes: Int,
       urlPolicy: UrlPolicy,
       resolve: String => Array[InetAddress]
+  ): Resource[F, ConnectivityProbeAdapter[F]] =
+    resourceWithEffectResolver[F](
+      admin,
+      logger,
+      maxConcurrentProbes,
+      urlPolicy,
+      host => Async[F].blocking(resolve(host))
+    )
+
+  private[infrastructure] def resourceWithEffectResolver[F[_]: Async](
+      admin: Resource[F, adm.ClusterAdmin[F]],
+      logger: StructuredLogger[F],
+      maxConcurrentProbes: Int,
+      urlPolicy: UrlPolicy,
+      resolve: String => F[Array[InetAddress]]
   ): Resource[F, ConnectivityProbeAdapter[F]] = {
     require(maxConcurrentProbes > 0, "maxConcurrentProbes must be positive")
     Resource.eval(Semaphore[F](maxConcurrentProbes.toLong)).map { semaphore =>

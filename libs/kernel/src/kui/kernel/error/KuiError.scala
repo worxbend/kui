@@ -265,8 +265,9 @@ object KuiError {
         ErrorCode.Validation | ErrorCode.ReadOnly | ErrorCode.ConnectRebalancing | ErrorCode.GroupNotFound |
         ErrorCode.GroupNotEmpty | ErrorCode.InvalidState | ErrorCode.FilterCompile |
         ErrorCode.ConnectorOffsets | ErrorCode.Unsupported | ErrorCode.Forbidden | ErrorCode.Unauthenticated |
-        ErrorCode.CursorExpired | ErrorCode.CursorInvalid | ErrorCode.CursorTooLarge |
-        ErrorCode.ConfigVersionConflict | ErrorCode.StoreNotConfigured | ErrorCode.RouteNotFound =>
+        ErrorCode.AuthRateLimited | ErrorCode.CursorExpired | ErrorCode.CursorInvalid |
+        ErrorCode.CursorTooLarge | ErrorCode.ConfigVersionConflict | ErrorCode.StoreNotConfigured |
+        ErrorCode.RouteNotFound =>
       false
   }
 

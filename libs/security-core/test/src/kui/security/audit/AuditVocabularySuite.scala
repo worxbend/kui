@@ -38,6 +38,11 @@ final class AuditVocabularySuite extends FunSuite {
       assert(op.nonEmpty)
       assertEquals(op, op.toLowerCase)
     }
+    assertEquals(MutationKind.AcknowledgeAlert.operation, "alerts.event.acknowledge")
+    assertEquals(MutationKind.PauseConnector.operation, "connect.connector.pause")
+    assertEquals(MutationKind.ResumeConnector.operation, "connect.connector.resume")
+    assertEquals(MutationKind.RestartConnector.operation, "connect.connector.restart")
+    assertEquals(MutationKind.RunKsqlStatement.operation, "ksql.statement")
   }
 
   test("MutationOutcome labels are distinct and match the documented wire vocabulary") {

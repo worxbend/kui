@@ -1,5 +1,7 @@
 package kui.serde
 
+import scala.compiletime.asMatchable
+import scala.util.hashing.MurmurHash3
 import scala.util.matching.Regex
 
 import kui.kernel.TopicName
@@ -31,8 +33,38 @@ import kui.kernel.error.{ApplicationError, KuiError}
   */
 object SerdeResolution {
 
-  /** One `topicKeysPattern` or `topicValuesPattern` entry, resolved to the serde it selects. */
-  final case class PatternRule(pattern: Regex, serde: SerdeName, target: Target)
+  /** One `topicKeysPattern` or `topicValuesPattern` entry, resolved to the serde it selects.
+    *
+    * Structural equality compares the underlying compiled regex pattern text and flags rather than JVM
+    * reference identity on `scala.util.matching.Regex`, so equal rules, [[Rules]], and [[SerdeProfile]]
+    * values satisfy `equals`/`hashCode` laws and work reliably as `Set` elements and `Map` keys.
+    */
+  final case class PatternRule(pattern: Regex, serde: SerdeName, target: Target) {
+
+    override def equals(other: Any): Boolean =
+      other.asMatchable match {
+        case that: PatternRule =>
+          (this eq that) || (
+            pattern.pattern.pattern == that.pattern.pattern.pattern &&
+              pattern.pattern.flags == that.pattern.pattern.flags &&
+              serde == that.serde &&
+              target == that.target
+          )
+        case _ => false
+      }
+
+    override def hashCode(): Int = {
+      val h0 = MurmurHash3.mix(MurmurHash3.productSeed, pattern.pattern.pattern.hashCode)
+      val h1 = MurmurHash3.mix(h0, pattern.pattern.flags)
+      val h2 = MurmurHash3.mix(h1, serde.hashCode)
+      val h3 = MurmurHash3.mix(h2, target.hashCode)
+      MurmurHash3.finalizeHash(h3, 4)
+    }
+  }
+
+  object PatternRule {
+    given CanEqual[PatternRule, PatternRule] = CanEqual.derived
+  }
 
   final case class Rules(
       patterns: List[PatternRule],
@@ -42,6 +74,8 @@ object SerdeResolution {
 
   object Rules {
     val empty: Rules = Rules(Nil, None, None)
+
+    given CanEqual[Rules, Rules] = CanEqual.derived
   }
 
   def resolve(

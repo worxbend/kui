@@ -200,8 +200,8 @@ object StoredUserDirectory {
         ErrorCode.Validation | ErrorCode.ConnectRebalancing | ErrorCode.GroupNotFound |
         ErrorCode.GroupNotEmpty | ErrorCode.InvalidState | ErrorCode.FilterCompile |
         ErrorCode.ConnectorOffsets | ErrorCode.Forbidden | ErrorCode.Unauthenticated |
-        ErrorCode.CursorExpired | ErrorCode.CursorInvalid | ErrorCode.CursorTooLarge |
-        ErrorCode.RouteNotFound =>
+        ErrorCode.AuthRateLimited | ErrorCode.CursorExpired | ErrorCode.CursorInvalid |
+        ErrorCode.CursorTooLarge | ErrorCode.RouteNotFound =>
       UpdateFailure.Unavailable(error.message)
   }
 

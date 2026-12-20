@@ -2,6 +2,8 @@ package kui.consumer.infrastructure
 
 import java.time.Instant
 
+import scala.util.Try
+
 import cats.data.EitherT
 import cats.effect.kernel.Async
 import cats.effect.kernel.implicits.parallelForGenSpawn
@@ -19,7 +21,7 @@ import kui.kafka.admin.{
 }
 import kui.kafka.{BatchResult, SkipReason}
 import kui.kernel.cluster.ClusterConnection
-import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.group.GroupState
 import kui.kernel.{GroupId, Offset, TopicPartition}
 
@@ -194,6 +196,23 @@ object KafkaGroupAdminPort {
       val partitions = scope.partitions
 
       (for {
+        atEpochMilli <- EitherT.fromEither[F](
+          at.traverse { instant =>
+            Try(instant.toEpochMilli).toOption
+              .filter(_ >= 0L)
+              .toRight(
+                ApplicationError.Invalid(
+                  s"timestamp must be between ${Instant.EPOCH} and ${Instant.ofEpochMilli(Long.MaxValue)}",
+                  List(
+                    FieldError.of(
+                      "timestamp",
+                      s"must be between ${Instant.EPOCH} and ${Instant.ofEpochMilli(Long.MaxValue)}"
+                    )
+                  )
+                ): KuiError
+              )
+          }
+        )
         offline <- EitherT(offsets.leaderless(connection, partitions))
         askable = partitions.diff(offline)
         begin <- EitherT(
@@ -211,12 +230,12 @@ object KafkaGroupAdminPort {
             .committedOffsets(connection, List(group), Some(partitions), requireStable = true)
             .map(_.flatMap(requireResult(_, group, MissingResource.Group)))
         )
-        timestamps <- at match {
+        timestamps <- atEpochMilli match {
           case None => EitherT.pure[F, KuiError](Map.empty[TopicPartition, Option[Offset]])
-          case Some(instant) =>
+          case Some(epochMilli) =>
             EitherT(
               offsets
-                .offsetsForTimes(connection, askable.map(_ -> instant.toEpochMilli).toMap)
+                .offsetsForTimes(connection, askable.map(_ -> epochMilli).toMap)
                 .map(_.flatMap(requireResults(_, askable, MissingResource.TopicPartition)))
             )
         }

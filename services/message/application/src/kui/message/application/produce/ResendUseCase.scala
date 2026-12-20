@@ -70,7 +70,7 @@ object ResendUseCase {
     new ResendUseCase[F] {
 
       def resend(principal: Principal, request: ResendRequest): F[Either[KuiError, ResendResult]] =
-        guard.guard(
+        guard.guardPrepared(
           principal = principal,
           cluster = request.cluster,
           kind = MutationKind.Resend,
@@ -81,39 +81,53 @@ object ResendUseCase {
             "until" -> request.source.offsets.until.value.toString,
             "keepHeaders" -> request.keepHeaders.toString
           )
-        ) {
-          within(request, limits) match {
-            case Left(error) => error.asLeft[ResendResult].pure[F]
-            case Right(()) =>
-              producers.forCluster(request.cluster).use {
-                case Left(error) => error.asLeft[ResendResult].pure[F]
-                case Right(producer) => copy(producer, request)
-              }
-          }
-        }
+        )(prepare(request))(dispatch(request, _))
 
-      /** Read the window, then write what came back.
+      /** Validate limits and the destination's partition count, release the producer before scanning, and
+        * then read the source window.
         *
         * The destination's partition count is checked *first*, before a single source record is read, because
         * reading a million records and only then discovering there is nowhere to put them is the expensive
-        * way to fail.
+        * way to fail. Releasing the producer immediately after validation ensures a long consumer scan never
+        * holds a producer bulkhead permit open while zero writes are in flight.
         */
-      private def copy(
-          producer: RecordProducer[F],
-          request: ResendRequest
-      ): F[Either[KuiError, ResendResult]] =
-        producer.partitionCount(request.destination.topic).flatMap {
-          case Left(error) => error.asLeft[ResendResult].pure[F]
-          case Right(partitions) =>
-            ProduceUseCase.partitionWithin(
-              request.destination.partition,
-              partitions,
-              request.destination.topic
-            ) match {
-              case Left(error) => error.asLeft[ResendResult].pure[F]
-              case Right(_) => read(request).flatMap(_.flatTraverse(write(producer, request, _)))
+      private def prepare(request: ResendRequest): F[Either[KuiError, List[RawRecord]]] =
+        within(request, limits) match {
+          case Left(error) => error.asLeft[List[RawRecord]].pure[F]
+          case Right(()) =>
+            validateDestination(request).flatMap {
+              case Left(error) => error.asLeft[List[RawRecord]].pure[F]
+              case Right(()) => read(request)
             }
         }
+
+      private def validateDestination(request: ResendRequest): F[Either[KuiError, Unit]] =
+        producers.forCluster(request.cluster).use {
+          case Left(error) => error.asLeft[Unit].pure[F]
+          case Right(producer) =>
+            producer
+              .partitionCount(request.destination.topic)
+              .map(
+                _.flatMap(partitions =>
+                  ProduceUseCase.partitionWithin(
+                    request.destination.partition,
+                    partitions,
+                    request.destination.topic
+                  )
+                )
+              )
+        }
+
+      private def dispatch(
+          request: ResendRequest,
+          source: List[RawRecord]
+      ): F[Either[KuiError, ResendResult]] =
+        if source.isEmpty then ResendResult(0L, 0L, Nil).asRight[KuiError].pure[F]
+        else
+          producers.forCluster(request.cluster).use {
+            case Left(error) => error.asLeft[ResendResult].pure[F]
+            case Right(producer) => write(producer, request, source)
+          }
 
       /** The source window, as raw records.
         *

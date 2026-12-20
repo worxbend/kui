@@ -10,7 +10,7 @@ import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import cats.{Applicative, Functor}
-import fs2.Stream
+import fs2.{Chunk, Stream}
 
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
@@ -1475,6 +1475,281 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       val consumed = produced.collect { case c: BrowseEvent.Consumed => c }.last
       assertEquals(consumed.read, 2L)
       assertEquals(consumed.bytes, 9L)
+    }
+  }
+
+  test("makeWithDeadline stops slow per-record decoding across a buffered FS2 chunk at budget.deadline") {
+    val chunkRecords = Vector.tabulate(50)(idx => raw(idx.toLong, s"msg-$idx"))
+    val singleChunkSource: RecordSource[IO] = new RecordSource[IO] {
+      override def scan(
+          request: BrowseRequest,
+          budget: PollBudget,
+          upperOffsets: Map[PartitionId, Offset]
+      ): Stream[IO, ScanEvent] =
+        Stream.chunk(Chunk.from(chunkRecords.map(ScanEvent.Record.apply))) ++
+          Stream.emit(ScanEvent.Completed(ScanCompletion.End))
+
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+        Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+      def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+        IO.pure(Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(0L))))
+    }
+
+    val slowSerdes: SerdeSource[IO] = new SerdeSource[IO] {
+      def decode(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      ): IO[(Decoded, Option[String])] =
+        IO.raiseError(new AssertionError("BrowseUseCase must call decodeWithError"))
+
+      override def decodeWithError(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      )(using F: Functor[IO]): IO[(Decoded, Option[DecodeError])] = {
+        val delay = if target == Target.Value then IO.sleep(100.millis) else IO.unit
+        delay.as(
+          (
+            Decoded(bytes.fold("")(new String(_, "UTF-8")), PayloadKind.Text, SerdeName.String, Map.empty),
+            None
+          )
+        )
+      }
+
+      def serialize(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          properties: Map[String, String],
+          text: Option[String]
+      ): IO[Either[KuiError, Option[Array[Byte]]]] = IO.pure(Right(None))
+
+      def choices(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          use: SerdeUse
+      ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+    }
+
+    val tightBudget = PollBudget.unsafe(1000, 1L << 20, 250.millis)
+    val browse = BrowseUseCase.makeWithDeadline[IO](
+      clusters,
+      slowSerdes,
+      singleChunkSource,
+      CursorCodec.hmacSha256[IO](key),
+      FilterSource.unsupported[IO],
+      RecordMasking.none[IO]
+    )
+
+    val program = for {
+      started <- IO.monotonic
+      produced <- browse.browse(request(limit = 50), tightBudget).compile.toList
+      finished <- IO.monotonic
+      token = produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(cursor))) => cursor
+        case other => fail(s"expected Finished(Budget, Some(cursor)), got $other")
+      }
+      decoded <- CursorCodec.hmacSha256[IO](key).decode(token, (cluster, topic), Instant.EPOCH)
+    } yield (finished - started, delivered(produced), decoded.map(_.perPartitionNext))
+
+    TestControl.executeEmbed(program).map { case (elapsed, rows, nextOffsets) =>
+      assertEquals(elapsed, 250.millis)
+      assertEquals(rows, List("msg-0", "msg-1"))
+      assertEquals(nextOffsets, Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(2L))))
+    }
+  }
+
+  test("makeWithDeadline still emits Consumed and Finished when upstream scan has its own interruptAfter") {
+    val chunkRecords = Vector.tabulate(50)(idx => raw(idx.toLong, s"msg-$idx"))
+    val interruptingSource: RecordSource[IO] = new RecordSource[IO] {
+      override def scan(
+          request: BrowseRequest,
+          budget: PollBudget,
+          upperOffsets: Map[PartitionId, Offset]
+      ): Stream[IO, ScanEvent] =
+        Stream.eval(Ref.of[IO, Boolean](false)).flatMap { terminated =>
+          val reading = (Stream.chunk(Chunk.from(chunkRecords.map(ScanEvent.Record.apply))) ++
+            Stream.emit(ScanEvent.Completed(ScanCompletion.End)))
+            .covary[IO]
+            .interruptAfter(budget.deadline)
+            .evalTap {
+              case ScanEvent.Completed(_) | ScanEvent.Failed(_) => terminated.set(true)
+              case ScanEvent.Record(_) => IO.unit
+            }
+          val fallback = Stream
+            .eval(terminated.get)
+            .flatMap(done =>
+              if done then Stream.empty else Stream.emit(ScanEvent.Completed(ScanCompletion.Deadline))
+            )
+          reading ++ fallback
+        }
+
+      def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, Either[KuiError, RawRecord]] =
+        Stream.raiseError[IO](new AssertionError("BrowseUseCase must consume scan, not browse"))
+
+      def assignedStarts(request: BrowseRequest): IO[Either[KuiError, Map[PartitionId, Offset]]] =
+        IO.pure(Right(Map(PartitionId.unsafe(0) -> Offset.unsafe(0L))))
+    }
+
+    val slowSerdes: SerdeSource[IO] = new SerdeSource[IO] {
+      def decode(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      ): IO[(Decoded, Option[String])] =
+        IO.raiseError(new AssertionError("BrowseUseCase must call decodeWithError"))
+
+      override def decodeWithError(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      )(using F: Functor[IO]): IO[(Decoded, Option[DecodeError])] =
+        (if target == Target.Value then IO.sleep(100.millis) else IO.unit).as(
+          (
+            Decoded(bytes.fold("")(new String(_, "UTF-8")), PayloadKind.Text, SerdeName.String, Map.empty),
+            None
+          )
+        )
+
+      def serialize(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          properties: Map[String, String],
+          text: Option[String]
+      ): IO[Either[KuiError, Option[Array[Byte]]]] = IO.pure(Right(None))
+
+      def choices(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          use: SerdeUse
+      ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+    }
+
+    val tightBudget = PollBudget.unsafe(1000, 1L << 20, 250.millis)
+    val browse = BrowseUseCase.makeWithDeadline[IO](
+      clusters,
+      slowSerdes,
+      interruptingSource,
+      CursorCodec.hmacSha256[IO](key),
+      FilterSource.unsupported[IO],
+      RecordMasking.none[IO]
+    )
+
+    TestControl.executeEmbed(browse.browse(request(limit = 50), tightBudget).compile.toList).map { produced =>
+      assertEquals(delivered(produced), List("msg-0", "msg-1"))
+      assert(produced.exists {
+        case _: BrowseEvent.Consumed => true
+        case _ => false
+      })
+      assert(produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(_))) => true
+        case _ => false
+      })
+    }
+  }
+
+  test("makeWithDeadline does not interrupt live tails when budget.deadline passes") {
+    val slowSerdes: SerdeSource[IO] = new SerdeSource[IO] {
+      def decode(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      ): IO[(Decoded, Option[String])] =
+        IO.pure(
+          (
+            Decoded(bytes.fold("")(new String(_, "UTF-8")), PayloadKind.Text, SerdeName.String, Map.empty),
+            None
+          )
+        )
+
+      override def decodeWithError(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          bytes: Option[Array[Byte]]
+      )(using F: Functor[IO]): IO[(Decoded, Option[DecodeError])] =
+        (if target == Target.Value then IO.sleep(100.millis) else IO.unit).as(
+          (
+            Decoded(bytes.fold("")(new String(_, "UTF-8")), PayloadKind.Text, SerdeName.String, Map.empty),
+            None
+          )
+        )
+
+      def serialize(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          requested: Option[SerdeName],
+          properties: Map[String, String],
+          text: Option[String]
+      ): IO[Either[KuiError, Option[Array[Byte]]]] = IO.pure(Right(None))
+
+      def choices(
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Target,
+          use: SerdeUse
+      ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+    }
+
+    val tightBudget = PollBudget.unsafe(1000, 1L << 20, 50.millis)
+    val records = List(raw(0L, "a"), raw(1L, "b"), raw(2L, "c")).map(_.asRight[KuiError])
+    val browse = BrowseUseCase.makeWithDeadline[IO](
+      clusters,
+      slowSerdes,
+      source(records),
+      CursorCodec.hmacSha256[IO](key),
+      FilterSource.unsupported[IO],
+      RecordMasking.none[IO]
+    )
+
+    TestControl.executeEmbed(
+      browse.browse(request(limit = 1, live = true), tightBudget).compile.toList.map { produced =>
+        assertEquals(delivered(produced), List("a", "b", "c"))
+      }
+    )
+  }
+
+  test("BrowseUseCase.make stops on the ProgressEvery clock read once elapsed reaches budget.deadline") {
+    val records = List.tabulate(BrowseUseCase.ProgressEvery * 2)(idx => raw(idx.toLong, s"v-$idx"))
+    val tightBudget = PollBudget.unsafe(1000, 1L << 20, 1.second)
+
+    for {
+      calls <- Ref.of[IO, Int](0)
+      clock = new CountingClock(calls)
+      browse = BrowseUseCase.make[IO](
+        clusters,
+        serdes("<nothing fails>"),
+        source(records.map(_.asRight[KuiError])),
+        CursorCodec.hmacSha256[IO](key),
+        FilterSource.unsupported[IO],
+        RecordMasking.none[IO]
+      )(using summon[Concurrent[IO]], clock)
+      produced <- browse.browse(request(limit = BrowseUseCase.ProgressEvery * 2), tightBudget).compile.toList
+    } yield {
+      assertEquals(delivered(produced).size, BrowseUseCase.ProgressEvery)
+      assert(produced.lastOption match {
+        case Some(BrowseEvent.Finished(BrowseEnd.Budget, Some(_))) => true
+        case _ => false
+      })
     }
   }
 }

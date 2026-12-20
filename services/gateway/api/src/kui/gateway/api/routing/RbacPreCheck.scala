@@ -1,9 +1,12 @@
 package kui.gateway.api.routing
 
+import scala.annotation.unused
+
 import cats.Applicative
 import cats.syntax.all.*
 import sttp.tapir.AnyEndpoint
 
+import kui.contracts.rbac.EndpointAuthorization
 import kui.kernel.ClusterId
 import kui.kernel.error.KuiError
 import kui.security.Principal
@@ -31,6 +34,20 @@ trait RbacPreCheck[F[_]] {
       cluster: Option[ClusterId],
       requestSegments: List[String]
   ): F[Either[KuiError, Unit]]
+
+  /** Precompiled counterpart to [[check]], avoiding per-request Tapir AST traversals when the router has
+    * already compiled the endpoint template via [[EndpointAuthorization.compile]].
+    *
+    * Defaults to [[check]] for full compatibility with custom implementations and test doubles.
+    */
+  def checkCompiled(
+      principal: Principal,
+      @unused compiled: EndpointAuthorization.Compiled,
+      endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String]
+  ): F[Either[KuiError, Unit]] =
+    check(principal, endpoint, cluster, requestSegments)
 }
 
 object RbacPreCheck {

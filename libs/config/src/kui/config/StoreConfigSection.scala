@@ -125,12 +125,13 @@ private[config] object StoreConfigSection {
         field(key, "a comma-separated list of host:port entries", readBootstrapServers),
         layers
       )
-      val properties = propertiesUnder(layers, "kui.store.kafka.properties")
-      ClusterSecurityConfig
-        .decode("kui.store.kafka.security", layers.first, policy)
-        .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
-        .map(_.andThen(identity))
-        .map(security => (servers, security).mapN((s, sec) => Some(StoreKafkaConfig(s, sec, properties))))
+      for {
+        properties <- resolvePropertiesUnder[F](layers, "kui.store.kafka.properties")
+        security <- ClusterSecurityConfig
+          .decode("kui.store.kafka.security", layers.first, policy)
+          .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
+          .map(_.andThen(identity))
+      } yield (servers, security, properties).mapN((s, sec, props) => Some(StoreKafkaConfig(s, sec, props)))
     }
   }
 

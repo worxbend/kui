@@ -1120,4 +1120,29 @@ final class AllInOneWiringSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("warnAboutRiskyMaskingPatterns logs WARN entries without leaking raw masking patterns") {
+    import kui.config.MaskingConfig
+    import kui.security.masking.{MaskingKind, MaskingRule}
+
+    val riskyCluster = unmeasuredCluster.copy(
+      masking = MaskingConfig(
+        List(MaskingRule.onFieldPattern(MaskingKind.Remove, "(sensitiveField+)+".r))
+      )
+    )
+    val config = AllInOneConfig.Default.copy(clusters = List(riskyCluster))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- AllInOneWiring.warnAboutRiskyMaskingPatterns[IO](logger, config)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.map(_.level), List("warn"))
+      assert(
+        entries.head.message.contains("cluster 'prod-eu' masking[0].fieldsNamePattern"),
+        entries.head.message
+      )
+      assert(!entries.head.message.contains("sensitiveField"), entries.head.message)
+    }
+  }
 }

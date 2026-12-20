@@ -132,6 +132,11 @@ final class KuiErrorSuite extends FunSuite {
     // classification exists to prevent (ADR-039 §6).
     assert(!KuiError.InfrastructureCodes.contains(ErrorCode.StoreNotConfigured))
     assert(!KuiError.InfrastructureCodes.contains(ErrorCode.ConfigVersionConflict))
+    assert(!KuiError.InfrastructureCodes.contains(ErrorCode.AuthRateLimited))
+    assertEquals(
+      KuiError.remote(ErrorCode.AuthRateLimited, "too many attempts").isInstanceOf[ApplicationError],
+      true
+    )
 
     List(
       ErrorCode.StoreUnavailable,

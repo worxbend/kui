@@ -590,6 +590,68 @@ final class GatewayWiringSuite extends KuiIOSuite {
     }
   }
 
+  test("principals rejects duplicate key ids and blank key ids atomically") {
+    val dupKeys = List(
+      PrincipalKeyConfig("k1", Secret("a" * 32), Instant.EPOCH),
+      PrincipalKeyConfig("k1", Secret("b" * 32), Instant.parse("2027-01-01T00:00:00Z"))
+    )
+    val dupResult = GatewayWiring.principals[IO](
+      GatewayServiceConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(principalKeys = dupKeys)
+      )
+    )
+    dupResult match {
+      case Left(problem) =>
+        assert(problem.contains("kui.gateway.principalKeys"), problem)
+        assert(problem.contains("principal key id 'k1' is configured more than once"), problem)
+      case Right(_) =>
+        fail("duplicate principal key ids must be rejected by GatewayWiring.principals")
+    }
+
+    val blankKid = List(PrincipalKeyConfig("  ", Secret("a" * 32), Instant.EPOCH))
+    val blankResult = GatewayWiring.principals[IO](
+      GatewayServiceConfig.Default.copy(
+        gateway = GatewayConfig.Default.copy(principalKeys = blankKid)
+      )
+    )
+    blankResult match {
+      case Left(problem) =>
+        assert(problem.contains("kui.gateway.principalKeys"), problem)
+        assert(problem.contains("key id"), problem)
+      case Right(_) =>
+        fail("blank principal key id must be rejected by GatewayWiring.principals")
+    }
+  }
+
+  test("warnIfRiskyRbacPatterns logs WARN entries for ReDoS-prone RBAC regexes") {
+    import kui.security.rbac.{Action, RbacPolicy, Resource as RbacResource, ResourcePattern, Role}
+
+    val risky = ResourcePattern.compile("(orders+)+").fold(err => fail(err), identity)
+    val config = GatewayServiceConfig.Default.copy(
+      rbac = RbacPolicy(
+        roles = List(
+          Role(
+            name = kui.kernel.RoleName.unsafe("ops"),
+            clusters = Set(ClusterId.unsafe("prod-eu")),
+            subjects = Nil,
+            permissions = List(RbacPolicy.permission(RbacResource.Topic, Some(risky), Set(Action.TopicView)))
+          )
+        ),
+        defaultRole = None
+      )
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      _ <- GatewayWiring.warnIfRiskyRbacPatterns[IO](logger, config)
+      entries <- logger.entries
+    } yield {
+      assertEquals(entries.map(_.level), List("warn"))
+      assert(entries.head.message.contains("rbac role 'ops' permission TOPIC"), entries.head.message)
+      assert(entries.head.message.contains("(orders+)+"), entries.head.message)
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // The principal codec a standalone gateway starts with
   //

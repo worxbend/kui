@@ -190,4 +190,46 @@ final class JsonSchemaPayloadSuite extends FunSuite {
     assert(JsonSchemaPayload.encode(parsedBare, """{"count":3}""").isRight)
     assert(JsonSchemaPayload.encode(parsedBare, """{"count":0}""").isLeft)
   }
+
+  test("encode rejects empty, whitespace, trailing-garbage, and concatenated JSON even on typeless schemas") {
+    val typelessSchemas = List(
+      "{}",
+      """{"properties":{"id":{"type":"string"}}}"""
+    ).map(defn => JsonSchemaPayload.parse(defn).fold(fail(_), identity))
+
+    val invalidPayloads = List(
+      "",
+      "   ",
+      "\n\t\r ",
+      """{"id":"1"} garbage""",
+      """{"id":"1"}{"id":"2"}""",
+      """{"id":"1"},"""
+    )
+
+    typelessSchemas.foreach { typeless =>
+      invalidPayloads.foreach { payload =>
+        val outcome = JsonSchemaPayload.encode(typeless, payload)
+        assert(outcome.isLeft, s"expected typeless schema encode to reject '$payload', got $outcome")
+        assert(outcome.left.exists(_.contains("not valid JSON")), s"payload='$payload' -> $outcome")
+      }
+    }
+  }
+
+  test("encode rejects malformed JSON with bounded non-reflecting errors that never echo raw tokens") {
+    val canary = "kUiS3cr3tJsonToken"
+    val malformedPayloads = List(
+      canary,
+      s"""{$canary: 1}""",
+      s"""{"id":"o-1"} $canary"""
+    )
+
+    malformedPayloads.foreach { payload =>
+      val outcome = JsonSchemaPayload.encode(schema, payload)
+      assert(outcome.isLeft, s"expected malformed payload '$payload' to fail, got $outcome")
+      val error = outcome.left.getOrElse("")
+      assert(error.contains("not valid JSON"), s"unexpected error for '$payload': $error")
+      assert(error.contains("line 1, column"), s"expected line/column position in error: $error")
+      assert(!error.contains(canary), s"canary token leaked into JSON Schema encode error: $error")
+    }
+  }
 }

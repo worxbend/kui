@@ -110,7 +110,7 @@ object Main extends IOApp {
       startedAt <- Resource.eval(Clock[IO].realTimeInstant)
       _ <- Resource.eval(GatewayWiring.startupLog[IO](logger, config, startedAt))
       codec <- principals
-      telemetry <- Telemetry.resource[IO](GatewayApi.ServiceName, config.telemetry)
+      telemetry <- Telemetry.resource[IO](GatewayApi.ServiceName, config.telemetry, logger)
       binding <- serverWithTelemetry(config, telemetry, logger, codec)
     } yield binding
 

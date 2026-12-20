@@ -3,7 +3,7 @@ package kui.message.application.produce
 import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
-import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.effect.testkit.TestControl
 
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
@@ -340,6 +340,140 @@ final class MutationAuditSuite extends KuiIOSuite {
     } yield {
       assertEquals(refused, List(MutationOutcome.Refused))
       assertEquals(failed, List(MutationOutcome.Failed))
+    }
+  }
+
+  test("guardPrepared does not write an Unknown audit record when cancelled during prepare") {
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+      prepareStarted <- Deferred[IO, Unit]
+      dispatched <- Ref.of[IO, Boolean](false)
+      running <- guard
+        .guardPrepared(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          prepareStarted.complete(()) >> IO.never[Either[KuiError, Int]]
+        )(_ => dispatched.set(true).as(Right(()): Either[KuiError, Unit]))
+        .start
+      _ <- prepareStarted.get
+      _ <- running.cancel
+      records <- audit.entries.get
+      wasDispatched <- dispatched.get
+    } yield {
+      assertEquals(records, Nil)
+      assert(!wasDispatched, "dispatch must not run when prepare was cancelled")
+    }
+  }
+
+  test("guardPrepared writes Unknown when cancelled during dispatch and audits prepare refusals and errors") {
+    val refusal = ApplicationError.Invalid("bad input", Nil)
+    val boom = new IllegalStateException("prepare failed")
+
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+      dispatchStarted <- Deferred[IO, Unit]
+      running <- guard
+        .guardPrepared(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          IO.pure(Right(42): Either[KuiError, Int])
+        )(_ => dispatchStarted.complete(()) >> IO.never[Either[KuiError, Unit]])
+        .start
+      _ <- dispatchStarted.get
+      _ <- running.cancel
+      refused <- guard.guardPrepared(
+        Caller,
+        ProduceRig.Cluster,
+        MutationKind.Produce,
+        ProduceRig.Topic.value
+      )(
+        IO.pure(Left(refusal): Either[KuiError, Int])
+      )(_ => IO.raiseError[Either[KuiError, Unit]](new AssertionError("dispatch must not run on Left")))
+      errored <- guard
+        .guardPrepared(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          IO.raiseError[Either[KuiError, Int]](boom)
+        )(_ => IO.raiseError[Either[KuiError, Unit]](new AssertionError("dispatch must not run on error")))
+        .attempt
+      records <- audit.entries.get
+    } yield {
+      assertEquals(refused, Left(refusal))
+      assert(errored.left.exists(_ eq boom))
+      assertEquals(
+        records.map(_.outcome),
+        List(MutationOutcome.Unknown, MutationOutcome.Refused, MutationOutcome.Failed)
+      )
+    }
+  }
+
+  test("guardPreparedResource releases acquired resource without Unknown when cancelled during prepare") {
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      logger <- FakeStructuredLogger[IO]
+      guard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), audit, logger)
+      released <- Ref.of[IO, Boolean](false)
+      prepareBlocked <- Deferred[IO, Unit]
+      prepareRes = Resource
+        .make(IO.unit)(_ => released.set(true))
+        .evalMap(_ => prepareBlocked.complete(()) >> IO.never[Either[KuiError, Unit]])
+      running <- guard
+        .guardPreparedResource(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+          prepareRes
+        )(_ => IO.raiseError[Either[KuiError, Unit]](new AssertionError("dispatch must not run")))
+        .start
+      _ <- prepareBlocked.get
+      _ <- running.cancel
+      wasReleased <- released.get
+      records <- audit.entries.get
+    } yield {
+      assert(wasReleased, "prepared resource must be released on cancellation")
+      assertEquals(records, Nil)
+    }
+  }
+
+  test("a logger that throws synchronously on read-only refusal or sink failure cannot break the result") {
+    val syncThrowingLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("sync logger blowup")
+      def error(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(msg: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(msg: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+    }
+    val brokenSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = IO.raiseError(new IllegalStateException("sink down"))
+    }
+
+    for {
+      audit <- ProduceRig.RecordingAudit.make
+      roGuard = MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = true), audit, syncThrowingLogger)
+      roResult <- roGuard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+        IO.pure(Right(()): Either[KuiError, Unit])
+      )
+      roRecords <- audit.entries.get
+      okGuard =
+        MutationGuard.make[IO](new ProduceRig.Profiles(readOnly = false), brokenSink, syncThrowingLogger)
+      okResult <- okGuard.guard(Caller, ProduceRig.Cluster, MutationKind.Produce, ProduceRig.Topic.value)(
+        IO.pure(Right(7): Either[KuiError, Int])
+      )
+    } yield {
+      assertEquals(roResult.left.map(_.code), Left(ErrorCode.ReadOnly))
+      assertEquals(roRecords.map(_.outcome), List(MutationOutcome.Refused))
+      assertEquals(okResult, Right(7))
     }
   }
 }

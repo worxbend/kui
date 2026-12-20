@@ -117,7 +117,7 @@ function decodeMessageDto(value: unknown): DecodeResult<MessageDto> {
       keySize,
       valueSize,
       headersSize,
-      ...(errors.value === undefined ? {} : { deserializeErrors: errors.value }),
+      deserializeErrors: errors.value,
     },
   };
 }
@@ -137,8 +137,8 @@ function decodePayload(value: unknown, name: "key" | "value"): DecodeResult<Payl
   return { ok: true, value: { kind, text, serde, properties } };
 }
 
-function decodeErrors(value: unknown): DecodeResult<readonly DecodeErrorDto[] | undefined> {
-  if (value === undefined) return { ok: true, value: undefined };
+function decodeErrors(value: unknown): DecodeResult<readonly DecodeErrorDto[]> {
+  if (value === undefined) return { ok: true, value: [] };
   if (!Array.isArray(value)) return { ok: false, cause: "deserializeErrors must be an array" };
 
   const errors: DecodeErrorDto[] = [];

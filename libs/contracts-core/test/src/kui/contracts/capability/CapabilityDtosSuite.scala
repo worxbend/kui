@@ -222,6 +222,7 @@ final class CapabilityDtosSuite extends FunSuite {
       ReasonCode.of(DomainError.InvariantViolation("bad input")),
       ReasonCode.Unknown
     )
+    assertEquals(ReasonCode.ofCode(ErrorCode.AuthRateLimited), ReasonCode.Unknown)
   }
 
   test("Schema[CapabilityState] declares a status discriminator and required status enum on every variant") {

@@ -1,6 +1,12 @@
 package kui.cluster.domain
 
-import kui.kernel.{BrokerId, TopicName}
+import scala.collection.immutable.TreeSet
+
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
+
+import kui.kernel.{BrokerId, ClusterId, TopicName}
+import kui.testkit.KuiSuite
 
 /** The fold behind every partition figure the cluster service publishes, and the refusal in front of it.
   *
@@ -8,7 +14,7 @@ import kui.kernel.{BrokerId, TopicName}
   * is publishing it when the sweep it came from was not whole, and that mistake is invisible on screen
   * because a partial sum is still a number.
   */
-final class PartitionCensusSuite extends munit.FunSuite {
+final class PartitionCensusSuite extends KuiSuite {
 
   private def broker(id: Int): BrokerId = BrokerId.unsafe(id)
 
@@ -126,5 +132,83 @@ final class PartitionCensusSuite extends munit.FunSuite {
 
     val expected = mixed.foldLeft(PartitionCensus.empty)(_.add(_))
     assertEquals(PartitionCensus.of(mixed), expected)
+  }
+
+  private val genBrokerId: Gen[BrokerId] = Gen.choose(1, 5).map(BrokerId.unsafe)
+
+  private val genPlacement: Gen[PartitionPlacement] =
+    for {
+      replicas <- Gen.choose(0, 4).flatMap(n => Gen.listOfN(n, genBrokerId)).map(_.toSet)
+      inSync <-
+        if replicas.isEmpty then Gen.const(Set.empty[BrokerId])
+        else Gen.someOf(replicas).map(_.toSet)
+      leader <-
+        if inSync.isEmpty then Gen.const(None)
+        else Gen.oneOf(Gen.const(None), Gen.oneOf(inSync.toSeq).map(Some(_)))
+    } yield PartitionPlacement(leader = leader, replicas = replicas, inSync = inSync)
+
+  private val genPlacements: Gen[List[PartitionPlacement]] =
+    Gen.choose(0, 12).flatMap(n => Gen.listOfN(n, genPlacement))
+
+  private val genCensus: Gen[PartitionCensus] = genPlacements.map(PartitionCensus.of)
+
+  property("combineIsAssociative") {
+    forAll(genCensus, genCensus, genCensus) { (a, b, c) =>
+      assertEquals(a.combine(b).combine(c), a.combine(b.combine(c)))
+    }
+  }
+
+  property("combineIsCommutative") {
+    forAll(genCensus, genCensus) { (a, b) =>
+      assertEquals(a.combine(b), b.combine(a))
+    }
+  }
+
+  property("emptyIsLeftAndRightIdentityForCombine") {
+    forAll(genCensus) { census =>
+      assertEquals(census.combine(PartitionCensus.empty), census)
+      assertEquals(PartitionCensus.empty.combine(census), census)
+    }
+  }
+
+  property("ofMatchesIncrementalAddAndIsHomomorphicUnderCombine") {
+    forAll(genPlacements, genPlacements) { (left, right) =>
+      val fromOf = PartitionCensus.of(left)
+      val fromAdd = left.foldLeft(PartitionCensus.empty)(_.add(_))
+      assertEquals(fromOf, fromAdd)
+      assertEquals(fromOf.online + fromOf.offline, fromOf.partitions)
+      assertEquals(fromOf.summary, PartitionSummary(fromOf.online, fromOf.offline, fromOf.underReplicated))
+      assertEquals(
+        PartitionCensus.of(left ++ right),
+        PartitionCensus.of(left).combine(PartitionCensus.of(right))
+      )
+    }
+  }
+
+  private val genClusterRef: Gen[ClusterRef] =
+    for {
+      id <- Gen.oneOf("alpha", "beta", "gamma").map(ClusterId.unsafe)
+      displayName <- Gen.oneOf("Alpha", "Beta", "Production")
+    } yield ClusterRef(id, displayName)
+
+  property("clusterRefOrderingSatisfiesTotalOrderLawsAndEqualsConsistency") {
+    val ord = summon[Ordering[ClusterRef]]
+    forAll(genClusterRef, genClusterRef, genClusterRef) { (a, b, c) =>
+      assertEquals(ord.compare(a, a), 0)
+      assertEquals(math.signum(ord.compare(a, b)), -math.signum(ord.compare(b, a)))
+      assertEquals(ord.compare(a, b) == 0, a == b)
+      if ord.lteq(a, b) && ord.lteq(b, c) then assert(ord.lteq(a, c))
+    }
+  }
+
+  test("clusterRefOrderingSortsByDisplayNameThenIdAndPreservesDistinctIdsInTreeSet") {
+    val a1 = ClusterRef(ClusterId.unsafe("a-1"), "Alpha")
+    val a2 = ClusterRef(ClusterId.unsafe("a-2"), "Alpha")
+    val b1 = ClusterRef(ClusterId.unsafe("a-0"), "Beta")
+
+    assertEquals(List(b1, a2, a1).sorted, List(a1, a2, b1))
+    val set = TreeSet(b1, a2, a1)
+    assertEquals(set.size, 3)
+    assertEquals(set.toList, List(a1, a2, b1))
   }
 }

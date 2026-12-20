@@ -260,19 +260,40 @@ final class ClusterTopologyUseCaseSuite extends munit.CatsEffectSuite {
   test("forceRefreshReturnsBeforeTheRefreshCompletes") {
     // A forced refresh against a dead cluster must not block for the full admin timeout, or the
     // button that triggered it hangs — which is the failure the milestone is built to avoid. The
-    // assertion is that the refresh is still in flight when `forceRefresh` has already answered.
-    ClusterRig.resource(List(prod), delay = SlowAdmin).use { rig =>
+    // assertion is that the refresh is still in flight when `forceRefresh` has already answered,
+    // and completes once virtual time advances past the slow admin calls.
+    val scenario = ClusterRig.resource(List(prod), delay = SlowAdmin).use { rig =>
       for {
-        result <- rig.topology.forceRefresh(prod.id)
-        view <- rig.topology.view(prod.id)
+        timedResult <- rig.topology.forceRefresh(prod.id).timed
+        elapsed = timedResult._1
+        result = timedResult._2
+        viewBefore <- rig.topology.view(prod.id)
+        // Two sequential admin hops (`describeCluster` then `detectVersion`) each sleep `SlowAdmin`;
+        // advance past both (and stay under the 30s periodic refresh) so the triggered refresh settles.
+        _ <- IO.sleep(SlowAdmin * 2 + 1.second)
+        viewAfter <- rig.topology.view(prod.id)
       } yield {
-        assert(result.isRight)
+        assertEquals(result, Right(()))
+        assertEquals(elapsed, Duration.Zero)
         assertEquals(
-          view.toOption.map(_.freshness),
+          viewBefore.toOption.map(_.freshness),
           Some(SnapshotFreshness.Loading),
           "the refresh has not completed, and the caller is already back"
         )
+        assert(
+          viewAfter.toOption.exists(_.isRenderable),
+          s"expected topology to complete after advancing virtual time, got $viewAfter"
+        )
+        assert(
+          viewAfter.toOption.map(_.freshness).exists {
+            case SnapshotFreshness.Fresh(_) => true
+            case _ => false
+          },
+          s"expected Fresh after advancing virtual time, got ${viewAfter.map(_.freshness)}"
+        )
       }
     }
+
+    TestControl.executeEmbed(scenario)
   }
 }

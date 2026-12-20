@@ -129,4 +129,28 @@ final class LoggingAcknowledgementSinkSuite extends CatsEffectSuite {
       )
     }
   }
+
+  test("fromAuditSink maps to MutationKind.AcknowledgeAlert and isolates synchronous throws") {
+    import cats.effect.Ref
+    import kui.security.audit.{AuditSink, MutationKind, MutationRecord}
+
+    val throwingSink = new AuditSink[IO] {
+      def record(entry: MutationRecord): IO[Unit] = throw new RuntimeException("sync sink blowup")
+    }
+
+    for {
+      recorded <- Ref.of[IO, List[MutationRecord]](Nil)
+      capturing = new AuditSink[IO] {
+        def record(entry: MutationRecord): IO[Unit] = recorded.update(_ :+ entry)
+      }
+      _ <- LoggingAcknowledgementSink.fromAuditSink[IO](capturing).record(record)
+      _ <- LoggingAcknowledgementSink.fromAuditSink[IO](throwingSink).record(record)
+      entries <- recorded.get
+    } yield {
+      assertEquals(entries.size, 1)
+      assertEquals(entries.head.kind, MutationKind.AcknowledgeAlert)
+      assertEquals(entries.head.resource, record.resource)
+      assertEquals(entries.head.detail, record.detail)
+    }
+  }
 }

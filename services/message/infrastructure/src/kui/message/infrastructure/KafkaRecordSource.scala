@@ -76,14 +76,18 @@ final class KafkaRecordSource[F[_]: Temporal](
       budget: PollBudget,
       upperOffsets: Map[PartitionId, Offset] = Map.empty
   ): Stream[F, ScanEvent] =
-    Stream.eval(Ref.of[F, ScanCompletion](ScanCompletion.Deadline)).flatMap { completion =>
-      val reading = read(request, budget, upperOffsets, completion)
+    Stream.eval(Ref.of[F, Boolean](false)).flatMap { terminated =>
+      val reading = read(request, budget, upperOffsets)
         .through(stream => if request.live then stream else stream.interruptAfter(budget.deadline))
-        .map {
-          case Right(record) => ScanEvent.Record(record)
-          case Left(error) => ScanEvent.Failed(error)
+        .evalTap {
+          case ScanEvent.Completed(_) | ScanEvent.Failed(_) => terminated.set(true)
+          case ScanEvent.Record(_) => Temporal[F].unit
         }
-      (reading ++ Stream.eval(completion.get).map(ScanEvent.Completed.apply)).takeThrough {
+      val fallback = Stream.eval(terminated.get).flatMap { done =>
+        if done then Stream.empty
+        else Stream.emit(ScanEvent.Completed(ScanCompletion.Deadline))
+      }
+      (reading ++ fallback).takeThrough {
         case ScanEvent.Failed(_) => false
         case _ => true
       }
@@ -92,13 +96,12 @@ final class KafkaRecordSource[F[_]: Temporal](
   private def read(
       request: BrowseRequest,
       budget: PollBudget,
-      upperOffsets: Map[PartitionId, Offset],
-      completion: Ref[F, ScanCompletion]
-  ): Stream[F, Either[KuiError, RawRecord]] =
+      upperOffsets: Map[PartitionId, Offset]
+  ): Stream[F, ScanEvent] =
     Stream
       .resource(open(request.cluster, request.isolation))
       .flatMap {
-        case Left(error) => Stream.emit(Left(error))
+        case Left(error) => Stream.emit(ScanEvent.Failed(error))
         case Right(consumer) =>
           Stream
             .eval(
@@ -111,16 +114,16 @@ final class KafkaRecordSource[F[_]: Temporal](
                 .value
             )
             .flatMap {
-              case Left(error) => Stream.emit(Left(error))
+              case Left(error) => Stream.emit(ScanEvent.Failed(error))
               // No windows is not a failure. An empty topic, a partition subset that holds nothing, a
               // timestamp after the last record: all of them are "there is nothing to show", which is a
               // finished stream with no records and not an error anybody can act on.
-              case Right(Nil) => Stream.exec(completion.set(ScanCompletion.End))
+              case Right(Nil) => Stream.emit(ScanEvent.Completed(ScanCompletion.End))
               case Right(windows) =>
                 request.direction match {
-                  case Direction.Forward => forward(consumer, request, windows, budget, completion)
+                  case Direction.Forward => forward(consumer, request, windows, budget)
                   case Direction.Backward =>
-                    new BackwardWalker(consumer, request, budget, tuning).stream(windows, completion)
+                    new BackwardWalker(consumer, request, budget, tuning).stream(windows)
                 }
             }
       }
@@ -277,14 +280,13 @@ final class KafkaRecordSource[F[_]: Temporal](
       consumer: BrowseConsumer[F],
       request: BrowseRequest,
       windows: List[Window],
-      budget: PollBudget,
-      completion: Ref[F, ScanCompletion]
-  ): Stream[F, Either[KuiError, RawRecord]] =
+      budget: PollBudget
+  ): Stream[F, ScanEvent] =
     Stream
       .eval(assignAndSeek(consumer, request.topic, windows.map(window => window.partition -> window.low)))
       .flatMap {
-        case Left(error) => Stream.emit(Left(error))
-        case Right(_) => polling(consumer, windows, budget, request.live, completion)
+        case Left(error) => Stream.emit(ScanEvent.Failed(error))
+        case Right(_) => polling(consumer, windows, budget, request.live)
       }
 
   /** The poll loop, as a stream, so a record reaches the browser as it arrives rather than when the last one
@@ -300,50 +302,54 @@ final class KafkaRecordSource[F[_]: Temporal](
       consumer: BrowseConsumer[F],
       windows: List[Window],
       budget: PollBudget,
-      live: Boolean,
-      completion: Ref[F, ScanCompletion]
-  ): Stream[F, Either[KuiError, RawRecord]] = {
+      live: Boolean
+  ): Stream[F, ScanEvent] = {
     val windowsByPartition = windows.map(window => window.partition -> window).toMap
     val bounds = windowsByPartition.map((partition, window) => partition -> window.high)
 
     Stream
       .unfoldLoopEval(Progress.empty) { progress =>
-        pollWithPositions(consumer, tuning.pollTimeout).flatMap {
-          case Left(error) => (List(Left(error)), Option.empty[Progress]).pure[F]
-          case Right((polled, positions)) =>
-            val next = progress.copy(next = positions)
-            val candidates = polled.filter(record =>
-              windowsByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
-            )
-            val selected =
-              if live then Selected(candidates, bytes = 0L)
-              else
-                within(
-                  candidates,
-                  recordsLeft = budget.recordsLeft - progress.emitted,
-                  bytesLeft = budget.bytesLeft - progress.bytes
-                )
-            val selectedCount = selected.records.size
-            val advanced = next.copy(
-              emitted = next.emitted + selectedCount,
-              bytes = saturatingAdd(next.bytes, selected.bytes)
-            )
-            val atEnd = !live && reachedEnd(advanced, bounds)
-            val done = !live && (exhausted(advanced.emitted, advanced.bytes, budget) || atEnd)
-
-            Option
-              .when(done) {
-                if atEnd && candidates.sizeCompare(selectedCount) == 0 then ScanCompletion.End
-                else if advanced.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
-                else ScanCompletion.ByteBudget
-              }
-              .traverse_(completion.set)
-              .as(
-                (selected.records.map(_.asRight[KuiError]), Option.unless(done)(advanced))
+        if !live && exhausted(progress.emitted, progress.bytes, budget) then {
+          val reason =
+            if progress.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
+            else ScanCompletion.ByteBudget
+          ((Nil, Some(ScanEvent.Completed(reason): ScanEvent)), Option.empty[Progress]).pure[F]
+        } else
+          pollWithPositions(consumer, tuning.pollTimeout).map {
+            case Left(error) =>
+              ((Nil, Some(ScanEvent.Failed(error): ScanEvent)), Option.empty[Progress])
+            case Right((polled, positions)) =>
+              val next = progress.copy(next = positions)
+              val candidates = polled.filter(record =>
+                windowsByPartition.get(record.partition).exists(_.holds(record.partition, record.offset))
               )
-        }
+              val selected =
+                if live then Selected(candidates, bytes = 0L)
+                else
+                  within(
+                    candidates,
+                    recordsLeft = budget.recordsLeft - progress.emitted,
+                    bytesLeft = budget.bytesLeft - progress.bytes
+                  )
+              val selectedCount = selected.records.size
+              val advanced = next.copy(
+                emitted = next.emitted + selectedCount,
+                bytes = saturatingAdd(next.bytes, selected.bytes)
+              )
+              val atEnd = !live && reachedEnd(advanced, bounds)
+              val done = !live && (exhausted(advanced.emitted, advanced.bytes, budget) || atEnd)
+              val terminal: Option[ScanEvent] = Option.when(done) {
+                val reason =
+                  if atEnd && candidates.sizeCompare(selectedCount) == 0 then ScanCompletion.End
+                  else if advanced.emitted >= budget.recordsLeft then ScanCompletion.RecordBudget
+                  else ScanCompletion.ByteBudget
+                ScanEvent.Completed(reason)
+              }
+
+              ((selected.records, terminal), Option.unless(done)(advanced))
+          }
       }
-      .flatMap(Stream.emits)
+      .flatMap { case (records, terminal) => emitBatch(records, terminal) }
   }
 }
 
@@ -400,6 +406,22 @@ object KafkaRecordSource {
     * broker record.
     */
   final private[infrastructure] case class Selected(records: List[RawRecord], bytes: Long)
+
+  /** Emits a batch's records strictly before any terminal `ScanEvent` so `interruptAfter` can never drop a
+    * final record chunk while allowing a `Completed(End)` event through.
+    */
+  private[infrastructure] def emitBatch[F[_]](
+      records: List[RawRecord],
+      terminal: Option[ScanEvent]
+  ): Stream[F, ScanEvent] = {
+    val recordStream =
+      if records.isEmpty then Stream.empty
+      else Stream.emits(records.map(ScanEvent.Record.apply))
+    terminal match {
+      case None => recordStream
+      case Some(event) => recordStream ++ Stream.emit(event)
+    }
+  }
 
   private[infrastructure] def pollWithPositions[F[_]: Monad](
       consumer: BrowseConsumer[F],

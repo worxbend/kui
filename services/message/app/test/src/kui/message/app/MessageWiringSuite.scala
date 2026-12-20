@@ -692,6 +692,105 @@ final class MessageWiringSuite extends KuiIOSuite {
     }
   }
 
+  test("serdesFor probes multiple Schema Registries in parallel while preserving startup log order") {
+    val clusterAId = ClusterId.unsafe("alpha")
+    val clusterBId = ClusterId.unsafe("beta")
+    val topic = TopicName.unsafe("orders")
+    val stringSchema = AvroPayload.parse("\"string\"").fold(why => fail(why), identity)
+    val encodedOk = AvroPayload.encode(stringSchema, "\"parallel-ok\"").fold(why => fail(why), identity)
+    val framedPayload = WireFormat.frame(1, encodedOk)
+
+    def barrierRegistry(probeBarrier: CountDownLatch): Resource[IO, LoopbackRegistry] =
+      for {
+        pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+          IO.blocking(pool.shutdownNow()).void
+        )
+        arrived <- Resource.eval(IO.delay(new AtomicInteger(0)))
+        server <- Resource.make(
+          IO.blocking {
+            val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            server.setExecutor(pool)
+            server.createContext(
+              "/",
+              (exchange: HttpExchange) => {
+                val _ = exchange.getRequestBody.readAllBytes()
+                val path = exchange.getRequestURI.getPath
+                val _ = arrived.incrementAndGet()
+                if path.contains(SchemaRegistrySerdeFactory.ProbeSubject) then {
+                  probeBarrier.countDown()
+                  val bothArrived = probeBarrier.await(5L, TimeUnit.SECONDS)
+                  if bothArrived then {
+                    val body = """{"error_code":40401,"message":"Subject not found"}""".getBytes(
+                      StandardCharsets.UTF_8
+                    )
+                    exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                    exchange.sendResponseHeaders(404, body.length.toLong)
+                    exchange.getResponseBody.write(body)
+                  } else {
+                    val body = """{"error_code":50001,"message":"Sequential probe deadlock"}""".getBytes(
+                      StandardCharsets.UTF_8
+                    )
+                    exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                    exchange.sendResponseHeaders(500, body.length.toLong)
+                    exchange.getResponseBody.write(body)
+                  }
+                  exchange.close()
+                } else {
+                  val body =
+                    """{"schema":"\"string\"","schemaType":"AVRO"}""".getBytes(StandardCharsets.UTF_8)
+                  exchange.getResponseHeaders.add("Content-Type", "application/vnd.schemaregistry.v1+json")
+                  exchange.sendResponseHeaders(200, body.length.toLong)
+                  exchange.getResponseBody.write(body)
+                  exchange.close()
+                }
+              }
+            )
+            server.start()
+            server
+          }
+        )(server => IO.blocking(server.stop(0)))
+      } yield new LoopbackRegistry(SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}"), arrived)
+
+    val probeBarrier = new CountDownLatch(2)
+    (barrierRegistry(probeBarrier), barrierRegistry(probeBarrier)).tupled.use { (regA, regB) =>
+      val clusters = List(
+        registryCluster(clusterAId.value, Some(loopbackSettings(regA, 3.seconds))),
+        registryCluster(clusterBId.value, Some(loopbackSettings(regB, 3.seconds)))
+      )
+
+      FakeStructuredLogger[IO].flatMap { logger =>
+        MessageWiring
+          .serdesFor[IO](clusters, UrlPolicy.Dev, Telemetry.noop[IO], logger, CacheMetrics.noop[IO])
+          .use { serdesByCluster =>
+            for {
+              serdeA <- serdesByCluster(clusterAId)
+                .resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+                .map(_.fold(err => fail(s"cluster alpha serde unavailable: $err"), identity))
+              serdeB <- serdesByCluster(clusterBId)
+                .resolve(topic, Target.Value, Some(SerdeName.SchemaRegistry))
+                .map(_.fold(err => fail(s"cluster beta serde unavailable: $err"), identity))
+              decA <- serdeA.deserializer(topic, Target.Value).flatMap(_.deserialize(Nil, framedPayload))
+              decB <- serdeB.deserializer(topic, Target.Value).flatMap(_.deserialize(Nil, framedPayload))
+              entries <- logger.entries
+            } yield {
+              assertEquals(probeBarrier.getCount, 0L, "both registry startup probes must run concurrently")
+              List(decA, decB).foreach {
+                case Right(DeserializeResult(value, _, _)) => assertEquals(value, "\"parallel-ok\"")
+                case other => fail(s"expected parallel Avro decode success, got: $other")
+              }
+              val describeLines = entries.filter(_.level == "info").map(_.message)
+              val alphaIndex = describeLines.indexWhere(_.contains("cluster 'alpha'"))
+              val betaIndex = describeLines.indexWhere(_.contains("cluster 'beta'"))
+              assert(
+                alphaIndex >= 0 && betaIndex > alphaIndex,
+                s"expected deterministic startup log ordering (alpha before beta), got: $describeLines"
+              )
+            }
+          }
+      }
+    }
+  }
+
   test("MessageWiring.make allocates SSE browse instruments once at startup") {
     val codec: PrincipalCodec[IO] =
       JwsPrincipalCodec

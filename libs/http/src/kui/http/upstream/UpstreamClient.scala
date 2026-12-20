@@ -240,6 +240,9 @@ object UpstreamClient {
 
       case Left(UpstreamFailure(error)) => Some(error)
 
+      case Left(error) if isCapacityExceededCause(error) =>
+        Some(InfrastructureError.Timeout(s"${config.name} (transport queue full)", 0))
+
       case Left(error) if Failover.isTimeoutCause(error) =>
         Some(InfrastructureError.Timeout(config.name, config.callTimeout.toMillis))
 
@@ -263,6 +266,45 @@ object UpstreamClient {
     */
   private[kui] def safeFailureCause(error: Throwable): String =
     Option(error.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("transport failure")
+
+  private[kui] val DefaultMaxUpstreamMessageLength: Int = 1024
+
+  private def isControlChar(c: Char): Boolean =
+    Character.isISOControl(c) || c == '\u2028' || c == '\u2029'
+
+  /** Bounds and sanitizes an upstream JSON error message before it enters error envelopes, SSE frames,
+    * `/capabilities` reasons, or audit details. Truncates to `maxLength` characters with `"..."` without
+    * splitting UTF-16 surrogate pairs, and replaces ISO control characters and U+2028/U+2029.
+    */
+  private[kui] def sanitizeUpstreamMessage(
+      raw: String,
+      maxLength: Int = DefaultMaxUpstreamMessageLength
+  ): Option[String] = {
+    val trimmed = raw.trim
+    if trimmed.isEmpty || maxLength <= 0 then None
+    else {
+      val truncated = trimmed.length > maxLength
+      val needsSanitize = truncated || trimmed.exists(isControlChar)
+      if !needsSanitize then Some(trimmed)
+      else {
+        val ellipsis = if maxLength >= 4 then "..." else ""
+        val rawLimit = if truncated then maxLength - ellipsis.length else trimmed.length
+        val limit =
+          if truncated && rawLimit > 0 && Character.isHighSurrogate(trimmed.charAt(rawLimit - 1)) then
+            rawLimit - 1
+          else rawLimit
+        val sb = new java.lang.StringBuilder(if truncated then maxLength else limit)
+        0.until(limit).foreach { i =>
+          val c = trimmed.charAt(i)
+          val _ = sb.append(if isControlChar(c) then ' ' else c)
+        }
+        val cleaned = sb.toString
+        if cleaned.trim.isEmpty then None
+        else if truncated then Some(cleaned + ellipsis)
+        else Some(cleaned.trim)
+      }
+    }
+  }
 
   /** Whether `error`, or anything in its first sixteen causes, is a response-size refusal — sttp's stream
     * ceiling or `BoundedResponse`'s own. Shared with every client that bounds a response body itself, so a
@@ -342,6 +384,28 @@ object UpstreamClient {
       case _: UpstreamFailure | _: HttpTls.AddressRejected => true
       case _ => false
     }
+
+  /** Whether `error` (or its bounded cause chain) is a local transport admission refusal due to a full queue.
+    */
+  private[upstream] def isCapacityExceededCause(error: Throwable): Boolean =
+    Failover.hasCause(error) {
+      case _: HttpTls.CapacityExceeded => true
+      case _ => false
+    }
+
+  /** Whether `error` (or its bounded cause chain) is a local transport shutdown refusal. */
+  private[upstream] def isTransportClosedCause(error: Throwable): Boolean =
+    Failover.hasCause(error) {
+      case _: HttpTls.TransportClosed => true
+      case _ => false
+    }
+
+  /** Local transport refusals (`HttpTls.CapacityExceeded`, `HttpTls.TransportClosed`) originate in our own
+    * client pool or shutdown lifecycle rather than remote upstream unavailability. They must neither retry
+    * nor trip the upstream's circuit breaker.
+    */
+  private[upstream] def isTransportRefusalCause(error: Throwable): Boolean =
+    isCapacityExceededCause(error) || isTransportClosedCause(error)
 
   /** Stable classification for a streamed response that crossed its configured byte ceiling.
     *
@@ -435,7 +499,9 @@ object UpstreamClient {
       val call = bulkhead.protect(
         breaker
           .protectClassified(bounded)(response => response.code.code < ServerErrorFrom)(error =>
-            !isResponseLimitCause(error)
+            !isResponseLimitCause(error) &&
+              !isPolicyRefusalCause(error) &&
+              !isTransportRefusalCause(error)
           )
       )
 
@@ -457,13 +523,14 @@ object UpstreamClient {
 
           case Left(error) =>
             val retryable = RetryPolicy.shouldRetry(request.method, Left(error), config.retryableStatuses)
-            // Circuit, bulkhead, and URL/DNS policy refusals are never retried: each exists to stop
-            // calls immediately, and retrying around them would either defeat backpressure or stall on
-            // pointless backoff sleeps.
+            // Circuit, bulkhead, local transport pool/shutdown, and URL/DNS policy refusals are never
+            // retried: each exists to stop calls immediately, and retrying around them would either defeat
+            // backpressure or stall on pointless backoff sleeps.
             val isRefusal =
               error.isInstanceOf[CircuitOpenException] ||
                 error.isInstanceOf[BulkheadFullException] ||
-                isPolicyRefusalCause(error)
+                isPolicyRefusalCause(error) ||
+                isTransportRefusalCause(error)
 
             val isResponseLimit = isResponseLimitCause(error)
 
@@ -494,6 +561,7 @@ object UpstreamClient {
         previous.handleErrorWith {
           case error
               if !isPolicyRefusalCause(error) &&
+                !isTransportRefusalCause(error) &&
                 Failover.isConnectionFailure(error) &&
                 (RetryPolicy.isIdempotent(request.method) || Failover.isBeforeTransmission(error)) =>
             sendTo(request, url)
@@ -534,7 +602,10 @@ object UpstreamClient {
             .attempt
             .flatMap {
               case Right(response) => failover.markHealthy(url).as(response)
-              case Left(error) if !isPolicyRefusalCause(error) && Failover.isConnectionFailure(error) =>
+              case Left(error)
+                  if !isPolicyRefusalCause(error) &&
+                    !isTransportRefusalCause(error) &&
+                    Failover.isConnectionFailure(error) =>
                 failover.markFailed(url) *> Async[F].raiseError(error)
               case Left(error) => Async[F].raiseError(error)
             }

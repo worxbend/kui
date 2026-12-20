@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 import scala.annotation.tailrec
 import scala.util.control.{NoStackTrace, NonFatal}
+import scala.util.matching.Regex
 
 import org.apache.avro.Schema
 import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter}
@@ -200,25 +201,27 @@ object AvroPayload {
       maxEncodedBytes: Int,
       maxCollectionElements: Long
   ): Either[String, Array[Byte]] =
-    try {
-      val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
-      val decoder = DecoderFactory.get().jsonDecoder(schema, json)
-      val datum = reader.read(null, decoder)
-      val out =
-        new BoundedByteArrayOutputStream(initialOutputSize(json.length), maxEncodedBytes, "encoded payload")
-      val encoder = EncoderFactory.get().binaryEncoder(out, null)
-      val writer = new GenericDatumWriter[Object](schema)
-      writer.write(datum, encoder)
-      encoder.flush()
-      Right(out.toByteArray)
-    } catch {
-      case limit: DecodeLimitExceeded => Left(limit.getMessage)
-      case NonFatal(failure) =>
-        Left(
-          "this does not match the topic's Avro schema. Note that Avro's JSON encoding names the branch " +
-            "of a union explicitly - a nullable string is `{\"string\": \"hello\"}` or `null`, not " +
-            s"`\"hello\"`. Avro's complaint: ${message(failure)}"
-        )
+    JsonSchemaPayload.validateJsonInput(json).flatMap { _ =>
+      try {
+        val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
+        val decoder = DecoderFactory.get().jsonDecoder(schema, json)
+        val datum = reader.read(null, decoder)
+        val out =
+          new BoundedByteArrayOutputStream(initialOutputSize(json.length), maxEncodedBytes, "encoded payload")
+        val encoder = EncoderFactory.get().binaryEncoder(out, null)
+        val writer = new GenericDatumWriter[Object](schema)
+        writer.write(datum, encoder)
+        encoder.flush()
+        Right(out.toByteArray)
+      } catch {
+        case limit: DecodeLimitExceeded => Left(limit.getMessage)
+        case NonFatal(failure) =>
+          Left(
+            "this does not match the topic's Avro schema. Note that Avro's JSON encoding names the branch " +
+              "of a union explicitly - a nullable string is `{\"string\": \"hello\"}` or `null`, not " +
+              s"`\"hello\"`. Avro's complaint: ${sanitizeEncodeComplaint(failure)}"
+          )
+      }
     }
 
   /** Shared `GenericData` with Avro's fast-reader path disabled so `BoundedGenericDatumReader`'s `readArray`
@@ -356,6 +359,48 @@ object AvroPayload {
   }
 
   // scalafix:on DisableSyntax.null
+
+  private val FieldMismatchPrefix: Regex =
+    """(?s)^Field "([A-Za-z0-9_.\-$]+)" content mismatch: (.*)$""".r
+
+  private val SafeExpectedGotPattern: Regex =
+    """^Expected [A-Za-z0-9_.\- ]+\. Got (?:[A-Z0-9_]+|null)$""".r
+
+  private val SafeExpectedFieldPattern: Regex =
+    """^Expected field name not found: [A-Za-z0-9_.\-$]+$""".r
+
+  private val SafeFixedLengthPattern: Regex =
+    """^(?:Incorrect length for fixed binary: expected \d+ but received \d+ bytes\.|Expected fixed length \d+, but got\s*\d+)$""".r
+
+  /** Keeps Avro's safe structural type/field diagnostics while never reflecting raw payload tokens, enum
+    * symbols, unknown union branch keys, unknown field names, or Jackson parser excerpts.
+    */
+  private def sanitizeEncodeComplaint(failure: Throwable): String =
+    failure match {
+      case _: EOFException => "unexpected end of input"
+      case _ if failure.getClass.getName.startsWith("com.fasterxml.jackson.") =>
+        "a JSON value is malformed or out of range for the expected Avro type"
+      case _ =>
+        @tailrec
+        def peel(text: String, prefix: String): String =
+          text match {
+            case FieldMismatchPrefix(field, rest) =>
+              peel(rest.trim, s"""${prefix}Field "$field" content mismatch: """)
+            case inner =>
+              val sanitized =
+                if inner.startsWith("Unknown union branch ") then "Unknown union branch"
+                else if inner.startsWith("Unknown symbol in enum ") then "Unknown symbol in enum"
+                else if inner.startsWith("Unknown fields:") then "Unknown fields in input object"
+                else if SafeExpectedGotPattern.matches(inner) ||
+                  SafeExpectedFieldPattern.matches(inner) ||
+                  SafeFixedLengthPattern.matches(inner)
+                then inner
+                else failure.getClass.getSimpleName
+              s"$prefix$sanitized"
+          }
+
+        peel(Option(failure.getMessage).map(_.trim).getOrElse(""), "")
+    }
 
   /** An exception's message, or its class when it has none.
     *

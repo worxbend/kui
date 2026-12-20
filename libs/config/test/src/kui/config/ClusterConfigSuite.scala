@@ -1,6 +1,7 @@
 package kui.config
 
-import java.nio.file.Path
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -247,5 +248,54 @@ final class ClusterConfigSuite extends KuiSuite {
     assert(!cluster.toString.contains("passphrase-canary"), cluster.toString)
     assert(!cluster.toString.contains("passwd-canary"), cluster.toString)
     assert(!cluster.toString.contains("auth-canary"), cluster.toString)
+  }
+
+  test("clusterRawPropertiesResolveEnvAndFileSecretRefsAndReportMissingRefs") {
+    val secretFile = Files.createTempFile("kui-cluster-prop-secret", ".txt")
+    secretFile.toFile.deleteOnExit()
+    val _ = Files.writeString(secretFile, "file-jaas-secret-canary\n", StandardCharsets.UTF_8)
+
+    val validFile = ConfigFixtures.yaml(
+      s"""kui:
+         |  clusters:
+         |    - name: Secret Props
+         |      bootstrapServers: broker:9092
+         |      properties:
+         |        ssl.truststore.password: "env:KUI_PROP_TRUSTSTORE_PW"
+         |        sasl.jaas.config: "file:${secretFile.toString}"
+         |        ssl.cipher.suites: "TLS_AES_256_GCM_SHA384"
+         |""".stripMargin
+    )
+
+    val cluster = loaded(
+      load(List(validFile), env = Map("KUI_PROP_TRUSTSTORE_PW" -> "env-truststore-canary"))
+    ).clusters.head
+
+    assertEquals(cluster.properties.unsafeValues("ssl.truststore.password"), "env-truststore-canary")
+    assertEquals(cluster.properties.unsafeValues("sasl.jaas.config"), "file-jaas-secret-canary")
+    assertEquals(cluster.properties.unsafeValues("ssl.cipher.suites"), "TLS_AES_256_GCM_SHA384")
+    assertEquals(cluster.properties.redactedValues("ssl.truststore.password"), "***")
+    assertEquals(cluster.properties.redactedValues("sasl.jaas.config"), "***")
+    assert(!cluster.toString.contains("env-truststore-canary"), cluster.toString)
+    assert(!cluster.toString.contains("file-jaas-secret-canary"), cluster.toString)
+
+    val missingFile = ConfigFixtures.yaml(
+      """kui:
+        |  clusters:
+        |    - name: Missing Secret Prop
+        |      bootstrapServers: broker:9092
+        |      properties:
+        |        ssl.truststore.password: "env:MISSING_CLUSTER_PROP_PW"
+        |        proxy.auth: "env:KUI_PROP_PRESENT_AUTH"
+        |""".stripMargin
+    )
+
+    val found = problems(
+      load(List(missingFile), env = Map("KUI_PROP_PRESENT_AUTH" -> "present-auth-canary"))
+    )
+    assertEquals(found.map(_.key), List("kui.clusters.0.properties.ssl.truststore.password"))
+    assertEquals(found.head.source, ConfigSourceName.File(missingFile.toString))
+    assert(found.head.problem.contains("MISSING_CLUSTER_PROP_PW"), found.head.problem)
+    assert(!found.head.render.contains("present-auth-canary"), found.head.render)
   }
 }

@@ -85,6 +85,7 @@ final class ErrorCodeSuite extends ScalaCheckSuite {
       (ErrorCode.Unsupported, "KUI-UNSUPPORTED", 501, false),
       (ErrorCode.Forbidden, "KUI-FORBIDDEN", 403, false),
       (ErrorCode.Unauthenticated, "KUI-UNAUTHENTICATED", 401, false),
+      (ErrorCode.AuthRateLimited, "KUI-AUTH-RATE-LIMITED", 429, true),
       (ErrorCode.CursorExpired, "KUI-CURSOR-EXPIRED", 400, false),
       (ErrorCode.CursorInvalid, "KUI-CURSOR-INVALID", 400, false),
       (ErrorCode.CursorTooLarge, "KUI-CURSOR-TOO-LARGE", 400, false),

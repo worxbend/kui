@@ -82,7 +82,7 @@ object SessionMiddleware {
   val CookieName: String = "kui_session"
 
   /** Wire error code emitted when gateway authentication or session creation is rate-limited (HTTP 429). */
-  private[auth] val AuthRateLimitedCode: String = "KUI-AUTH-RATE-LIMITED"
+  private[auth] val AuthRateLimitedCode: String = ErrorCode.AuthRateLimited.wire
 
   /** The header a non-`GET` cookie-authenticated request must echo the session's CSRF secret in.
     *
@@ -95,14 +95,8 @@ object SessionMiddleware {
   /** Where the resolved session lives for the rest of the request pipeline to read. */
   val Attribute: AttributeKey[Session] = new AttributeKey[Session]("kui.gateway.session")
 
-  private val RetiredAttribute: AttributeKey[Boolean] =
-    new AttributeKey[Boolean]("kui.gateway.retired-session")
-
-  private val MintedAttribute: AttributeKey[Boolean] =
-    new AttributeKey[Boolean]("kui.gateway.minted-session")
-
-  private val RetryAfterAttribute: AttributeKey[String] =
-    new AttributeKey[String]("kui.gateway.rate-limit-retry-after")
+  private val ResolutionAttribute: AttributeKey[Resolution] =
+    new AttributeKey[Resolution]("kui.gateway.session-resolution")
 
   private enum Resolution {
     case Active(session: Session)
@@ -394,13 +388,12 @@ object SessionMiddleware {
             }
         )
       } yield session match {
-        case Resolution.Active(active) => request.attribute(Attribute, active)
-        case Resolution.Minted(minted) =>
-          request.attribute(Attribute, minted).attribute(MintedAttribute, true)
-        case Resolution.Throttled(retryAfter) =>
-          request.attribute(RetryAfterAttribute, retryAfter)
-        case Resolution.Retired => request.attribute(RetiredAttribute, true)
-        case Resolution.Absent => request
+        case active @ Resolution.Active(resolved) =>
+          request.attribute(Attribute, resolved).attribute(ResolutionAttribute, active)
+        case minted @ Resolution.Minted(resolved) =>
+          request.attribute(Attribute, resolved).attribute(ResolutionAttribute, minted)
+        case other @ (Resolution.Throttled(_) | Resolution.Retired | Resolution.Absent) =>
+          request.attribute(ResolutionAttribute, other)
       }
     }
   }
@@ -429,42 +422,58 @@ object SessionMiddleware {
         request: ServerRequest
     ): Option[F[ServerResponse[B]]] = {
       val under = underBaseSegments(RequestSegments.of(request), baseSegments)
-      val session = request.attribute(Attribute)
       val apiSession = needsSessionUnder(under)
       val signInRequired = authenticationRequired && needsAuthenticationUnder(under)
 
-      if request.attribute(RetiredAttribute).contains(true) && (apiSession || signInRequired) then
-        Some(
-          CsrfInterceptor.respond[F, B](
-            responder,
-            request,
-            StatusCode.Unauthorized,
-            ErrorCode.Unauthenticated.wire,
-            "this session was replaced; retry with the current session",
-            retryable = ErrorCode.Unauthenticated.retryable
+      request.attribute(ResolutionAttribute) match {
+        case Some(Resolution.Retired) if apiSession || signInRequired =>
+          Some(
+            CsrfInterceptor.respond[F, B](
+              responder,
+              request,
+              ErrorCode.Unauthenticated,
+              "this session was replaced; retry with the current session"
+            )
           )
-        )
-      else if session.isEmpty && apiSession then
-        Some(
-          CsrfInterceptor.respond[F, B](
-            responder,
-            request,
-            StatusCode.TooManyRequests,
-            AuthRateLimitedCode,
-            "too many new sessions; try again later",
-            retryable = true,
-            retryAfter = request.attribute(RetryAfterAttribute)
+
+        case Some(Resolution.Throttled(retryAfter)) =>
+          Some(
+            CsrfInterceptor.respond[F, B](
+              responder,
+              request,
+              ErrorCode.AuthRateLimited,
+              "too many new sessions; try again later",
+              retryAfter = Some(retryAfter)
+            )
           )
-        )
-      else if signInRequired && session.forall(_.principal.kind == PrincipalKind.Anonymous) then
+
+        case Some(Resolution.Active(session)) =>
+          checkAuthAndCsrf(responder, request, Some(session), signInRequired)
+
+        case Some(Resolution.Minted(session)) =>
+          checkAuthAndCsrf(responder, request, Some(session), signInRequired)
+
+        case Some(Resolution.Retired | Resolution.Absent) =>
+          checkAuthAndCsrf(responder, request, None, signInRequired)
+
+        case None =>
+          checkAuthAndCsrf(responder, request, request.attribute(Attribute), signInRequired)
+      }
+    }
+
+    private def checkAuthAndCsrf[B](
+        responder: Responder[F, B],
+        request: ServerRequest,
+        session: Option[Session],
+        signInRequired: Boolean
+    ): Option[F[ServerResponse[B]]] =
+      if signInRequired && session.forall(_.principal.kind == PrincipalKind.Anonymous) then
         Some(
           CsrfInterceptor.respond[F, B](
             responder,
             request,
-            StatusCode.Unauthorized,
-            ErrorCode.Unauthenticated.wire,
-            "sign in to access this resource",
-            retryable = ErrorCode.Unauthenticated.retryable
+            ErrorCode.Unauthenticated,
+            "sign in to access this resource"
           )
         )
       else
@@ -484,7 +493,6 @@ object SessionMiddleware {
           case CsrfCheck.Verdict.Denied(reason) =>
             Some(CsrfInterceptor.forbidden[F, B](responder, logger, request, session, reason))
         }
-    }
 
     def apply[B](responder: Responder[F, B], delegate: EndpointHandler[F, B]): EndpointHandler[F, B] =
       new EndpointHandler[F, B] {
@@ -552,27 +560,26 @@ object SessionMiddleware {
         response <- respond[F, B](
           responder,
           request,
-          StatusCode.Forbidden,
-          ErrorCode.Forbidden.wire,
-          reason,
-          retryable = ErrorCode.Forbidden.retryable
+          ErrorCode.Forbidden,
+          reason
         )
       } yield response
 
     def respond[F[_]: Sync, B](
         responder: Responder[F, B],
         request: ServerRequest,
-        status: StatusCode,
-        code: String,
+        code: ErrorCode,
         message: String,
-        retryable: Boolean,
         retryAfter: Option[String] = None
     ): F[ServerResponse[B]] =
       for {
         correlationId <- ErrorInterceptor.correlationIdOf[F](request)
         at <- Clock[F].realTimeInstant
-        body = ErrorEnvelope(code, message, Nil, correlationId.value, at, retryable = retryable)
-        response <- responder.apply(request, ValuedEndpointOutput(errorOutput, (status, body, retryAfter)))
+        body = ErrorInterceptor.envelope(code, message, Nil, correlationId, at)
+        response <- responder.apply(
+          request,
+          ValuedEndpointOutput(errorOutput, (StatusCode(code.httpStatus), body, retryAfter))
+        )
       } yield response
   }
 
@@ -612,9 +619,12 @@ object SessionMiddleware {
       secure: Boolean,
       authenticationRequired: Boolean
   ): ServerResponse[B] = {
-    val mintedSession =
-      if request.attribute(MintedAttribute).contains(true) then request.attribute(Attribute)
-      else None
+    val mintedSession = request.attribute(ResolutionAttribute) match {
+      case Some(Resolution.Minted(session)) => Some(session)
+      case Some(Resolution.Active(_) | Resolution.Throttled(_) | Resolution.Absent | Resolution.Retired) |
+          None =>
+        None
+    }
     val under = underBaseSegments(RequestSegments.of(request), baseSegments)
     val protectedResponse =
       isApiUnder(under) || (authenticationRequired && needsAuthenticationUnder(under))

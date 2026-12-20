@@ -1,5 +1,7 @@
 package kui.topic.infrastructure
 
+import java.util.Objects
+
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
@@ -172,15 +174,29 @@ private[infrastructure] object KafkaTopicMapping {
       field: String,
       nodes: java.util.List[Node]
   ): Either[ValidationError, List[BrokerId]] =
-    Option(nodes)
-      .toRight(ValidationError.Invariant(field, "the broker reported no list"))
-      .flatMap(
-        _.asScala.toList.traverse(node =>
-          Option(node)
-            .toRight(ValidationError.Invariant(field, "the broker reported an absent node"))
-            .flatMap(present => BrokerId.from(present.id))
-        )
-      )
+    if Objects.isNull(nodes) then Left(ValidationError.Invariant(field, "the broker reported no list"))
+    else {
+      val builder = List.newBuilder[BrokerId]
+      val iter = nodes.iterator
+      var error: Option[ValidationError] = None
+      while iter.hasNext && error.isEmpty do {
+        val node = iter.next()
+        if Objects.isNull(node) then
+          error = Some(ValidationError.Invariant(field, "the broker reported an absent node"))
+        else {
+          val id = node.id
+          if id >= 0 then {
+            val _ = builder.addOne(BrokerId.unsafe(id))
+          } else {
+            error = BrokerId.from(id).left.toOption
+          }
+        }
+      }
+      error match {
+        case Some(err) => Left(err)
+        case None => Right(builder.result())
+      }
+    }
 
   def partitionView(
       topic: TopicName,

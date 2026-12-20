@@ -8,9 +8,9 @@ import cats.effect.kernel.Async
 import cats.syntax.all.*
 
 import kui.config.ConfigLayers.*
-import kui.kernel.cluster.{AdminTuning, ClientProperties, PropertyValue}
+import kui.kernel.cluster.AdminTuning
 import kui.kernel.serde.SerdeName
-import kui.kernel.{ClusterId, ConnectName, Secret}
+import kui.kernel.{ClusterId, ConnectName}
 import kui.security.masking.MaskingRule
 
 /** Decodes `kui.clusters[]`: the static base of the cluster registry (ADR-022, ADR-031) along with each
@@ -157,16 +157,10 @@ private[config] object ClusterConfigSection {
     val admin = decodeAdminTuning(layers, index)
     val serde = decodeClusterSerde(layers, s"$prefix.serde")
     val masking = decodeMasking(layers, s"$prefix.masking")
-    val properties = ClientProperties.fromMap(
-      propertiesUnder(layers, s"$prefix.properties").map { (key, value) =>
-        key -> (
-          if ClientPropertyOverrides.isSecretKey(key) then PropertyValue.Sensitive(Secret(value))
-          else PropertyValue.Plain(value)
-        )
-      }
-    )
-
     for {
+      properties <- resolvePropertiesUnder[F](layers, s"$prefix.properties").map(
+        _.map(classifyClientProperties)
+      )
       security <- ClusterSecurityConfig
         .decode(s"$prefix.security", layers.first, policy)
         .traverse(draft => ClusterSecurityConfig.resolve[F](draft, layers.env, layers.first))
@@ -174,13 +168,26 @@ private[config] object ClusterConfigSection {
       registry <- decodeSchemaRegistry[F](layers, s"$prefix.schemaRegistry", policy)
       connect <- decodeConnectClusters[F](layers, s"$prefix.connect", policy)
       ksql <- decodeKsql[F](layers, s"$prefix.ksql", policy)
-    } yield (name, servers, readOnly, security, admin, registry, connect, ksql, serde, masking).tupled
+    } yield (
+      name,
+      servers,
+      readOnly,
+      security,
+      properties,
+      admin,
+      registry,
+      connect,
+      ksql,
+      serde,
+      masking
+    ).tupled
       .andThen {
         (
             clusterName,
             bootstrap,
             readonly,
             sec,
+            resolvedProperties,
             tuning,
             schemaRegistry,
             connectClusters,
@@ -194,7 +201,7 @@ private[config] object ClusterConfigSection {
               name = clusterName,
               bootstrapServers = bootstrap,
               security = sec,
-              properties = properties,
+              properties = resolvedProperties,
               readOnly = readonly,
               admin = tuning,
               serde = serdes,

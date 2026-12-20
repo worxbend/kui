@@ -3,7 +3,7 @@ package kui.cluster.application
 import java.time.Instant
 
 import cats.effect.testkit.TestControl
-import cats.effect.{Deferred, IO, Ref}
+import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 
 import kui.cluster.application.fakes.FakeClusterConfigStore
@@ -27,14 +27,11 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
   private def registry(
       static: List[ClusterProfile],
       store: FakeClusterConfigStore[IO]
-  ): IO[(ClusterRegistry[IO], FakeStructuredLogger[IO])] =
+  ): Resource[IO, (ClusterRegistry[IO], FakeStructuredLogger[IO])] =
     for {
-      clock <- FakeClock[IO]()
-      logger <- FakeStructuredLogger[IO]
-      built <- ClusterRegistry
-        .make[IO](static, store, clockPort(clock), logger)
-        .allocated
-        .map(_._1)
+      clock <- Resource.eval(FakeClock[IO]())
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      built <- ClusterRegistry.make[IO](static, store, clockPort(clock), logger)
     } yield (built, logger)
 
   private def clockPort(clock: FakeClock[IO]): ClockPort[IO] =
@@ -95,16 +92,17 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
   }
 
   test("snapshotIsServedFromMemoryWhileTheStoreIsUnreachable") {
-    for {
-      store <- FakeClusterConfigStore.make[IO](List(prod, staging))
-      built <- registry(Nil, store)
-      (registryUnderTest, _) = built
-      before <- registryUnderTest.snapshot
-      _ <- store.fail(InfrastructureError.Unreachable("the metadata store", "connection refused"))
-      after <- registryUnderTest.reload
-    } yield {
-      assertEquals(after.profiles.keySet, before.profiles.keySet, "the last known set keeps resolving")
-      assert(after.storeHealth.isDegraded, s"expected degraded, got ${after.storeHealth}")
+    FakeClusterConfigStore.make[IO](List(prod, staging)).flatMap { store =>
+      registry(Nil, store).use { (registryUnderTest, _) =>
+        for {
+          before <- registryUnderTest.snapshot
+          _ <- store.fail(InfrastructureError.Unreachable("the metadata store", "connection refused"))
+          after <- registryUnderTest.reload
+        } yield {
+          assertEquals(after.profiles.keySet, before.profiles.keySet, "the last known set keeps resolving")
+          assert(after.storeHealth.isDegraded, s"expected degraded, got ${after.storeHealth}")
+        }
+      }
     }
   }
 
@@ -112,104 +110,110 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
     for {
       store <- FakeClusterConfigStore.make[IO](Nil)
       _ <- store.fail(InfrastructureError.Unreachable("the metadata store", "no route"))
-      built <- registry(List(prod), store)
-      (registryUnderTest, logger) = built
-      resolved <- registryUnderTest.snapshot
-      entries <- logger.entries
-    } yield {
-      assertEquals(resolved.profiles.keySet, Set(prod.id))
-      assert(resolved.storeHealth.isDegraded)
-      // WARN and not ERROR: an ERROR here would page someone for a state the product is designed,
-      // and tested, to serve through.
-      assertEquals(entries.count(_.level == "warn"), 1)
-      assertEquals(entries.count(_.level == "error"), 0)
-    }
+      _ <- registry(List(prod), store).use { (registryUnderTest, logger) =>
+        for {
+          resolved <- registryUnderTest.snapshot
+          entries <- logger.entries
+        } yield {
+          assertEquals(resolved.profiles.keySet, Set(prod.id))
+          assert(resolved.storeHealth.isDegraded)
+          // WARN and not ERROR: an ERROR here would page someone for a state the product is designed,
+          // and tested, to serve through.
+          assertEquals(entries.count(_.level == "warn"), 1)
+          assertEquals(entries.count(_.level == "error"), 0)
+        }
+      }
+    } yield ()
   }
 
   test("noStoreConfiguredReportsNotConfiguredAndNotDegraded") {
-    for {
-      store <- FakeClusterConfigStore.make[IO](Nil, StoreHealth.NotConfigured)
-      built <- registry(List(prod), store)
-      resolved <- built._1.snapshot
-    } yield assertEquals(resolved.storeHealth, StoreHealth.NotConfigured)
+    FakeClusterConfigStore.make[IO](Nil, StoreHealth.NotConfigured).flatMap { store =>
+      registry(List(prod), store).use { (registryUnderTest, _) =>
+        registryUnderTest.snapshot
+          .map(resolved => assertEquals(resolved.storeHealth, StoreHealth.NotConfigured))
+      }
+    }
   }
 
   test("applyStoredResolvesAnAlreadyDecodedListWithoutListingTheStoreAgain") {
     // The change feed hands the registry the full decoded list; reloading from it would decode every
     // `cluster/<id>` record a second time for an answer already in hand.
-    for {
-      store <- FakeClusterConfigStore.make[IO](List(prod))
-      built <- registry(List(staging), store)
-      registryUnderTest = built._1
-      before <- registryUnderTest.snapshot
-      listedBefore <- store.calls.map(_.count(_ == "list"))
-      removed <- registryUnderTest.applyStored(Nil)
-      unchanged <- registryUnderTest.applyStored(Nil)
-      listedAfter <- store.calls.map(_.count(_ == "list"))
-    } yield {
-      assertEquals(before.profiles.keySet, Set(prod.id, staging.id))
-      assertEquals(removed.profiles.keySet, Set(staging.id))
-      assertEquals(removed.version.value, before.version.value + 1L)
-      assertEquals(unchanged.version, removed.version, "an identical list must not move the ETag")
-      assertEquals(listedAfter, listedBefore, "the store must not be listed again")
+    FakeClusterConfigStore.make[IO](List(prod)).flatMap { store =>
+      registry(List(staging), store).use { (registryUnderTest, _) =>
+        for {
+          before <- registryUnderTest.snapshot
+          listedBefore <- store.calls.map(_.count(_ == "list"))
+          removed <- registryUnderTest.applyStored(Nil)
+          unchanged <- registryUnderTest.applyStored(Nil)
+          listedAfter <- store.calls.map(_.count(_ == "list"))
+        } yield {
+          assertEquals(before.profiles.keySet, Set(prod.id, staging.id))
+          assertEquals(removed.profiles.keySet, Set(staging.id))
+          assertEquals(removed.version.value, before.version.value + 1L)
+          assertEquals(unchanged.version, removed.version, "an identical list must not move the ETag")
+          assertEquals(listedAfter, listedBefore, "the store must not be listed again")
+        }
+      }
     }
   }
 
   test("versionBumpsOnlyOnARealChange") {
-    for {
-      store <- FakeClusterConfigStore.make[IO](List(prod))
-      built <- registry(Nil, store)
-      registryUnderTest = built._1
-      first <- registryUnderTest.reload
-      second <- registryUnderTest.reload
-      _ <- store.setProfiles(List(ClusterProfileFixtures.at(prod, "b:9092")))
-      third <- registryUnderTest.reload
-    } yield {
-      assertEquals(second.version, first.version, "an identical reload must not move the ETag")
-      assertEquals(third.version.value, first.version.value + 1L)
+    FakeClusterConfigStore.make[IO](List(prod)).flatMap { store =>
+      registry(Nil, store).use { (registryUnderTest, _) =>
+        for {
+          first <- registryUnderTest.reload
+          second <- registryUnderTest.reload
+          _ <- store.setProfiles(List(ClusterProfileFixtures.at(prod, "b:9092")))
+          third <- registryUnderTest.reload
+        } yield {
+          assertEquals(second.version, first.version, "an identical reload must not move the ETag")
+          assertEquals(third.version.value, first.version.value + 1L)
+        }
+      }
     }
   }
 
   test("changesEmitsCurrentThenOnlyRealChanges") {
-    for {
-      store <- FakeClusterConfigStore.make[IO](List(prod))
-      built <- registry(Nil, store)
-      registryUnderTest = built._1
-      // The changes are triggered *from inside* the stream, after the first element has arrived, so
-      // the test cannot pass or fail on whether the subscription won a race with the reload.
-      collected <- registryUnderTest.changes.zipWithIndex
-        .evalTap { (_, index) =>
-          if index == 0L then
-            // A reload that resolves to the same profiles must emit nothing; only the second one
-            // may wake the subscriber.
-            registryUnderTest.reload >>
-              store.setProfiles(List(prod, staging)) >>
-              registryUnderTest.reload.void
-          else IO.unit
-        }
-        .map(_._1)
-        .take(2)
-        .compile
-        .toList
-    } yield {
-      assertEquals(collected.head.profiles.keySet, Set(prod.id), "the current value arrives first")
-      assertEquals(collected(1).profiles.keySet, Set(prod.id, staging.id))
+    FakeClusterConfigStore.make[IO](List(prod)).flatMap { store =>
+      registry(Nil, store).use { (registryUnderTest, _) =>
+        // The changes are triggered *from inside* the stream, after the first element has arrived, so
+        // the test cannot pass or fail on whether the subscription won a race with the reload.
+        registryUnderTest.changes.zipWithIndex
+          .evalTap { (_, index) =>
+            if index == 0L then
+              // A reload that resolves to the same profiles must emit nothing; only the second one
+              // may wake the subscriber.
+              registryUnderTest.reload >>
+                store.setProfiles(List(prod, staging)) >>
+                registryUnderTest.reload.void
+            else IO.unit
+          }
+          .map(_._1)
+          .take(2)
+          .compile
+          .toList
+          .map { collected =>
+            assertEquals(collected.head.profiles.keySet, Set(prod.id), "the current value arrives first")
+            assertEquals(collected(1).profiles.keySet, Set(prod.id, staging.id))
+          }
+      }
     }
   }
 
   test("concurrentReloadsProduceOneStateAndAtMostOneBump") {
-    val scenario = for {
-      store <- FakeClusterConfigStore.make[IO](List(prod))
-      built <- registry(Nil, store)
-      registryUnderTest = built._1
-      before <- registryUnderTest.registryVersion
-      _ <- store.setProfiles(List(prod, staging))
-      results <- List.fill(20)(registryUnderTest.reload).parSequence
-      after <- registryUnderTest.registryVersion
-    } yield {
-      // The test that fails if `reload` is written as read-then-write on a `Ref` with no semaphore.
-      assert(after.value <= before.value + 1L, s"version moved from $before to $after")
-      assertEquals(results.map(_.profiles).distinct.size, 1)
+    val scenario = FakeClusterConfigStore.make[IO](List(prod)).flatMap { store =>
+      registry(Nil, store).use { (registryUnderTest, _) =>
+        for {
+          before <- registryUnderTest.registryVersion
+          _ <- store.setProfiles(List(prod, staging))
+          results <- List.fill(20)(registryUnderTest.reload).parSequence
+          after <- registryUnderTest.registryVersion
+        } yield {
+          // The test that fails if `reload` is written as read-then-write on a `Ref` with no semaphore.
+          assert(after.value <= before.value + 1L, s"version moved from $before to $after")
+          assertEquals(results.map(_.profiles).distinct.size, 1)
+        }
+      }
     }
 
     TestControl.executeEmbed(scenario)
@@ -266,26 +270,26 @@ final class ClusterRegistrySuite extends munit.CatsEffectSuite {
   }
 
   test("resolveOfAnUnknownIdIsANotFoundApplicationError") {
-    for {
-      store <- FakeClusterConfigStore.make[IO](Nil)
-      built <- registry(List(prod), store)
-      result <- built._1.resolve(ClusterId.unsafe("nope"))
-    } yield result match {
-      case Left(error: ApplicationError) => assertEquals(error.code, ErrorCode.ClusterNotFound)
-      case other => fail(s"expected an ApplicationError, got $other")
+    FakeClusterConfigStore.make[IO](Nil).flatMap { store =>
+      registry(List(prod), store).use { (registryUnderTest, _) =>
+        registryUnderTest.resolve(ClusterId.unsafe("nope")).map {
+          case Left(error: ApplicationError) => assertEquals(error.code, ErrorCode.ClusterNotFound)
+          case other => fail(s"expected an ApplicationError, got $other")
+        }
+      }
     }
   }
 
   test("refsAreSortedByDisplayNameAndCarryNoSecrets") {
     val secretive = ClusterProfileFixtures.saslScram("secure", "Alpha")
 
-    for {
-      store <- FakeClusterConfigStore.make[IO](Nil)
-      built <- registry(List(prod, staging, secretive), store)
-      refs <- built._1.refs
-    } yield {
-      assertEquals(refs.map(_.displayName), List("Alpha", "Production", "Staging"))
-      assert(!refs.mkString.contains(ClusterProfileFixtures.Canary))
+    FakeClusterConfigStore.make[IO](Nil).flatMap { store =>
+      registry(List(prod, staging, secretive), store).use { (registryUnderTest, _) =>
+        registryUnderTest.refs.map { refs =>
+          assertEquals(refs.map(_.displayName), List("Alpha", "Production", "Staging"))
+          assert(!refs.mkString.contains(ClusterProfileFixtures.Canary))
+        }
+      }
     }
   }
 

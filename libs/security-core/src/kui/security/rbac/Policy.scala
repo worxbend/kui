@@ -201,6 +201,41 @@ final case class RbacPolicy(roles: List[Role], defaultRole: Option[DefaultRole])
         case (role, _) :: Nil => List(role)
         case many => many.sortBy(_._2).map(_._1)
       }
+
+  /** Diagnostic warnings for any regex subject or permission pattern in this policy whose structure can
+    * trigger catastrophic ReDoS backtracking on non-matching inputs.
+    */
+  def patternWarnings: List[String] = {
+    val roleWarnings = roles.flatMap { role =>
+      val subjectWarnings = role.subjects.flatMap { subject =>
+        if subject.isRegex then
+          ResourcePattern
+            .backtrackingWarnings(subject.value)
+            .map(warning =>
+              s"rbac role '${role.name.value}' subject (${subject.provider.wire}/${subject.kind.wire}): $warning"
+            )
+        else Nil
+      }
+      val permWarnings = role.permissions.flatMap { perm =>
+        perm.value.toList.flatMap(pattern =>
+          ResourcePattern
+            .backtrackingWarnings(pattern.raw)
+            .map(warning => s"rbac role '${role.name.value}' permission ${perm.resource.wire}: $warning")
+        )
+      }
+      subjectWarnings ++ permWarnings
+    }
+    val defaultWarnings = defaultRole.toList.flatMap { role =>
+      role.permissions.flatMap { perm =>
+        perm.value.toList.flatMap(pattern =>
+          ResourcePattern
+            .backtrackingWarnings(pattern.raw)
+            .map(warning => s"rbac defaultRole permission ${perm.resource.wire}: $warning")
+        )
+      }
+    }
+    roleWarnings ++ defaultWarnings
+  }
 }
 
 object RbacPolicy {

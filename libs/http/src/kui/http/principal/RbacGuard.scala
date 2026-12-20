@@ -2,15 +2,16 @@ package kui.http.principal
 
 import java.util.concurrent.ConcurrentHashMap
 
-import scala.annotation.{tailrec, unused}
+import scala.annotation.unused
 import scala.compiletime.asMatchable
 
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import cats.{Applicative, Functor}
 import org.typelevel.log4cats.StructuredLogger
-import sttp.tapir.{AnyEndpoint, EndpointIO, EndpointInput}
+import sttp.tapir.AnyEndpoint
 
+import kui.config.{ClusterConfig, LiveClusterState}
 import kui.contracts.rbac.{EndpointAuthorization, EndpointDecision}
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, KuiError}
@@ -342,6 +343,55 @@ object RbacGuard {
   ): RbacGuard[F] =
     new PolicyGuard[F](policy, currentFlags, _ => ClusterFlags.Writable, logger)
 
+  /** Builds a live cluster-flag lookup from static `clusters` overlaid with an optional `readOnlyOf` signal.
+    *
+    * Delegates to [[liveClusterFlagsFromState]] via [[LiveClusterState.fromReadOnly]]. By default unknown
+    * clusters fail closed as read-only (`ClusterFlags(readOnly = true)`).
+    */
+  def liveClusterFlags[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      readOnlyOf: F[ClusterId => Option[Boolean]],
+      unknownClusterFlags: ClusterFlags = ClusterFlags(readOnly = true)
+  ): F[ClusterId => ClusterFlags] =
+    liveClusterFlagsFromState[F](
+      clusters,
+      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster))),
+      unknownClusterFlags
+    )
+
+  /** Builds a live cluster-flag lookup over static `clusters` overlaid with a health-aware
+    * [[LiveClusterState]] lookup.
+    *
+    * Precedence:
+    *   1. [[LiveClusterState.Removed]] yields [[ClusterFlags.Writable]] so a deleted cluster's stale
+    *      read-only flag never masks a downstream `404 KUI-CLUSTER-NOT-FOUND` with `403 KUI-FORBIDDEN`.
+    *   2. Clusters absent from `clusters` receive `unknownClusterFlags` (defaulting to fail-closed
+    *      `ClusterFlags(readOnly = true)`), even if `clusterStateOf` reports [[LiveClusterState.Present]].
+    *   3. Known clusters use [[LiveClusterState.Present]]'s live `readOnly` value, falling back to their
+    *      static `ClusterConfig.readOnly` while [[LiveClusterState.Unloaded]].
+    */
+  def liveClusterFlagsFromState[F[_]: Functor](
+      clusters: List[ClusterConfig],
+      clusterStateOf: F[ClusterId => LiveClusterState],
+      unknownClusterFlags: ClusterFlags = ClusterFlags(readOnly = true)
+  ): F[ClusterId => ClusterFlags] = {
+    val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
+    clusterStateOf.map { lookup => (cluster: ClusterId) =>
+      lookup(cluster) match {
+        case LiveClusterState.Removed => ClusterFlags.Writable
+        case state =>
+          staticById.get(cluster) match {
+            case None => unknownClusterFlags
+            case Some(staticReadOnly) =>
+              state match {
+                case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
+                case _ => ClusterFlags(staticReadOnly)
+              }
+          }
+      }
+    }
+  }
+
   final private class PolicyGuard[F[_]: Sync](
       policy: RbacPolicy,
       currentFlags: F[ClusterId => ClusterFlags],
@@ -352,7 +402,7 @@ object RbacGuard {
     private val refusal: KuiError =
       ApplicationError.Forbidden("You do not have permission to do that")
 
-    private val clusterLookupCache = new ConcurrentHashMap[EndpointRef, ClusterLookupEntry]()
+    private val compiledCache = new ConcurrentHashMap[EndpointRef, CompiledCacheEntry]()
 
     def authorize(
         principal: Principal,
@@ -366,8 +416,9 @@ object RbacGuard {
         endpoint: AnyEndpoint,
         requestPath: String,
         requestSegments: List[String]
-    ): F[Either[KuiError, Unit]] =
-      resolveCluster(endpoint, requestSegments) match {
+    ): F[Either[KuiError, Unit]] = {
+      val entry = compiledEntry(endpoint)
+      resolveCluster(entry, requestSegments) match {
         case Left(problem) =>
           evaluate(principal, requestPath, None, Left(problem))
 
@@ -378,10 +429,11 @@ object RbacGuard {
               principal,
               requestPath,
               cluster,
-              EndpointDecision.decide(policy, principal, flags, endpoint, cluster, requestSegments)
+              EndpointDecision.decide(policy, principal, flags, entry.compiled, cluster, requestSegments)
             )
           }
       }
+    }
 
     override def authorizeWithBody(
         principal: Principal,
@@ -397,8 +449,9 @@ object RbacGuard {
         requestPath: String,
         requestSegments: List[String],
         bodyResources: Map[String, List[String]]
-    ): F[Either[KuiError, Unit]] =
-      resolveCluster(endpoint, requestSegments) match {
+    ): F[Either[KuiError, Unit]] = {
+      val entry = compiledEntry(endpoint)
+      resolveCluster(entry, requestSegments) match {
         case Left(problem) =>
           evaluate(principal, requestPath, None, Left(problem))
 
@@ -413,7 +466,7 @@ object RbacGuard {
                 policy,
                 principal,
                 flags,
-                endpoint,
+                entry.compiled,
                 cluster,
                 requestSegments,
                 bodyResources
@@ -421,6 +474,7 @@ object RbacGuard {
             )
           }
       }
+    }
 
     override def authorizeResources(
         principal: Principal,
@@ -436,15 +490,18 @@ object RbacGuard {
           case Decision.Allowed => F.pure(().asRight[KuiError])
 
           case Decision.Denied(reason) =>
-            logger
-              .warn(
-                Map(
-                  ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                  "operation" -> LoggingAuditSink.sanitize(operation),
-                  "cluster" -> cluster.value,
-                  "reason" -> LoggingAuditSink.sanitize(reason.describe)
-                )
-              )("a request was refused by this service's own permission check")
+            Sync[F]
+              .defer(
+                logger.warn(
+                  Map(
+                    ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                    "operation" -> LoggingAuditSink.sanitize(operation),
+                    "cluster" -> cluster.value,
+                    "reason" -> LoggingAuditSink.sanitize(reason.describe)
+                  )
+                )("a request was refused by this service's own permission check")
+              )
+              .handleError(_ => ())
               .as(refusal.asLeft[Unit])
         }
       }
@@ -462,57 +519,58 @@ object RbacGuard {
         principal: Principal,
         endpoint: AnyEndpoint,
         cluster: ClusterId
-    )(using @unused functor: Functor[F]): F[Boolean] =
+    )(using @unused functor: Functor[F]): F[Boolean] = {
+      val entry = compiledEntry(endpoint)
       currentFlags.flatMap { flagsFor =>
         EndpointDecision.decide(
           policy,
           principal,
           flagsFor(cluster),
-          endpoint,
+          entry.compiled,
           Some(cluster),
           requestSegments = Nil
         ) match {
           case Right(Decision.Allowed) => true.pure[F]
           case Right(Decision.Denied(_)) => false.pure[F]
           case Left(problem) =>
-            logger
-              .error(Map(ContextKeys.ClusterId -> cluster.value))(
-                s"$problem; cluster visibility was refused because it could not be authorized"
+            Sync[F]
+              .defer(
+                logger.error(Map(ContextKeys.ClusterId -> cluster.value))(
+                  s"$problem; cluster visibility was refused because it could not be authorized"
+                )
               )
+              .handleError(_ => ())
               .as(false)
         }
       }
+    }
 
     private def pathSegments(requestPath: String): List[String] =
       requestPath.split('/').iterator.filter(_.nonEmpty).toList
 
     private def resolveCluster(
-        endpoint: AnyEndpoint,
+        entry: CompiledEndpoint,
         segments: List[String]
     ): Either[String, Option[ClusterId]] =
-      if EndpointAuthorization.of(endpoint).exists(_.global) then NoClusterResult
+      if entry.compiled.isGlobal || !entry.hasClusterParam then NoClusterResult
       else
-        clusterLookup(endpoint) match {
-          case ClusterLookup.NoCluster => NoClusterResult
-          case param: ClusterLookup.ClusterParam =>
-            param.extract(segments) match {
-              case None => param.missingError
-              case Some(raw) =>
-                ClusterId.from(raw) match {
-                  case Right(id) => Right(Some(id))
-                  case Left(_) => param.invalidError
-                }
+        entry.compiled.pathValue(ClusterIdParam, segments) match {
+          case None => entry.missingClusterError
+          case Some(raw) =>
+            ClusterId.from(raw) match {
+              case Right(id) => Right(Some(id))
+              case Left(_) => entry.invalidClusterError
             }
         }
 
-    private def clusterLookup(endpoint: AnyEndpoint): ClusterLookup = {
+    private def compiledEntry(endpoint: AnyEndpoint): CompiledEndpoint = {
       val ref = new EndpointRef(endpoint)
-      clusterLookupCache.getOrDefault(ref, ClusterLookupEntry.Uncached) match {
-        case cached: ClusterLookup => cached
-        case ClusterLookupEntry.Uncached =>
-          val computed = computeClusterLookup(endpoint)
-          if clusterLookupCache.size() < MaxCachedEndpoints then {
-            val _ = clusterLookupCache.putIfAbsent(ref, computed)
+      compiledCache.getOrDefault(ref, CompiledCacheEntry.Uncached) match {
+        case cached: CompiledEndpoint => cached
+        case CompiledCacheEntry.Uncached =>
+          val computed = buildCompiledEndpoint(endpoint)
+          if compiledCache.size() < MaxCachedEndpoints then {
+            val _ = compiledCache.putIfAbsent(ref, computed)
           }
           computed
       }
@@ -528,22 +586,28 @@ object RbacGuard {
         case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
 
         case Right(Decision.Denied(reason)) =>
-          logger
-            .warn(
-              Map(
-                ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                "path" -> LoggingAuditSink.sanitize(requestPath),
-                "cluster" -> cluster.fold("-")(_.value),
-                "reason" -> LoggingAuditSink.sanitize(reason.describe)
-              )
-            )("a request was refused by this service's own permission check")
+          Sync[F]
+            .defer(
+              logger.warn(
+                Map(
+                  ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
+                  "path" -> LoggingAuditSink.sanitize(requestPath),
+                  "cluster" -> cluster.fold("-")(_.value),
+                  "reason" -> LoggingAuditSink.sanitize(reason.describe)
+                )
+              )("a request was refused by this service's own permission check")
+            )
+            .handleError(_ => ())
             .as(refusal.asLeft[Unit])
 
         case Left(problem) =>
-          logger
-            .error(Map("path" -> LoggingAuditSink.sanitize(requestPath)))(
-              s"$problem; the request was refused because it could not be authorized"
+          Sync[F]
+            .defer(
+              logger.error(Map("path" -> LoggingAuditSink.sanitize(requestPath)))(
+                s"$problem; the request was refused because it could not be authorized"
+              )
             )
+            .handleError(_ => ())
             .as(refusal.asLeft[Unit])
       }
   }
@@ -561,126 +625,36 @@ object RbacGuard {
       }
   }
 
-  private enum PathSlot {
-    case Fixed(segment: String)
-    case Capture(param: Option[String])
+  sealed private trait CompiledCacheEntry
+
+  private object CompiledCacheEntry {
+    case object Uncached extends CompiledCacheEntry
   }
 
-  sealed private trait ClusterLookupEntry
+  final private case class CompiledEndpoint(
+      compiled: EndpointAuthorization.Compiled,
+      hasClusterParam: Boolean,
+      missingClusterError: Either[String, Option[ClusterId]],
+      invalidClusterError: Either[String, Option[ClusterId]]
+  ) extends CompiledCacheEntry
 
-  private object ClusterLookupEntry {
-    case object Uncached extends ClusterLookupEntry
-  }
+  private def clusterRequestPath(endpoint: AnyEndpoint, cluster: ClusterId): String =
+    EndpointAuthorization
+      .compile(endpoint)
+      .renderPath(name => if name.contains(ClusterIdParam) then cluster.value else "_")
+      .getOrElse(s"/internal/v1/clusters/${cluster.value}")
 
-  sealed private trait ClusterLookup extends ClusterLookupEntry
-
-  private object ClusterLookup {
-    case object NoCluster extends ClusterLookup
-
-    final case class ClusterParam(
-        slotCount: Int,
-        clusterIndex: Int,
-        fixedSegments: Array[Option[String]],
-        missingError: Either[String, Option[ClusterId]],
-        invalidError: Either[String, Option[ClusterId]]
-    ) extends ClusterLookup {
-
-      def extract(requestSegments: List[String]): Option[String] = {
-        val normalized =
-          if requestSegments.exists(_.isEmpty) then requestSegments.filter(_.nonEmpty)
-          else requestSegments
-        val segLen = normalized.length
-        if segLen < slotCount then None
-        else {
-          val aligned = normalized.drop(segLen - slotCount)
-
-          @tailrec
-          def loop(index: Int, remaining: List[String], captured: Option[String]): Option[String] =
-            if index >= slotCount then if remaining.isEmpty then captured else None
-            else
-              remaining match {
-                case Nil => None
-                case actual :: tail =>
-                  val matches = fixedSegments(index) match {
-                    case Some(expected) =>
-                      actual == expected || (index == 0 && expected == "internal" && actual == "api")
-                    case None => true
-                  }
-                  if !matches then None
-                  else {
-                    val nextCaptured = if index == clusterIndex then Some(actual) else captured
-                    loop(index + 1, tail, nextCaptured)
-                  }
-              }
-
-          loop(0, aligned, None)
-        }
-      }
-    }
-  }
-
-  private def clusterRequestPath(endpoint: AnyEndpoint, cluster: ClusterId): String = {
-    val segments = extractPathSlots(endpoint.input).map {
-      case PathSlot.Fixed(segment) => segment
-      case PathSlot.Capture(Some(name)) if name == ClusterIdParam => cluster.value
-      case PathSlot.Capture(_) => "_"
-    }
-    if segments.isEmpty then s"/internal/v1/clusters/${cluster.value}"
-    else segments.mkString("/", "/", "")
-  }
-
-  private def computeClusterLookup(endpoint: AnyEndpoint): ClusterLookup = {
-    val declared = extractPathSlots(endpoint.input)
-    val clusterIndex = declared.indexWhere {
-      case PathSlot.Capture(Some(name)) => name == ClusterIdParam
-      case _ => false
-    }
-
-    if clusterIndex < 0 then ClusterLookup.NoCluster
-    else {
-      val endpointName = endpoint.info.name.getOrElse(endpoint.showShort)
-      val fixedSegments = Array.tabulate[Option[String]](declared.length) { i =>
-        declared(i) match {
-          case PathSlot.Fixed(segment) => Some(segment)
-          case PathSlot.Capture(_) => None
-        }
-      }
-      ClusterLookup.ClusterParam(
-        slotCount = declared.length,
-        clusterIndex = clusterIndex,
-        fixedSegments = fixedSegments,
-        missingError = Left(
-          s"$endpointName names its cluster with the path parameter '$ClusterIdParam', " +
-            "which this request's path does not carry"
-        ),
-        invalidError = Left(s"$endpointName received an invalid '$ClusterIdParam' path parameter")
-      )
-    }
-  }
-
-  private def extractPathSlots(input: EndpointInput[?]): Vector[PathSlot] = {
-    val acc = Vector.newBuilder[PathSlot]
-
-    @tailrec
-    def collectSlots(worklist: List[EndpointInput[?]]): Vector[PathSlot] =
-      worklist match {
-        case Nil => acc.result()
-        case head :: tail =>
-          head match {
-            case EndpointInput.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
-            case EndpointIO.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
-            case EndpointInput.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
-            case EndpointIO.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
-            case EndpointInput.FixedPath(segment, _, _) =>
-              val _ = acc.addOne(PathSlot.Fixed(segment))
-              collectSlots(tail)
-            case EndpointInput.PathCapture(name, _, _) =>
-              val _ = acc.addOne(PathSlot.Capture(name))
-              collectSlots(tail)
-            case _ => collectSlots(tail)
-          }
-      }
-
-    collectSlots(List(input))
+  private def buildCompiledEndpoint(endpoint: AnyEndpoint): CompiledEndpoint = {
+    val compiled = EndpointAuthorization.compile(endpoint)
+    val endpointName = compiled.endpointLabel
+    CompiledEndpoint(
+      compiled = compiled,
+      hasClusterParam = compiled.hasParameter(ClusterIdParam),
+      missingClusterError = Left(
+        s"$endpointName names its cluster with the path parameter '$ClusterIdParam', " +
+          "which this request's path does not carry"
+      ),
+      invalidClusterError = Left(s"$endpointName received an invalid '$ClusterIdParam' path parameter")
+    )
   }
 }

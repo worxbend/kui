@@ -57,7 +57,9 @@ object CipherBlob {
 trait FieldCrypto[F[_]] {
 
   /** Replaces every `{"$secret": s}` node with `{"$enc": {...}}`. A payload with no marker is returned
-    * unchanged and costs no cipher.
+    * unchanged and costs no cipher, unless it contains a pre-existing `{"$enc": ...}` cipher marker (which is
+    * refused via `StoreFailure(StoreError.MalformedRecord)` to prevent ciphertext injection/replay or record
+    * poisoning).
     *
     * **The ciphertext is bound to the record key and to the field's JSON path** (see `Aad`). The consequence
     * is worth stating plainly: moving a secret field to a different path in a section's payload makes every
@@ -161,7 +163,18 @@ object FieldCrypto {
       }
 
     def encryptPayload(key: StoreKey, payload: Json): F[Json] =
-      if !SecretJson.hasMarker(payload, SecretJson.PlaintextField) then Sync[F].pure(payload)
+      if SecretJson.hasMarker(payload, SecretJson.CipherField) then
+        Sync[F].raiseError(
+          new StoreFailure(
+            StoreError.MalformedRecord(
+              key.render,
+              s"encrypted cipher marker is not allowed in plaintext payload at ${SecretJson
+                  .cipherPaths(payload)
+                  .mkString(", ")}"
+            )
+          )
+        )
+      else if !SecretJson.hasMarker(payload, SecretJson.PlaintextField) then Sync[F].pure(payload)
       else
         for {
           encrypted <- rewrite(payload, "", SecretJson.PlaintextField) { (path, marker) =>

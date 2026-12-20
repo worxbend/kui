@@ -178,11 +178,13 @@ object GroupSnapshots {
   final private case class SnapshotHistory(
       current: Option[GroupSnapshot],
       previous: Option[GroupSnapshot],
-      generation: Long
+      generation: Long,
+      lastVersion: Long = 0L
   )
 
   private object SnapshotHistory {
-    val Empty: SnapshotHistory = SnapshotHistory(current = None, previous = None, generation = 0L)
+    val Empty: SnapshotHistory =
+      SnapshotHistory(current = None, previous = None, generation = 0L, lastVersion = 0L)
   }
 
   final private case class CellHandle[F[_]](
@@ -209,7 +211,9 @@ object GroupSnapshots {
         } yield CellHandle(
           cell = cell,
           previous = history.get.map(_.previous),
-          resetHistory = history.update(state => SnapshotHistory(None, None, state.generation + 1L))
+          resetHistory = history.update(state =>
+            state.copy(current = None, previous = None, generation = state.generation + 1L)
+          )
         ),
       Supervisor[F],
       logger
@@ -305,16 +309,19 @@ object GroupSnapshots {
         // orphaned load finishing after an invalidation must not overwrite post-invalidation state.
         case Right(value) =>
           history.modify { state =>
-            if state.generation == before.generation && state.current == before.current then
+            if state.generation == before.generation && state.current == before.current then {
+              val nextVersion = math.max(state.lastVersion, state.current.fold(0L)(_.version)) + 1L
+              val stamped = value.copy(version = nextVersion)
               (
                 SnapshotHistory(
-                  current = Some(value),
+                  current = Some(stamped),
                   previous = before.current,
-                  generation = state.generation
+                  generation = state.generation,
+                  lastVersion = stamped.version
                 ),
-                value
+                stamped
               )
-            else (state, value)
+            } else (state, value)
           }
       }
     } yield snapshot

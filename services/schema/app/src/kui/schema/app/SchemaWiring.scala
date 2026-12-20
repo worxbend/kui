@@ -301,31 +301,13 @@ object SchemaWiring {
       clusters: List[ClusterConfig],
       readOnlyOf: F[ClusterId => Option[Boolean]]
   ): F[ClusterId => ClusterFlags] =
-    liveClusterFlagsFromState[F](
-      clusters,
-      readOnlyOf.map(lookup => (cluster: ClusterId) => LiveClusterState.fromReadOnly(lookup(cluster)))
-    )
+    RbacGuard.liveClusterFlags[F](clusters, readOnlyOf)
 
   private[app] def liveClusterFlagsFromState[F[_]: Functor](
       clusters: List[ClusterConfig],
       clusterStateOf: F[ClusterId => LiveClusterState]
-  ): F[ClusterId => ClusterFlags] = {
-    val staticById = clusters.map(cluster => cluster.id -> cluster.readOnly).toMap
-    clusterStateOf.map { lookup => (cluster: ClusterId) =>
-      lookup(cluster) match {
-        case LiveClusterState.Removed => ClusterFlags.Writable
-        case state =>
-          staticById.get(cluster) match {
-            case None => ClusterFlags(readOnly = true)
-            case Some(staticReadOnly) =>
-              state match {
-                case LiveClusterState.Present(readOnly) => ClusterFlags(readOnly)
-                case _ => ClusterFlags(staticReadOnly)
-              }
-          }
-      }
-    }
-  }
+  ): F[ClusterId => ClusterFlags] =
+    RbacGuard.liveClusterFlagsFromState[F](clusters, clusterStateOf)
 
   /** One registry client per configured cluster, each with its own pool, breaker, bulkhead and failover list.
     *

@@ -5,6 +5,7 @@ import java.util.Locale
 
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
+import scala.util.matching.Regex
 
 import com.networknt.schema.{
   InputFormat,
@@ -107,14 +108,36 @@ object JsonSchemaPayload {
     * five submits to fill in, and the validator already knows all of them.
     */
   def encode(schema: JsonSchemaDocument, json: String): Either[String, Array[Byte]] =
-    try {
-      val problems = schema.validate(json, InputFormat.JSON).asScala.toList.map(_.getMessage)
-      if problems.isEmpty then Right(json.getBytes(StandardCharsets.UTF_8))
-      else Left(s"this does not match the topic's JSON Schema: ${problems.mkString("; ")}")
-    } catch {
-      case NonFatal(failure) =>
-        Left(s"this could not be checked against the topic's JSON Schema: ${message(failure)}")
+    validateJsonInput(json).flatMap { _ =>
+      try {
+        val problems = schema.validate(json, InputFormat.JSON).asScala.toList.map(_.getMessage)
+        if problems.isEmpty then Right(json.getBytes(StandardCharsets.UTF_8))
+        else Left(s"this does not match the topic's JSON Schema: ${problems.mkString("; ")}")
+      } catch {
+        case NonFatal(failure) =>
+          Left(s"this could not be checked against the topic's JSON Schema: ${message(failure)}")
+      }
     }
+
+  private val PositionPattern: Regex = """\(line (\d+), column (\d+)\)$""".r
+
+  /** Validates that `json` is a single syntactically valid RFC 8259 JSON value with no trailing tokens.
+    *
+    * Errors report at most line and column numbers — never raw input tokens — so malformed produce payloads
+    * cannot reflect secrets or user data back through `SerializeFailure.cause`.
+    */
+  private[confluent] def validateJsonInput(json: String): Either[String, Unit] =
+    if json.trim.isEmpty then Left("this is not valid JSON: input is empty")
+    else
+      parser.parse(json).map(_ => ()).left.map { failure =>
+        val at = PositionPattern
+          .findFirstMatchIn(failure.message)
+          .map(found => s" at line ${found.group(1)}, column ${found.group(2)}")
+          .getOrElse("")
+        if failure.message.startsWith("expected eof") then
+          s"this is not valid JSON: unexpected trailing content$at"
+        else s"this is not valid JSON$at"
+      }
 
   private def message(failure: Throwable): String =
     Option(failure.getMessage).filter(_.nonEmpty).getOrElse(failure.getClass.getSimpleName)

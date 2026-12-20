@@ -296,7 +296,54 @@ final class UrlPolicySuite extends KuiSuite {
       SafeUrl.redactUserInfo("https://example.com/a@b?x=1@2#c@d"),
       "https://example.com/a@b?x=1@2#c@d"
     )
+    assertEquals(
+      SafeUrl.redactUserInfo("https://example.com:8443/a@b"),
+      "https://example.com:8443/a@b"
+    )
+    assertEquals(
+      SafeUrl.redactUserInfo("https://example.com:8443?x=1@2#c@d"),
+      "https://example.com:8443?x=1@2#c@d"
+    )
+    assertEquals(
+      SafeUrl.redactUserInfo("https://[::1]:8443/a@b"),
+      "https://[::1]:8443/a@b"
+    )
+    assertEquals(
+      SafeUrl.redactUserInfo("https://[2001:db8::1]/a@b"),
+      "https://[2001:db8::1]/a@b"
+    )
     assertEquals(SafeUrl.redactUserInfo("alice@example.com"), "alice@example.com")
+  }
+
+  test("SafeUrl errors and redactUserInfo redact passwords containing '/', '?', or '#'") {
+    val cases = List(
+      ("abc/def-canary", "https://admin:abc/def-canary@registry.example.com:8081"),
+      ("abc?def-canary", "https://admin:abc?def-canary@registry.example.com:8081"),
+      ("abc#def-canary", "https://admin:abc#def-canary@registry.example.com:8081"),
+      ("/slash-first-canary", "https://admin:/slash-first-canary@registry.example.com:8081"),
+      ("?query-first-canary", "https://admin:?query-first-canary@registry.example.com:8081"),
+      ("#frag-first-canary", "https://admin:#frag-first-canary@registry.example.com:8081"),
+      ("123abc/def-canary", "https://admin:123abc/def-canary@registry.example.com:8081"),
+      ("p@ss/word-canary", "https://admin:p@ss/word-canary@registry.example.com:8081"),
+      ("anon/pass-canary", "https://:anon/pass-canary@registry.example.com:8081"),
+      ("badhost/pass-canary", "http://alice:badhost/pass-canary@bad host/path")
+    )
+
+    cases.foreach { (secret, raw) =>
+      val redacted = SafeUrl.redactUserInfo(raw)
+      assert(!redacted.contains(secret), s"redactUserInfo leaked secret for $raw: $redacted")
+      assert(!redacted.contains("canary"), s"redactUserInfo leaked secret tail for $raw: $redacted")
+      assert(redacted.contains("://***@"), s"expected redacted marker in $redacted")
+
+      List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+        SafeUrl.from(raw, policy) match {
+          case Right(_) => fail(s"accepted malformed credentialed URL $raw under $policy")
+          case Left(error) =>
+            assert(!error.message.contains(secret), s"SafeUrl error leaked secret: ${error.message}")
+            assert(!error.message.contains("canary"), s"SafeUrl error leaked tail: ${error.message}")
+        }
+      }
+    }
   }
 
   test("a host name that merely starts with a private prefix is not mistaken for one") {

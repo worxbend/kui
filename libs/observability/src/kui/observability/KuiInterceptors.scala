@@ -252,10 +252,14 @@ object KuiInterceptors {
         else Attributes(endpointCache.serviceAttr, meta.routeAttr, statusAttr(status))
 
       Async[F].monotonic.flatMap { endedAt =>
-        histogram.record(
-          math.max(0L, (endedAt - startedAt).toNanos).toDouble / 1e9,
-          attributes
-        )
+        Async[F]
+          .defer(
+            histogram.record(
+              math.max(0L, (endedAt - startedAt).toNanos).toDouble / 1e9,
+              attributes
+            )
+          )
+          .handleError(_ => ())
       }
     }
   }

@@ -17,6 +17,7 @@ import sttp.client4.testing.{BackendStub, ResponseStub}
 import sttp.model.StatusCode
 
 import kui.config.{HttpTlsConfig, SafeUrl, UrlPolicy}
+import kui.kernel.PositiveInt
 import kui.kernel.error.InfrastructureError
 
 /** That the outbound URL policy is enforced where it actually matters — on the address a request is about to
@@ -244,6 +245,73 @@ final class UrlPolicySuite extends CatsEffectSuite {
               fail(s"expected Left(UpstreamFailure(InfrastructureError.Unreachable)), got $other")
           }
       }
+    }
+  }
+
+  test(
+    "repeated URL-policy and AddressRejected refusals leave the circuit breaker closed with zero backoff"
+  ) {
+    val directPolicyConfig = UpstreamFixture
+      .config("registry", NonEmptyList.of(url("http://10.0.0.1"), url("https://registry.example.com")))
+      .copy(
+        urlPolicy = UrlPolicy.Strict,
+        failureThreshold = PositiveInt.unsafe(2),
+        maxRetries = 3,
+        retryBase = 1.second
+      )
+
+    val directProgram = UpstreamFixture.recording(ResponseKind.Ok).flatMap { stub =>
+      UpstreamFixture.client(directPolicyConfig, stub.backend).use { client =>
+        for {
+          timed <- basicRequest.get(uri"http://ignored/x").send(client.backend).attempt.timed.replicateA(4)
+          reached <- stub.calls
+          state <- client.currentState
+        } yield (timed, reached, state)
+      }
+    }
+
+    val dnsPolicyConfig = UpstreamFixture
+      .config(
+        "registry",
+        NonEmptyList.of(url("https://blocked.example.com"), url("https://allowed.example.com"))
+      )
+      .copy(
+        urlPolicy = UrlPolicy.Strict,
+        failureThreshold = PositiveInt.unsafe(2),
+        maxRetries = 3,
+        retryBase = 1.second
+      )
+
+    val dnsProgram = for {
+      calls <- Ref.of[IO, Int](0)
+      stub = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.update(_ + 1) *> IO.raiseError(new RuntimeException("dns blocked", HttpTls.AddressRejected()))
+      }
+      observed <- UpstreamFixture.client(dnsPolicyConfig, stub).use { client =>
+        for {
+          timed <- basicRequest
+            .get(uri"https://ignored/subjects")
+            .send(client.backend)
+            .attempt
+            .timed
+            .replicateA(4)
+          count <- calls.get
+          state <- client.currentState
+        } yield (timed, count, state)
+      }
+    } yield observed
+
+    for {
+      (directTimed, directReached, directState) <- TestControl.executeEmbed(directProgram)
+      (dnsTimed, dnsCount, dnsState) <- TestControl.executeEmbed(dnsProgram)
+    } yield {
+      assertEquals(directReached, 0)
+      assertEquals(directTimed.map(_._1), List.fill(4)(0.millis))
+      assertEquals(directState, CircuitState.Closed)
+
+      assertEquals(dnsCount, 4)
+      assertEquals(dnsTimed.map(_._1), List.fill(4)(0.millis))
+      assertEquals(dnsState, CircuitState.Closed)
     }
   }
 }

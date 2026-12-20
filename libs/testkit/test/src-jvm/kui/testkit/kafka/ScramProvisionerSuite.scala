@@ -1,7 +1,9 @@
 package kui.testkit.kafka
 
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
-import java.util.concurrent.atomic.AtomicInteger
+import java.time.Duration
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{ExecutionException, TimeoutException}
 
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
@@ -9,8 +11,15 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.std.Dispatcher
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
+import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{Admin, AlterUserScramCredentialsResult}
 import org.apache.kafka.common.KafkaFuture
+import org.apache.kafka.common.errors.{
+  ClusterAuthorizationException,
+  InvalidRequestException,
+  SaslAuthenticationException,
+  UnsupportedVersionException
+}
 import org.apache.kafka.common.internals.KafkaFutureImpl
 
 import kui.testkit.KuiIOSuite
@@ -161,6 +170,117 @@ final class ScramProvisionerSuite extends KuiIOSuite {
         assert(pending.isCancelled, "canceling provisionWith must cancel the pending KafkaFuture")
         assertEquals(closedCount, 1)
       }
+    }
+  }
+
+  test("closeAdmin closes Kafka Admin with bounded CloseTimeout instead of zero-arg unbounded close") {
+    val recordedTimeout = new AtomicReference[Option[Duration]](None)
+    val zeroArgCalls = new AtomicInteger(0)
+
+    val handler = new InvocationHandler {
+      def invoke(proxy: Any, method: Method, args: Array[Object]): Object =
+        method.getName match {
+          case "close" if args == null || args.isEmpty =>
+            val _ = zeroArgCalls.incrementAndGet()
+            null
+          case "close" if args.length == 1 =>
+            recordedTimeout.set(Some(args(0).asInstanceOf[Duration]))
+            null
+          case "toString" => "CloseRecordingAdmin"
+          case other => throw new UnsupportedOperationException(s"Unexpected Admin call: $other")
+        }
+    }
+    val admin =
+      Proxy
+        .newProxyInstance(classOf[Admin].getClassLoader, Array(classOf[Admin]), handler)
+        .asInstanceOf[Admin]
+
+    ScramProvisioner.closeAdmin[IO](admin).map { _ =>
+      assertEquals(zeroArgCalls.get(), 0, "closeAdmin must not call unbounded zero-arg close()")
+      assertEquals(recordedTimeout.get(), Some(ScramProvisioner.CloseTimeout))
+    }
+  }
+
+  test("provisionWith fails fast without sleeping on permanent Kafka errors (direct or wrapped)") {
+    val permanentErrors: List[(String, Throwable)] = List(
+      "SaslAuthenticationException" -> new SaslAuthenticationException("bad creds"),
+      "ClusterAuthorizationException" -> new ClusterAuthorizationException("forbidden"),
+      "InvalidRequestException" -> new InvalidRequestException("invalid scram request"),
+      "UnsupportedVersionException" -> new UnsupportedVersionException("unsupported api"),
+      "ExecutionException(SaslAuthenticationException)" -> new ExecutionException(
+        new SaslAuthenticationException("wrapped bad creds")
+      ),
+      "ExecutionException(ClusterAuthorizationException)" -> new ExecutionException(
+        new ClusterAuthorizationException("wrapped forbidden")
+      )
+    )
+
+    permanentErrors.traverse_ { case (label, permanentError) =>
+      val program = for {
+        attempts <- IO(new AtomicInteger(0))
+        closes <- Ref.of[IO, Int](0)
+        adminResource = Resource.make(
+          IO.pure(
+            stubAdmin { () =>
+              val _ = attempts.incrementAndGet()
+              val future = new KafkaFutureImpl[Void]()
+              val _ = future.completeExceptionally(permanentError)
+              future
+            }
+          )
+        )(_ => closes.update(_ + 1))
+        timed <- ScramProvisioner
+          .provisionWith(adminResource, user, attempts = 20, retryDelay = 500.millis)
+          .attempt
+          .timed
+        closedCount <- closes.get
+      } yield (timed._1, timed._2, attempts.get(), closedCount)
+
+      TestControl.executeEmbed(program).map { case (elapsed, outcome, attemptCount, closedCount) =>
+        assertEquals(elapsed, 0.millis, s"$label must fail fast without retry sleep")
+        assertEquals(attemptCount, 1, s"$label must not be retried")
+        assertEquals(closedCount, 1, s"$label must close Admin cleanly")
+        assert(outcome.isLeft, s"$label expected failure, got $outcome")
+        assert(ScramProvisioner.isPermanentError(outcome.left.toOption.get), clue = label)
+      }
+    }
+  }
+
+  test("provisionWith enforces the overall provisioning deadline across retries and closes Admin") {
+    val program = for {
+      attempts <- IO(new AtomicInteger(0))
+      closes <- Ref.of[IO, Int](0)
+      adminResource = Resource.make(
+        IO.pure(
+          stubAdmin { () =>
+            val n = attempts.incrementAndGet()
+            val future = new KafkaFutureImpl[Void]()
+            val _ = future.completeExceptionally(new RuntimeException(s"still starting #$n"))
+            future
+          }
+        )
+      )(_ => closes.update(_ + 1))
+      timed <- ScramProvisioner
+        .provisionWith(
+          adminResource,
+          user,
+          attempts = 20,
+          retryDelay = 500.millis,
+          timeout = 1200.millis
+        )
+        .attempt
+        .timed
+      closedCount <- closes.get
+    } yield (timed._1, timed._2, attempts.get(), closedCount)
+
+    TestControl.executeEmbed(program).map { case (elapsed, outcome, attemptCount, closedCount) =>
+      assertEquals(elapsed, 1200.millis)
+      assert(attemptCount < 20, s"deadline should stop retries early, saw $attemptCount attempts")
+      assertEquals(closedCount, 1)
+      assert(
+        outcome.left.exists(_.isInstanceOf[TimeoutException]),
+        s"expected TimeoutException, got $outcome"
+      )
     }
   }
 }

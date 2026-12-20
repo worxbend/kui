@@ -1,15 +1,16 @@
 package kui.connect.contract
 
-import sttp.tapir.*
+import sttp.tapir.CodecFormat.TextPlain
 import sttp.tapir.json.circe.jsonBody
+import sttp.tapir.{Codec as TapirCodec, *}
 
 import kui.connect.contract.dto.*
 import kui.connect.contract.dto.ConnectorListResponse.given
 import kui.connect.contract.dto.ConnectorOperationDto.given
 import kui.contracts.KernelSchemas.given
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
-import kui.contracts.{ErrorEnvelope, KuiEndpoint}
-import kui.kernel.ClusterId
+import kui.contracts.{ErrorEnvelope, KernelSchemas, KuiEndpoint}
+import kui.kernel.{ClusterId, ValidationError}
 import kui.security.SignedPrincipal
 import kui.security.rbac.Action
 
@@ -59,17 +60,48 @@ object ConnectEndpoints {
 
   val ListOperation: String = "connect.connectors"
 
+  private val MaxSegmentLength: Int = 255
+
+  private val SegmentExpected: String =
+    "1 to 255 non-blank characters without '/', '\\', '?', '#', dot segments, or control characters"
+
+  private def isForbiddenControl(ch: Char): Boolean =
+    Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029'
+
+  private def validatePathSegment(param: String)(raw: String): Either[ValidationError, String] = {
+    val trimmed = raw.trim
+
+    if raw.isEmpty then Left(ValidationError.Format(param, SegmentExpected, "an empty string"))
+    else if raw.length > MaxSegmentLength then
+      Left(ValidationError.Format(param, SegmentExpected, s"${raw.length} characters"))
+    else if trimmed.isEmpty then Left(ValidationError.Format(param, SegmentExpected, "a blank string"))
+    else if raw == "." || raw == ".." || trimmed == "." || trimmed == ".." then
+      Left(ValidationError.Format(param, SegmentExpected, "a dot path segment"))
+    else if raw.exists(ch => ch == '/' || ch == '\\' || ch == '?' || ch == '#') then
+      Left(ValidationError.Format(param, SegmentExpected, "a value containing '/', '\\', '?' or '#'"))
+    else if raw.exists(isForbiddenControl) then
+      Left(ValidationError.Format(param, SegmentExpected, "a value containing control characters"))
+    else Right(raw)
+  }
+
+  private[contract] val connectNameCodec: TapirCodec[String, String, TextPlain] =
+    KernelSchemas.stringCodec(validatePathSegment(ConnectNameParam), identity)
+
+  private[contract] val connectorNameCodec: TapirCodec[String, String, TextPlain] =
+    KernelSchemas.stringCodec(validatePathSegment(ConnectorNameParam), identity)
+
   private val clustersBase = "internal" / "v1" / ClustersSegment
 
   private val clusterIdPath: EndpointInput[ClusterId] =
     path[ClusterId](ClusterIdParam).description("The configured cluster's slug id")
 
   private val connectNamePath: EndpointInput[String] =
-    path[String](ConnectNameParam)
+    path[String](ConnectNameParam)(using connectNameCodec)
       .description("The Connect cluster's name, as kui.clusters.<n>.connect[].name gives it")
 
   private val connectorNamePath: EndpointInput[String] =
-    path[String](ConnectorNameParam).description("The connector's name, as the worker reported it")
+    path[String](ConnectorNameParam)(using connectorNameCodec)
+      .description("The connector's name, as the worker reported it")
 
   /** Every connector of every Connect cluster configured for this Kafka cluster.
     *

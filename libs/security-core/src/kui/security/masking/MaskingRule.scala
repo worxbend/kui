@@ -6,6 +6,8 @@ import scala.util.matching.Regex
 
 import cats.data.NonEmptyList
 
+import kui.security.RegexBacktracking
+
 /** How much of a value survives masking: this many characters at the front and this many at the back.
   *
   * Kouncil offers `FIRST_5` and `LAST_5` as two fixed policies; this is the same idea with the numbers made
@@ -138,6 +140,32 @@ object MaskingRule {
   /** Fields whose names match `pattern`, at any depth, on every topic's value. */
   def onFieldPattern(kind: MaskingKind, pattern: Regex): MaskingRule =
     MaskingRule(kind, None, Some(pattern), None, None)
+
+  /** Diagnostic warnings for any masking rule regex (`fieldsNamePattern`, `topicKeysPattern`, or
+    * `topicValuesPattern`) whose structure can trigger catastrophic ReDoS backtracking.
+    *
+    * Names only the rule index and configuration property — never the regex text itself — so startup logs
+    * preserve the redaction discipline of `MaskingConfig.toString` and never publish which field or topic
+    * patterns a cluster hides.
+    */
+  def patternWarnings(rules: List[MaskingRule]): List[String] =
+    rules.zipWithIndex.flatMap { case (rule, index) =>
+      val candidates: List[(String, Option[Regex])] = List(
+        "fieldsNamePattern" -> rule.fieldsNamePattern,
+        "topicKeysPattern" -> rule.topicKeysPattern,
+        "topicValuesPattern" -> rule.topicValuesPattern
+      )
+      candidates.flatMap { case (fieldName, regexOpt) =>
+        regexOpt.toList.flatMap { regex =>
+          if RegexBacktracking.hasCatastrophicBacktracking(regex.pattern.pattern) then
+            List(
+              s"masking[$index].$fieldName nests one quantifier inside another, which can take " +
+                "exponential time to fail to match; consider rewriting it without nested repetition"
+            )
+          else Nil
+        }
+      }
+    }
 
   given CanEqual[MaskingRule, MaskingRule] = CanEqual.derived
 

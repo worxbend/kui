@@ -469,4 +469,58 @@ final class KafkaTopicAdminSuite extends KuiSuite {
       Right(Map.empty[TopicPartition, Long])
     )
   }
+
+  test("TopicLogDirs.extractBrokerIds handles nulls, negative nodes, and returns sorted distinct ids") {
+    val broker3 = new Node(3, "kafka-3", 9092)
+    val replicasWithNulls = new java.util.ArrayList[Node]()
+    val _ = replicasWithNulls.add(broker3)
+    val _ = replicasWithNulls.add(null)
+    val _ = replicasWithNulls.add(Node.noNode)
+    val _ = replicasWithNulls.add(broker1)
+
+    val nullReplicasInfo =
+      new TopicPartitionInfo(1, broker2, List(broker2).asJava, List(broker2).asJava) {
+        override def replicas(): java.util.List[Node] = null
+      }
+
+    val partitionsWithNulls = new java.util.ArrayList[TopicPartitionInfo]()
+    val _ = partitionsWithNulls.add(null)
+    val _ =
+      partitionsWithNulls.add(new TopicPartitionInfo(0, broker1, replicasWithNulls, List(broker1).asJava))
+    val _ = partitionsWithNulls.add(nullReplicasInfo)
+    val _ = partitionsWithNulls.add(info(2, broker2, List(broker2, broker1), List(broker2)))
+
+    val desc1 = new org.apache.kafka.clients.admin.TopicDescription("t1", false, partitionsWithNulls)
+    val descNullParts = new org.apache.kafka.clients.admin.TopicDescription("t2", false, null)
+    val descriptions = List[org.apache.kafka.clients.admin.TopicDescription](null, desc1, descNullParts)
+
+    assertEquals(
+      TopicLogDirs.extractBrokerIds(descriptions),
+      List(BrokerId.unsafe(1), BrokerId.unsafe(2), BrokerId.unsafe(3))
+    )
+    assertEquals(TopicLogDirs.extractBrokerIds(Nil), Nil)
+  }
+
+  test("brokerIds rejects null replica lists and null nodes inside replicas or ISR") {
+    val nullReplicas =
+      new TopicPartitionInfo(0, broker1, List(broker1).asJava, List(broker1).asJava) {
+        override def replicas(): java.util.List[Node] = null
+      }
+    val nullIsr =
+      new TopicPartitionInfo(0, broker1, List(broker1).asJava, List(broker1).asJava) {
+        override def isr(): java.util.List[Node] = null
+      }
+    val listWithNull = new java.util.ArrayList[Node]()
+    val _ = listWithNull.add(broker1)
+    val _ = listWithNull.add(null)
+    val nullReplicaNode = new TopicPartitionInfo(0, broker1, listWithNull, List(broker1).asJava)
+
+    assert(
+      KafkaTopicAdmin.partitionViewEither(topic, nullReplicas, KafkaTopicAdmin.OffsetBounds.empty).isLeft
+    )
+    assert(KafkaTopicAdmin.partitionViewEither(topic, nullIsr, KafkaTopicAdmin.OffsetBounds.empty).isLeft)
+    assert(
+      KafkaTopicAdmin.partitionViewEither(topic, nullReplicaNode, KafkaTopicAdmin.OffsetBounds.empty).isLeft
+    )
+  }
 }

@@ -720,4 +720,52 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("scrapeWithTimeoutHook retries cleanly outside Ref.modify when previous changes concurrently") {
+    val t0 = start
+    val t1 = start.plusSeconds(10L)
+    val t2 = start.plusSeconds(20L)
+    val snap0 = TopicSnapshot.of(scraped(100L).fold(err => fail(err.toString), _.topics.toVector), t0)
+    val snap1 = TopicSnapshot.of(scraped(250L).fold(err => fail(err.toString), _.topics.toVector), t1)
+
+    for {
+      underlying <- Ref.of[IO, Option[TopicSnapshot]](Some(snap0))
+      injected <- Ref.of[IO, Boolean](false)
+      modifyCalls <- Ref.of[IO, Int](0)
+      // Intercept the first `modify` call to simulate another fiber advancing `previous` from `snap0` to
+      // `snap1` between `previous.get` and `previous.modify`.
+      racingRef = new Ref[IO, Option[TopicSnapshot]] {
+        def get: IO[Option[TopicSnapshot]] = underlying.get
+        def set(a: Option[TopicSnapshot]): IO[Unit] = underlying.set(a)
+        def access: IO[(Option[TopicSnapshot], Option[TopicSnapshot] => IO[Boolean])] = underlying.access
+        def tryUpdate(f: Option[TopicSnapshot] => Option[TopicSnapshot]): IO[Boolean] =
+          underlying.tryUpdate(f)
+        def tryModify[B](f: Option[TopicSnapshot] => (Option[TopicSnapshot], B)): IO[Option[B]] =
+          underlying.tryModify(f)
+        def update(f: Option[TopicSnapshot] => Option[TopicSnapshot]): IO[Unit] = underlying.update(f)
+        def modify[B](f: Option[TopicSnapshot] => (Option[TopicSnapshot], B)): IO[B] =
+          modifyCalls.update(_ + 1) >>
+            injected.getAndSet(true).flatMap { alreadyInjected =>
+              if !alreadyInjected then underlying.set(Some(snap1)) >> underlying.modify(f)
+              else underlying.modify(f)
+            }
+        def tryModifyState[B](state: cats.data.State[Option[TopicSnapshot], B]): IO[Option[B]] =
+          underlying.tryModifyState(state)
+        def modifyState[B](state: cats.data.State[Option[TopicSnapshot], B]): IO[B] =
+          underlying.modifyState(state)
+      }
+      now <- Ref.of[IO, Instant](t2)
+      clock = new StoppedClock(now)
+      remaining <- Ref.of[IO, List[Either[TopicError, ScrapeResult]]](List(scraped(450L)))
+      admin = new ScriptedAdmin(remaining)
+      snapshot <- LiveTopicSnapshots.scrape[IO](cluster, admin, racingRef)(using Temporal[IO], clock)
+      stored <- underlying.get
+      calls <- modifyCalls.get
+    } yield {
+      // Retried once after observing `snap1`, so rate is (450 - 250) / 10s = 20.0/s (not (450 - 100) / 20s = 17.5/s).
+      assertEquals(calls, 2)
+      assertEquals(rateOf(snapshot), Some(20.0d))
+      assertEquals(stored, Some(snapshot))
+    }
+  }
 }

@@ -6,18 +6,27 @@ import scala.concurrent.duration.DurationInt
 
 import cats.effect.IO
 import io.circe.parser.decode
+import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.{asStringAlways, basicRequest}
 import sttp.model.{Header, Method, StatusCode, Uri}
 import sttp.tapir.*
 import sttp.tapir.model.{ConnectionInfo, ServerRequest}
+import sttp.tapir.server.interceptor.RequestInterceptor
 import sttp.tapir.server.model.ServerResponse
 
-import kui.gateway.api.{GatewayApi, GatewayTestServer}
-import kui.gateway.application.session.{InMemorySessionStore, SessionConfig, SessionId, SessionRef}
+import kui.config.ServerConfig
+import kui.contracts.ErrorEnvelope
+import kui.gateway.api.{EdgeHeaders, GatewayApi, GatewayTestServer}
+import kui.gateway.application.session.{InMemorySessionStore, Session, SessionConfig, SessionId, SessionRef}
 import kui.gateway.contract.GatewayEndpoints
 import kui.gateway.contract.dto.AuthMeResponse
+import kui.http.{ErrorInterceptor, KuiServer}
+import kui.kernel.error.ErrorCode
+import kui.kernel.{Host, Port, UserName}
 import kui.security.rbac.{ClusterScope, Resource}
+import kui.security.{Principal, PrincipalKind}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** The session and CSRF boundary, exercised through a real server (ADR-019, GW-009).
   *
@@ -619,4 +628,133 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
 
   private def tokenOf(response: sttp.client4.Response[String]): String =
     decode[AuthMeResponse](response.body).fold(error => fail(s"${response.body} ($error)"), _.csrfToken)
+
+  test("missing attachInterceptor does not misclassify API requests as 429 rate-limited") {
+    val protectedGet = endpoint.get
+      .in("api" / "v1" / "protected")
+      .out(stringBody)
+      .serverLogicSuccess[IO](_ => IO.pure("ok"))
+    val protectedPost = endpoint.post
+      .in("api" / "v1" / "protected")
+      .out(stringBody)
+      .serverLogicSuccess[IO](_ => IO.pure("mutated"))
+
+    def runServer(
+        authenticationRequired: Boolean,
+        preAttach: Option[Session] = None
+    ) =
+      for {
+        logger <- cats.effect.kernel.Resource.eval(FakeStructuredLogger[IO])
+        sessions <- InMemorySessionStore.resource[IO](SessionConfig.Default)
+        // Deliberately drop attachInterceptor so ResolutionAttribute is absent.
+        withoutAttach = SessionMiddleware
+          .interceptors[IO](
+            sessions,
+            logger,
+            basePath = "/",
+            secureCookies = false,
+            authenticationRequired = authenticationRequired
+          )
+          .drop(1)
+        prefix = preAttach.toList.map(session =>
+          RequestInterceptor.transformServerRequest[IO](req =>
+            IO.pure(req.attribute(SessionMiddleware.Attribute, session))
+          )
+        )
+        interceptors = EdgeHeaders.interceptors[IO] ++ prefix ++ withoutAttach ++
+          ErrorInterceptor.interceptors[IO](logger)
+        binding <- KuiServer.resource[IO](
+          ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/"),
+          List(protectedGet, protectedPost),
+          interceptors,
+          logger,
+          gracefulShutdown = 10.millis
+        )
+        backend <- HttpClientFs2Backend.resource[IO]()
+      } yield (s"http://localhost:${binding.port}", backend)
+
+    for {
+      noAuth <- runServer(authenticationRequired = false).use { case (base, backend) =>
+        for {
+          getRes <- basicRequest
+            .get(Uri.unsafeParse(s"$base/api/v1/protected"))
+            .response(asStringAlways)
+            .send(backend)
+          postRes <- basicRequest
+            .post(Uri.unsafeParse(s"$base/api/v1/protected"))
+            .response(asStringAlways)
+            .send(backend)
+        } yield (getRes, postRes)
+      }
+      authRequiredNoSession <- runServer(authenticationRequired = true).use { case (base, backend) =>
+        basicRequest
+          .get(Uri.unsafeParse(s"$base/api/v1/protected"))
+          .response(asStringAlways)
+          .send(backend)
+      }
+      now <- IO.realTimeInstant
+      signedInSession <- InMemorySessionStore.resource[IO](SessionConfig.Default).use { store =>
+        store.create(Principal(UserName.unsafe("ada"), Set.empty, PrincipalKind.Session), now)
+      }
+      authRequiredWithSession <- runServer(
+        authenticationRequired = true,
+        preAttach = Some(signedInSession)
+      ).use { case (base, backend) =>
+        for {
+          getRes <- basicRequest
+            .get(Uri.unsafeParse(s"$base/api/v1/protected"))
+            .response(asStringAlways)
+            .send(backend)
+          postWithoutCsrf <- basicRequest
+            .post(Uri.unsafeParse(s"$base/api/v1/protected"))
+            .response(asStringAlways)
+            .send(backend)
+          postWithCsrf <- basicRequest
+            .post(Uri.unsafeParse(s"$base/api/v1/protected"))
+            .header(SessionMiddleware.CsrfHeaderName, signedInSession.csrfSecret.value)
+            .response(asStringAlways)
+            .send(backend)
+        } yield (getRes, postWithoutCsrf, postWithCsrf)
+      }
+    } yield {
+      assertEquals(noAuth._1.code.code, 200, noAuth._1.body)
+      assertEquals(noAuth._1.header("Set-Cookie"), None)
+      assertEquals(noAuth._2.code.code, 403, noAuth._2.body)
+      assertEquals(
+        decode[ErrorEnvelope](noAuth._2.body).map(_.code),
+        Right(ErrorCode.Forbidden.wire)
+      )
+
+      assertEquals(authRequiredNoSession.code.code, 401, authRequiredNoSession.body)
+      assertEquals(
+        decode[ErrorEnvelope](authRequiredNoSession.body).map(_.code),
+        Right(ErrorCode.Unauthenticated.wire)
+      )
+
+      assertEquals(authRequiredWithSession._1.code.code, 200, authRequiredWithSession._1.body)
+      assertEquals(authRequiredWithSession._1.header("Set-Cookie"), None)
+      assertEquals(authRequiredWithSession._2.code.code, 403, authRequiredWithSession._2.body)
+      assertEquals(authRequiredWithSession._3.code.code, 200, authRequiredWithSession._3.body)
+      assertEquals(authRequiredWithSession._3.header("Set-Cookie"), None)
+    }
+  }
+
+  test("a retired pre-login session cookie receives 401 without stamping a replacement cookie") {
+    GatewayTestServer.resource().use { server =>
+      for {
+        first <- server.get(meUri)
+        originalCookie = cookieOf(first)
+        originalId = SessionId.unsafe(originalCookie.stripPrefix(s"${SessionMiddleware.CookieName}="))
+        now <- IO.realTimeInstant
+        _ <- server.sessions.retire(originalId, now)
+        retired <- server.get(meUri, Map("Cookie" -> originalCookie))
+      } yield {
+        assertEquals(retired.code.code, 401, retired.body)
+        assertEquals(retired.header("Set-Cookie"), None)
+        val envelope = decode[ErrorEnvelope](retired.body).fold(err => fail(err.getMessage), identity)
+        assertEquals(envelope.code, ErrorCode.Unauthenticated.wire)
+        assertEquals(envelope.message, "this session was replaced; retry with the current session")
+      }
+    }
+  }
 }

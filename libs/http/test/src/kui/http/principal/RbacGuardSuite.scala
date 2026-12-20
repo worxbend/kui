@@ -5,13 +5,15 @@ import cats.syntax.all.*
 import munit.CatsEffectSuite
 import sttp.tapir.*
 
+import kui.config.{ClusterConfig, LiveClusterState}
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
+import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, ClusterSecurity}
 import kui.kernel.{ClusterId, RoleName, UserName}
 import kui.observability.ContextKeys
 import kui.observability.audit.LoggingAuditSink
 import kui.security.rbac.*
 import kui.security.{Principal, PrincipalKind}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The guard itself, constructed — which nothing in this repository did before.
   *
@@ -1296,6 +1298,119 @@ final class RbacGuardSuite extends CatsEffectSuite {
         paths,
         List(s"/internal/v1/clusters/${Cluster.value}/topics", "/internal/v1/clusters/other/topics")
       )
+    }
+  }
+
+  test(
+    "PolicyGuard returns typed 403 / false instead of crashing when logger fails or throws across all paths"
+  ) {
+    val raisingLogger = new FailingStructuredLogger[IO](new IllegalStateException("appender failed"))
+    val throwingLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("appender threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val rbac = policy(Resource.ConsumerGroup, Action.ConsumerGroupView)
+    val reqPath = s"/internal/v1/clusters/${Cluster.value}/topics"
+
+    List(raisingLogger, throwingLogger).traverse_ { badLogger =>
+      val guard = RbacGuard.fromPolicy[IO](rbac, _ => ClusterFlags.Writable, badLogger)
+      for {
+        deniedEndpoint <- guard.authorize(principal(reader), declared, reqPath)
+        undecidableEndpoint <- guard.authorize(principal(reader), undeclared, reqPath)
+        deniedResources <- guard.authorizeResources(
+          principal(reader),
+          Cluster,
+          "track",
+          List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
+        )
+        undecidableVisible <- guard.isClusterVisible(principal(reader), undeclared, Cluster)
+      } yield {
+        assertEquals(deniedEndpoint.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(undecidableEndpoint.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(deniedResources.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
+        assertEquals(undecidableVisible, false)
+      }
+    }
+  }
+
+  test("liveClusterFlagsFromState enforces Removed, unknown-cluster, Present, and Unloaded precedence") {
+    val staticReadOnly = ClusterId.unsafe("static-ro")
+    val staticWritable = ClusterId.unsafe("static-rw")
+    val unknown = ClusterId.unsafe("ghost")
+
+    def cfg(id: ClusterId, readOnly: Boolean): ClusterConfig =
+      ClusterConfig(
+        id = id,
+        name = id.value,
+        bootstrapServers = BootstrapServers.unsafe("broker:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        readOnly = readOnly,
+        admin = AdminTuning.default
+      )
+
+    val clusters = List(cfg(staticReadOnly, readOnly = true), cfg(staticWritable, readOnly = false))
+    val stateMap = Map(
+      staticReadOnly -> LiveClusterState.Removed,
+      staticWritable -> LiveClusterState.Present(readOnly = true),
+      unknown -> LiveClusterState.Present(readOnly = false)
+    )
+    val stateOf: IO[ClusterId => LiveClusterState] =
+      IO.pure(id => stateMap.getOrElse(id, LiveClusterState.Unloaded))
+
+    for {
+      failClosed <- RbacGuard.liveClusterFlagsFromState[IO](clusters, stateOf)
+      writableUnknown <- RbacGuard.liveClusterFlagsFromState[IO](
+        clusters,
+        stateOf,
+        unknownClusterFlags = ClusterFlags.Writable
+      )
+      unloaded <- RbacGuard.liveClusterFlagsFromState[IO](clusters, IO.pure(_ => LiveClusterState.Unloaded))
+      fromReadOnly <- RbacGuard.liveClusterFlags[IO](
+        clusters,
+        IO.pure {
+          case id if id == staticReadOnly => Some(false)
+          case id if id == unknown => Some(false)
+          case _ => None
+        }
+      )
+    } yield {
+      // Removed clears stale static readOnly so 404 is not masked by 403.
+      assertEquals(failClosed(staticReadOnly), ClusterFlags.Writable)
+      // Live Present overrides static readOnly.
+      assertEquals(failClosed(staticWritable), ClusterFlags(readOnly = true))
+      // Unknown cluster fails closed by default even if live lookup claims Present(false).
+      assertEquals(failClosed(unknown), ClusterFlags(readOnly = true))
+      // Explicit unknownClusterFlags = Writable preserves Connect's 404 semantics.
+      assertEquals(writableUnknown(unknown), ClusterFlags.Writable)
+      // Unloaded falls back to static config for known clusters and fails closed for unknown.
+      assertEquals(unloaded(staticReadOnly), ClusterFlags(readOnly = true))
+      assertEquals(unloaded(staticWritable), ClusterFlags.Writable)
+      assertEquals(unloaded(unknown), ClusterFlags(readOnly = true))
+      // liveClusterFlags delegates cleanly via LiveClusterState.fromReadOnly.
+      assertEquals(fromReadOnly(staticReadOnly), ClusterFlags.Writable)
+      assertEquals(fromReadOnly(staticWritable), ClusterFlags.Writable)
+      assertEquals(fromReadOnly(unknown), ClusterFlags(readOnly = true))
     }
   }
 }

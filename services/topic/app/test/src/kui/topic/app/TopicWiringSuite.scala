@@ -368,4 +368,61 @@ final class TopicWiringSuite extends KuiIOSuite {
       entries.toString
     )
   }
+
+  test("liveProfileFlags resolves live readOnly flags in O(1) and reflects live updates") {
+    val prodConfig = clusterConfig(prod, readOnly = false)
+    val stagingConfig = clusterConfig(staging, readOnly = true)
+
+    for {
+      state <- Ref.of[IO, Map[ClusterId, ClusterProfile]](
+        Map(
+          prod -> ClusterProfile(prod, "Prod", readOnly = false, prodConfig.connection, 1L),
+          staging -> ClusterProfile(staging, "Staging", readOnly = true, stagingConfig.connection, 1L)
+        )
+      )
+      profiles = new ClientClusterProfiles[IO] {
+        def all: IO[Map[ClusterId, ClusterProfile]] = state.get
+        def get(id: ClusterId): IO[Option[ClusterProfile]] = state.get.map(_.get(id))
+        def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
+        def health: IO[ProfileClientHealth] =
+          IO.pure(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
+      }
+      liveFlags = TopicWiring.liveProfileFlags[IO](profiles)
+      before <- liveFlags
+      _ <- state.set(
+        Map(
+          prod -> ClusterProfile(prod, "Prod", readOnly = true, prodConfig.connection, 2L)
+        )
+      )
+      after <- liveFlags
+    } yield {
+      assertEquals(before(prod), ClusterFlags.Writable)
+      assertEquals(before(staging), ClusterFlags(readOnly = true))
+      assertEquals(before(ghost), ClusterFlags.Writable)
+      assertEquals(after(prod), ClusterFlags(readOnly = true))
+      assertEquals(after(staging), ClusterFlags.Writable)
+      assertEquals(after(ghost), ClusterFlags.Writable)
+    }
+  }
+
+  test("staticOverlayFlags overlays live readOnly only for configured clusters and keeps unknown writable") {
+    val staticReadOnly = Map(prod -> false, staging -> true)
+
+    for {
+      (live, readOnlyOf) <- liveSource
+      flags = TopicWiring.staticOverlayFlags[IO](staticReadOnly, readOnlyOf)
+      before <- flags
+      _ <- live.set(Map(prod -> true, staging -> false, ghost -> true))
+      after <- flags
+    } yield {
+      assertEquals(before(prod), ClusterFlags.Writable)
+      assertEquals(before(staging), ClusterFlags(readOnly = true))
+      assertEquals(before(ghost), ClusterFlags.Writable)
+
+      assertEquals(after(prod), ClusterFlags(readOnly = true))
+      assertEquals(after(staging), ClusterFlags.Writable)
+      // Unknown cluster must remain writable even if the live overlay has an entry for it.
+      assertEquals(after(ghost), ClusterFlags.Writable)
+    }
+  }
 }

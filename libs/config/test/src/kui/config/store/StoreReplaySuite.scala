@@ -17,6 +17,7 @@ import org.typelevel.log4cats.noop.NoOpFactory
 
 import kui.kernel.error.ErrorCode
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** That replay terminates, that it fails by name when it cannot, and that cancelling it leaves nothing
   * running.
@@ -1170,6 +1171,94 @@ final class StoreReplaySuite extends KuiIOSuite {
           upsert(6)
         )
       )
+    }
+  }
+
+  test("malformedJsonRecordNeverLeaksPlaintextSecretIntoWarnLogsOrStoreState") {
+    val canary = "kafka-store-jawn-secret-canary-54321"
+    val malformed = KafkaConfigStore.LogRecord(
+      "cluster/leaky",
+      Some(
+        s"""{"envelopeVersion":1,"key":"cluster/leaky","payload":{"password":{"$$secret":"$canary"}}, broken"""
+      ),
+      0L
+    )
+
+    val program = for {
+      fakeLogger <- FakeStructuredLogger[IO]
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      _ <- KafkaConfigStore.replay[IO](
+        fakeLog(1L, Stream.emit(malformed)),
+        state,
+        changes,
+        crypto,
+        "__kui_config",
+        1L,
+        10.seconds,
+        fakeLogger
+      )
+      finalState <- state.get
+      entries <- fakeLogger.entries
+    } yield (finalState, entries)
+
+    TestControl.executeEmbed(program).map { (finalState, entries) =>
+      val key = StoreKey(StoreSection.Cluster, "leaky")
+      assertEquals(finalState.unreadable.get(key), Some("it is not valid JSON"))
+      val errorMessage = StoreError.MalformedRecord(key.render, finalState.unreadable(key)).message
+      assert(!errorMessage.contains(canary), s"StoreError leaked canary: $errorMessage")
+      val warns = entries.filter(_.level == "warn")
+      assert(warns.exists(_.message.contains("it is not valid JSON")), warns.toString)
+      assert(warns.forall(!_.message.contains(canary)), s"WARN log leaked canary: $warns")
+    }
+  }
+
+  test("putRejectsPayloadContainingPreExistingCipherMarkerBeforeProducing") {
+    val key = StoreKey(StoreSection.Cluster, "poison")
+    val payload = Json.obj(
+      "password" -> Json.obj(
+        SecretJson.CipherField -> Json.obj(
+          "alg" -> Json.fromString("AES-256-GCM"),
+          "keyId" -> Json.fromString("k1"),
+          "iv" -> Json.fromString("AAAAAAAAAAAAAAAA"),
+          "ct" -> Json.fromString("AAAAAAAAAAAAAAAAAAAAAA==")
+        )
+      )
+    )
+
+    val program = for {
+      state <- Ref.of[IO, StoreState](StoreState.empty)
+      changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+      waiter <- WriteWaiter.create[IO]
+      health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+      produceCalls <- Ref.of[IO, Int](0)
+      writer = new KafkaConfigStore.StoreWriter[IO] {
+        def produceOne(topic: String, k: String, v: Option[String]): IO[IO[Long]] =
+          produceCalls.update(_ + 1).as(IO.pure(0L))
+      }
+      store = KafkaConfigStore.writableWith[IO](
+        state,
+        changes,
+        waiter,
+        health,
+        writer,
+        crypto,
+        "__kui_config",
+        10.seconds,
+        logger
+      )
+      result <- store.put(key, payload, None, "tester")
+      calls <- produceCalls.get
+    } yield (result, calls)
+
+    TestControl.executeEmbed(program).map { (result, calls) =>
+      assertEquals(calls, 0, "put must reject pre-existing $enc marker before calling writer.produceOne")
+      result match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.StoreEnvelope)
+          assert(error.message.contains("password"), error.message)
+        case Right(record) => fail(s"expected Left(StoreEnvelope), got $record")
+      }
     }
   }
 }

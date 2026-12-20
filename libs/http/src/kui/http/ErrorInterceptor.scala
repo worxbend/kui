@@ -229,7 +229,7 @@ object ErrorInterceptor {
       correlationId <- correlationIdOf[F](request)
       now <- Clock[F].realTimeInstant
       body = envelope(code, message, details, correlationId, now)
-      _ <- log(logger, code, correlationId, route, cause)
+      _ <- Sync[F].defer(log(logger, code, correlationId, route, cause)).handleError(_ => ())
     } yield Some(
       ValuedEndpointOutput(errorOutput, (StatusCode(code.httpStatus), body, correlationId.value))
     )

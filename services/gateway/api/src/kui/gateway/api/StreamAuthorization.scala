@@ -7,6 +7,7 @@ import sttp.tapir.AnyEndpoint
 import sttp.tapir.model.ServerRequest
 
 import kui.contracts.ErrorEnvelope
+import kui.contracts.rbac.EndpointAuthorization
 import kui.gateway.api.routing.{ContractRouting, RbacPreCheck}
 import kui.kernel.CorrelationId
 import kui.kernel.error.KuiError
@@ -27,10 +28,18 @@ private[api] object StreamAuthorization {
       endpoint: AnyEndpoint,
       rbac: RbacPreCheck[F]
   ): F[Either[(ErrorEnvelope, StatusCode), Authorized]] =
-    ContractRouting.callerOf[F](request).flatMap {
+    authorize[F](request, endpoint, EndpointAuthorization.compile(endpoint), rbac)
+
+  def authorize[F[_]: Async](
+      request: ServerRequest,
+      endpoint: AnyEndpoint,
+      compiled: EndpointAuthorization.Compiled,
+      rbac: RbacPreCheck[F]
+  ): F[Either[(ErrorEnvelope, StatusCode), Authorized]] =
+    ContractRouting.callerOf[F](request, compiled).flatMap {
       case Left(error) => error.asLeft[Authorized].pure[F]
       case Right((principal, correlationId, cluster, segments)) =>
-        rbac.check(principal, endpoint, cluster, segments).flatMap {
+        rbac.checkCompiled(principal, compiled, endpoint, cluster, segments).flatMap {
           case Right(_) => Authorized(principal, correlationId).asRight.pure[F]
           case Left(error) => failure[F](error, correlationId)
         }

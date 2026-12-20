@@ -148,7 +148,7 @@ object PurgeUseCase {
           )
           nonEmptyPartitions = plan.partitions.filterNot(_.isEmpty)
           result <- EitherT(
-            guard.guard(
+            guard.guardPrepared(
               principal = principal,
               cluster = cluster,
               kind = MutationKind.Purge,
@@ -164,18 +164,19 @@ object PurgeUseCase {
                   .map(one => s"${one.partition.value}:${one.deleteBefore.value}")
                   .mkString(",")
               )
-            )((for {
-              current <- EitherT(deleter.topicId(cluster, topic))
-              _ <- EitherT.fromEither[F](
-                Either.cond(
-                  identity.nonEmpty && current == identity,
-                  (),
-                  ApplicationError
-                    .Refused(ErrorCode.InvalidState, "the topic changed; plan the purge again"): KuiError
+            )(
+              (for {
+                current <- EitherT(deleter.topicId(cluster, topic))
+                _ <- EitherT.fromEither[F](
+                  Either.cond(
+                    identity.nonEmpty && current == identity,
+                    (),
+                    ApplicationError
+                      .Refused(ErrorCode.InvalidState, "the topic changed; plan the purge again"): KuiError
+                  )
                 )
-              )
-              deleted <- EitherT(deleter.deleteBefore(cluster, topic, plan.deletions))
-            } yield deleted).value)
+              } yield ()).value
+            )(_ => deleter.deleteBefore(cluster, topic, plan.deletions))
           )
         } yield (plan, result)).value
 
@@ -216,7 +217,9 @@ object PurgeUseCase {
       ): F[Either[KuiError, Unit]] =
         writable(cluster).flatMap {
           case Left(refusal) =>
-            guard.guard(principal, cluster, MutationKind.Purge, topic.value)(refusal.asLeft[Unit].pure[F])
+            guard.guardPrepared(principal, cluster, MutationKind.Purge, topic.value)(
+              refusal.asLeft[Unit].pure[F]
+            )(_ => refusal.asLeft[Unit].pure[F])
           case Right(()) => ().asRight[KuiError].pure[F]
         }
     }

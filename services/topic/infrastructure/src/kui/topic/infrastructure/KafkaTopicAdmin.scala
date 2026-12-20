@@ -1,5 +1,8 @@
 package kui.topic.infrastructure
 
+import java.util.Objects
+
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
@@ -89,8 +92,17 @@ final class KafkaTopicAdmin[F[_]: Async] private (
               )
             )
           }
-          val incomplete =
-            listings.keySet.diff(described.keySet).map(_ -> KafkaTopicMapping.UnreadableTopic).toMap
+          val incomplete = {
+            val builder = Map.newBuilder[TopicName, String]
+            val iter = listings.keysIterator
+            while iter.hasNext do {
+              val name = iter.next()
+              if !described.contains(name) then {
+                val _ = builder.addOne(name -> KafkaTopicMapping.UnreadableTopic)
+              }
+            }
+            builder.result()
+          }
           val scrapeResult = ScrapeResult(rows.result().sortBy(_.name.value), incomplete)
           val dropped = warnings.result()
           if dropped.isEmpty then scrapeResult.pure[F]
@@ -255,8 +267,8 @@ final class KafkaTopicAdmin[F[_]: Async] private (
       spec: OffsetSpec,
       operation: String
   ): F[(Map[TopicPartition, Long], Boolean)] =
-    KafkaAdminSupport.runBatched(partitions, math.max(1, connection.admin.partitionChunkSize))(
-      runBatch = batch =>
+    KafkaAdminSupport.runBatchedInto(partitions, math.max(1, connection.admin.partitionChunkSize))(
+      runBatch = (batch, acc) =>
         pool.run(connection, operation) { admin =>
           KafkaFutures.withPending(
             acquire = Async[F].delay {
@@ -274,7 +286,15 @@ final class KafkaTopicAdmin[F[_]: Async] private (
           ) { result =>
             KafkaFutures
               .fromFuture(Async[F].delay(result.all()))
-              .map(_.asScala.iterator.map { case (partition, info) => partition -> info.offset }.toList)
+              .map { rawMap =>
+                if Objects.nonNull(rawMap) then {
+                  val iter = rawMap.entrySet.iterator
+                  while iter.hasNext do {
+                    val entry = iter.next()
+                    val _ = acc.put(entry.getKey, entry.getValue.offset)
+                  }
+                }
+              }
           }
         },
       onAbort = (unwrapped, remaining) =>
@@ -304,9 +324,9 @@ final class KafkaTopicAdmin[F[_]: Async] private (
     else {
       val parallelism = math.max(1, connection.admin.parallelism)
       val waves = brokers.grouped(parallelism).toList
-      runLogDirWaves(connection, waves, parallelism).flatMap { case (collected, unreadable, abortCause) =>
+      runLogDirWaves(connection, waves, parallelism).flatMap { case (bytes, unreadable, abortCause) =>
         warnUnreadableBrokers(connection.id, unreadable, abortCause)
-          .as(ReplicaSizes(TopicLogDirs.mergeSizes(collected), unreadable))
+          .as(ReplicaSizes(bytes, unreadable))
       }
     }
   }
@@ -315,31 +335,37 @@ final class KafkaTopicAdmin[F[_]: Async] private (
       connection: ClusterConnection,
       waves: List[List[BrokerId]],
       parallelism: Int
-  ): F[(List[Map[TopicPartition, Long]], Set[BrokerId], Option[Throwable])] =
-    (waves, List.empty[Map[TopicPartition, Long]], Set.empty[BrokerId], Option.empty[Throwable]).tailRecM {
-      case (Nil, collected, unreadable, abortCause) =>
-        Right((collected, unreadable, abortCause)).pure[F]
-      case (wave :: rest, collected, unreadable, _) =>
-        wave.parTraverseN(parallelism)(queryBrokerLogDirs(connection, _)).map { outcomes =>
-          val waveSizes = outcomes.collect { case (_, TopicLogDirs.BrokerLogDirOutcome.Readable(sizes)) =>
-            sizes
+  ): F[(Map[TopicPartition, Long], Set[BrokerId], Option[Throwable])] =
+    Async[F].defer {
+      val totals = mutable.HashMap.empty[TopicPartition, Long]
+      val unreadable = mutable.HashSet.empty[BrokerId]
+
+      waves.tailRecM {
+        case Nil =>
+          Right((totals.toMap, unreadable.toSet, Option.empty[Throwable])).pure[F]
+        case wave :: rest =>
+          wave.parTraverseN(parallelism)(queryBrokerLogDirs(connection, _)).map { outcomes =>
+            outcomes.foreach {
+              case (_, TopicLogDirs.BrokerLogDirOutcome.Readable(sizes)) =>
+                TopicLogDirs.addAll(totals, sizes)
+              case (
+                    broker,
+                    TopicLogDirs.BrokerLogDirOutcome.Unreadable(_) |
+                    TopicLogDirs.BrokerLogDirOutcome.Failed(_)
+                  ) =>
+                val _ = unreadable.add(broker)
+            }
+            TopicLogDirs.classifyWaveAbort(outcomes) match {
+              case Some(cause) if rest.nonEmpty =>
+                rest.foreach(_.foreach { broker =>
+                  val _ = unreadable.add(broker)
+                })
+                Right((totals.toMap, unreadable.toSet, Some(cause)))
+              case _ =>
+                Left(rest)
+            }
           }
-          val waveUnreadable = outcomes.collect {
-            case (
-                  broker,
-                  TopicLogDirs.BrokerLogDirOutcome.Unreadable(_) | TopicLogDirs.BrokerLogDirOutcome.Failed(_)
-                ) =>
-              broker
-          }
-          val nextCollected = collected ++ waveSizes
-          val nextUnreadable = unreadable ++ waveUnreadable
-          TopicLogDirs.classifyWaveAbort(outcomes) match {
-            case Some(cause) if rest.nonEmpty =>
-              Right((nextCollected, nextUnreadable ++ rest.flatten, Some(cause)))
-            case _ =>
-              Left((rest, nextCollected, nextUnreadable, None))
-          }
-        }
+      }
     }
 
   private def queryBrokerLogDirs(

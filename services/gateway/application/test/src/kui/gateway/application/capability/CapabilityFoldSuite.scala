@@ -23,8 +23,12 @@ final class CapabilityFoldSuite extends KuiSuite {
   private val now: Instant = Instant.parse("2026-09-03T12:00:00Z")
   private val earlier: Instant = Instant.parse("2026-09-03T11:00:00Z")
 
-  private def report(configured: Boolean, status: String): ClusterCapability =
-    ClusterCapability(configured, Nil, status)
+  private def report(
+      configured: Boolean,
+      status: String,
+      reason: Option[String] = None
+  ): ClusterCapability =
+    ClusterCapability(configured, Nil, status, reason = reason)
 
   private val configured: ClusterCapability = report(configured = true, "available")
 
@@ -92,6 +96,64 @@ final class CapabilityFoldSuite extends KuiSuite {
           case CapabilityState.Degraded(reason) =>
             reason.code == ReasonCode.Unknown &&
             reason.message == "the service reports itself something-from-a-newer-service"
+          case _ => false
+        }
+      ),
+      (
+        "a service that reports itself unavailable with a reason preserves that reason",
+        inputs(
+          serviceReport = Some(
+            report(
+              configured = true,
+              CapabilityFold.Status.Unavailable,
+              reason = Some("broker connection refused")
+            )
+          )
+        ),
+        _ == CapabilityState.Unavailable(ReasonCode.UpstreamUnavailable, "broker connection refused", now)
+      ),
+      (
+        "a service that reports itself unavailable without a reason falls back to its status",
+        inputs(serviceReport = Some(report(configured = true, CapabilityFold.Status.Unavailable))),
+        _ == CapabilityState.Unavailable(
+          ReasonCode.UpstreamUnavailable,
+          "the service reports itself unavailable",
+          now
+        )
+      ),
+      (
+        "a service that reports itself unavailable with an empty reason falls back to its status",
+        inputs(
+          serviceReport =
+            Some(report(configured = true, CapabilityFold.Status.Unavailable, reason = Some("")))
+        ),
+        _ == CapabilityState.Unavailable(
+          ReasonCode.UpstreamUnavailable,
+          "the service reports itself unavailable",
+          now
+        )
+      ),
+      (
+        "a service that reports itself degraded preserves its non-empty reason",
+        inputs(
+          serviceReport = Some(
+            report(configured = true, CapabilityFold.Status.Degraded, reason = Some("partial broker outage"))
+          )
+        ),
+        {
+          case CapabilityState.Degraded(reason) =>
+            reason.code == ReasonCode.Unknown && reason.message == "partial broker outage"
+          case _ => false
+        }
+      ),
+      (
+        "a service that reports itself degraded with an empty reason falls back to its status",
+        inputs(
+          serviceReport = Some(report(configured = true, CapabilityFold.Status.Degraded, reason = Some("")))
+        ),
+        {
+          case CapabilityState.Degraded(reason) =>
+            reason.code == ReasonCode.Unknown && reason.message == "the service reports itself degraded"
           case _ => false
         }
       ),
@@ -203,6 +265,13 @@ final class CapabilityFoldSuite extends KuiSuite {
         assertEquals(reason.suggestedPollIntervalMs, Some(6000L))
       case other => fail(s"expected degraded, got $other")
     }
+  }
+
+  test("statusConstantsMirrorCapabilityStateWireValues") {
+    assertEquals(CapabilityFold.Status.Available, CapabilityState.AvailableStatus)
+    assertEquals(CapabilityFold.Status.Degraded, CapabilityState.DegradedStatus)
+    assertEquals(CapabilityFold.Status.Unavailable, CapabilityState.UnavailableStatus)
+    assertEquals(CapabilityFold.Status.NotConfigured, CapabilityState.NotConfiguredStatus)
   }
 
   test("aBusinessErrorHasNoWayToReachTheFold") {

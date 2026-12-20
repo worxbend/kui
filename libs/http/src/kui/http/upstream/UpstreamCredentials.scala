@@ -208,26 +208,73 @@ object UpstreamCredentials {
       case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
       case UpstreamAuthConfig.Bearer(token) => Resource.pure(bearer[F](token))
       case oauth: UpstreamAuthConfig.OAuth =>
-        val upstreamConfig = tokenUpstreamConfig(
+        resilientOAuthWithClient[F](
+          oauth = oauth,
           upstreamName = upstreamName,
-          endpoint = oauth.tokenEndpoint,
-          callTimeout = settings.requestTimeout,
+          transport = HttpTls.finiteResource[F](tls, policy, maxConcurrent, maxQueued),
+          telemetry = telemetry,
+          serviceName = serviceName,
+          logger = logger,
+          settings = settings,
           policy = policy,
-          maxConcurrent = PositiveInt.unsafe(math.max(1, maxConcurrent)),
+          maxConcurrent = maxConcurrent,
           maxRetries = maxRetries
-        )
-        for {
-          transport <- HttpTls.finiteResource[F](tls, policy, maxConcurrent, maxQueued)
-          upstream <- UpstreamClient.resource[F](upstreamConfig, transport, telemetry, serviceName, logger)
-          credentials <- withBackend[F](oauth, upstream.backend, settings)
-        } yield credentials
+        ).map(_._1)
     }
+
+  /** Internal seam shared by [[resilientResource]] and deterministic `TestControl` suites.
+    *
+    * Timeout enforcement is delegated solely to `upstream.backend` (`UpstreamClient` with
+    * `callTimeout = settings.requestTimeout` inside `CircuitBreaker`) by setting
+    * `enforceOuterTimeout = false` on [[OAuthCredentials]], so consecutive token-endpoint hangs record
+    * `UpstreamOutcome.Timeout` and trip the circuit breaker instead of being cancelled by a competing outer
+    * timer.
+    */
+  private[upstream] def resilientOAuthWithClient[F[_]: Async](
+      oauth: UpstreamAuthConfig.OAuth,
+      upstreamName: String,
+      transport: Resource[F, Backend[F]],
+      telemetry: Telemetry[F],
+      serviceName: ServiceId,
+      logger: StructuredLogger[F],
+      settings: Settings = Settings(),
+      policy: UrlPolicy = UrlPolicy.Strict,
+      maxConcurrent: Int = DefaultTokenTransportCapacity.finite,
+      maxRetries: Int = 1
+  ): Resource[F, (UpstreamCredentials[F], UpstreamClient[F])] = {
+    val upstreamConfig = tokenUpstreamConfig(
+      upstreamName = upstreamName,
+      endpoint = oauth.tokenEndpoint,
+      callTimeout = settings.requestTimeout,
+      policy = policy,
+      maxConcurrent = PositiveInt.unsafe(math.max(1, maxConcurrent)),
+      maxRetries = maxRetries
+    )
+    for {
+      backend <- transport
+      upstream <- UpstreamClient.resource[F](upstreamConfig, backend, telemetry, serviceName, logger)
+      credentials <- withBackendInternal[F](
+        oauth,
+        upstream.backend,
+        settings,
+        enforceOuterTimeout = false
+      )
+    } yield (credentials, upstream)
+  }
 
   /** Test seam for the token endpoint transport. Production uses [[resource]] and JVM trust. */
   private[kui] def withBackend[F[_]: Async](
       config: UpstreamAuthConfig.OAuth,
       backend: Backend[F],
       settings: Settings = Settings()
+  ): Resource[F, UpstreamCredentials[F]] =
+    withBackendInternal(config, backend, settings, enforceOuterTimeout = true)
+
+  private def withBackendInternal[F[_]: Async](
+      config: UpstreamAuthConfig.OAuth,
+      backend: Backend[F],
+      settings: Settings,
+      enforceOuterTimeout: Boolean
   ): Resource[F, UpstreamCredentials[F]] =
     for {
       state <- Resource.eval(Ref.of[F, OAuthState[F]](OAuthState(None, None, None)))
@@ -237,7 +284,7 @@ object UpstreamCredentials {
           .modify(current => (current.copy(refreshing = None, closed = true), current.refreshing))
           .flatMap(_.traverse_(_.complete(Left(Failure.Transport)).void))
       }
-    } yield new OAuthCredentials[F](config, backend, settings, state, supervisor)
+    } yield new OAuthCredentials[F](config, backend, settings, state, supervisor, enforceOuterTimeout)
 
   final private class Anonymous[F[_]: Async] extends UpstreamCredentials[F] {
     def authenticate[T](request: Request[T]): F[Either[Failure, Request[T]]] =
@@ -360,7 +407,8 @@ object UpstreamCredentials {
       backend: Backend[F],
       settings: Settings,
       state: Ref[F, OAuthState[F]],
-      supervisor: Supervisor[F]
+      supervisor: Supervisor[F],
+      enforceOuterTimeout: Boolean
   ) extends UpstreamCredentials[F] {
 
     val describe: String = OAuthDescription
@@ -557,7 +605,7 @@ object UpstreamCredentials {
             .maxResponseBodyLength(settings.maxResponseBytes)
             .response(asStringAlways)
 
-          sent
+          val call = sent
             .send(backend)
             .attempt
             .flatMap {
@@ -581,10 +629,13 @@ object UpstreamCredentials {
                 Failure.Rejected(response.code.code).asLeft[CachedToken].pure[F]
               case Right(response) => parse(response.body, requestedAt).pure[F]
             }
-            .timeoutTo(
+
+          if enforceOuterTimeout then
+            call.timeoutTo(
               settings.requestTimeout,
               Failure.TimedOut(settings.requestTimeout).asLeft[CachedToken].pure[F]
             )
+          else call
       }
 
     private def parse(body: String, requestedAt: FiniteDuration): Either[Failure, CachedToken] =

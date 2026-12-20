@@ -421,7 +421,7 @@ final class ProfileCompositionSuite extends KuiIOSuite {
   }
 
   test(
-    "liveClusterFlags falls back to startup readOnly only before initial fetch and clears after deletion"
+    "liveClusterFlags avoids reading profiles.health on the hot path when profile is present and falls back to startup readOnly only before initial fetch"
   ) {
     val startupReadOnly = cluster.copy(readOnly = true)
     val profile = ClusterProfile(cluster.id, cluster.name, readOnly = true, cluster.connection, 1L)
@@ -429,23 +429,34 @@ final class ProfileCompositionSuite extends KuiIOSuite {
     for {
       profilesRef <- Ref.of[IO, Map[ClusterId, ClusterProfile]](Map.empty)
       healthRef <- Ref.of[IO, ProfileClientHealth](ProfileClientHealth.initial)
+      healthReads <- Ref.of[IO, Int](0)
       profiles = new ClusterProfiles[IO] {
         def all: IO[Map[ClusterId, ClusterProfile]] = profilesRef.get
         def get(id: ClusterId): IO[Option[ClusterProfile]] = profilesRef.get.map(_.get(id))
         def onChange(handler: ProfileChange => IO[Unit]): IO[IO[Unit]] = IO.pure(IO.unit)
-        def health: IO[ProfileClientHealth] = healthRef.get
+        def health: IO[ProfileClientHealth] = healthReads.update(_ + 1) *> healthRef.get
       }
       lookup = AllInOneWiring.liveClusterFlags[IO](List(startupReadOnly), profiles)
       beforeInitialFetch <- lookup(cluster.id)
+      readsAfterFallback <- healthReads.get
       _ <- profilesRef.set(Map(cluster.id -> profile))
       _ <- healthRef.set(ProfileClientHealth(Some(Instant.EPOCH), None, None, subscribed = true))
       whilePresent <- lookup(cluster.id)
+      readsAfterHotHit <- healthReads.get
       _ <- profilesRef.set(Map.empty)
       afterDeletion <- lookup(cluster.id)
+      readsAfterDeletion <- healthReads.get
     } yield {
       assertEquals(beforeInitialFetch, ClusterFlags(readOnly = true))
+      assertEquals(readsAfterFallback, 1)
       assertEquals(whilePresent, ClusterFlags(readOnly = true))
+      assertEquals(
+        readsAfterHotHit,
+        readsAfterFallback,
+        "profiles.health must not be read when profiles.get(cluster) hits"
+      )
       assertEquals(afterDeletion, ClusterFlags.Writable)
+      assertEquals(readsAfterDeletion, readsAfterHotHit + 1)
     }
   }
 

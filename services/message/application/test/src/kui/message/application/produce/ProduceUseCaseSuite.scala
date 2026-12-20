@@ -2,12 +2,14 @@ package kui.message.application.produce
 
 import java.nio.charset.StandardCharsets
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Ref, Resource}
 import munit.CatsEffectSuite
 
-import kui.kernel.PartitionId
-import kui.kernel.error.{ApplicationError, ErrorCode}
-import kui.message.domain.ProduceRequest
+import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
+import kui.kernel.serde.{SerdeName, SerdeUse, Target}
+import kui.kernel.{ClusterId, PartitionId, TopicName}
+import kui.message.domain.ports.{SerdeChoice, SerdeSource}
+import kui.message.domain.{Decoded, ProduceRequest, ProducedAt}
 import kui.security.audit.{MutationKind, MutationOutcome}
 
 /** Publishing a record: what lands, what is refused, and what is written down about both.
@@ -234,6 +236,92 @@ final class ProduceUseCaseSuite extends CatsEffectSuite {
       assertEquals(answer.left.map(_.code), Left(ErrorCode.ClusterNotFound))
       assertEquals(opened, 0)
       assertEquals(entries.map(_.outcome), List(MutationOutcome.Failed))
+    }
+  }
+
+  test("cancelling produce during serialization releases the producer without writing an Unknown audit") {
+    for {
+      audit <- RecordingAudit.make
+      released <- Ref.of[IO, Boolean](false)
+      serializeStarted <- Deferred[IO, Unit]
+      sent <- Ref.of[IO, Int](0)
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource
+            .make(IO.pure(Right(new RecordProducer[IO] {
+              def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+              def send(
+                  records: List[RawProducerRecord]
+              ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                sent.update(_ + records.size).as(Right(Nil))
+            }): Either[KuiError, RecordProducer[IO]]))(_ => released.set(true))
+      }
+      blockingSerdes = new SerdeSource[IO] {
+        def decode(
+            cluster: ClusterId,
+            topic: TopicName,
+            target: Target,
+            requested: Option[SerdeName],
+            bytes: Option[Array[Byte]]
+        ): IO[(Decoded, Option[String])] = IO.pure((Decoded.absent(SerdeName.Fallback), None))
+        def serialize(
+            cluster: ClusterId,
+            topic: TopicName,
+            target: Target,
+            requested: Option[SerdeName],
+            properties: Map[String, String],
+            text: Option[String]
+        ): IO[Either[KuiError, Option[Array[Byte]]]] =
+          serializeStarted.complete(()) >> IO.never
+        def choices(
+            cluster: ClusterId,
+            topic: TopicName,
+            target: Target,
+            use: SerdeUse
+        ): IO[Either[KuiError, List[SerdeChoice]]] = IO.pure(Right(Nil))
+      }
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      produce = ProduceUseCase.make[IO](producers, blockingSerdes, guard)
+      fiber <- produce.produce(ProduceRig.Caller, requestOf()).start
+      _ <- serializeStarted.get
+      _ <- fiber.cancel
+      wasReleased <- released.get
+      sentCount <- sent.get
+      entries <- audit.entries.get
+    } yield {
+      assert(wasReleased, "producer resource must be released on pre-dispatch cancellation")
+      assertEquals(sentCount, 0)
+      assertEquals(entries, Nil)
+    }
+  }
+
+  test("cancelling produce during producer.send records MutationOutcome.Unknown and releases the producer") {
+    for {
+      audit <- RecordingAudit.make
+      released <- Ref.of[IO, Boolean](false)
+      sendStarted <- Deferred[IO, Unit]
+      producers = new RecordProducers[IO] {
+        def forCluster(cluster: ClusterId): Resource[IO, Either[KuiError, RecordProducer[IO]]] =
+          Resource
+            .make(IO.pure(Right(new RecordProducer[IO] {
+              def partitionCount(topic: TopicName): IO[Either[KuiError, Int]] = IO.pure(Right(4))
+              def send(
+                  records: List[RawProducerRecord]
+              ): IO[Either[KuiError, List[Either[KuiError, ProducedAt]]]] =
+                sendStarted.complete(()) >> IO.never
+            }): Either[KuiError, RecordProducer[IO]]))(_ => released.set(true))
+      }
+      serdes <- FakeSerdes.make()
+      guard <- guardFor(new Profiles(readOnly = false), audit)
+      produce = ProduceUseCase.make[IO](producers, serdes, guard)
+      fiber <- produce.produce(ProduceRig.Caller, requestOf()).start
+      _ <- sendStarted.get
+      _ <- fiber.cancel
+      wasReleased <- released.get
+      entries <- audit.entries.get
+    } yield {
+      assert(wasReleased, "producer resource must be released on dispatch cancellation")
+      assertEquals(entries.map(_.outcome), List(MutationOutcome.Unknown))
     }
   }
 }

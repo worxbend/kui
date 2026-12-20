@@ -24,10 +24,15 @@ final class ReconnectPolicySuite extends KuiSuite {
   }
 
   test("otherInfrastructureErrorsDoNotInvalidate") {
-    // An upstream that answered, a breaker that never made the call, and another process's failure all say
-    // nothing about this client's socket.
+    // An upstream that answered, a breaker that never made the call, an unavailable serde, and another
+    // process's failure all say nothing about this client's socket.
     assert(!ReconnectPolicy.shouldInvalidate(InfrastructureError.Upstream("kui-store", 503)))
     assert(!ReconnectPolicy.shouldInvalidate(InfrastructureError.CircuitOpen("kafka:local", Instant.EPOCH)))
+    assert(
+      !ReconnectPolicy.shouldInvalidate(
+        InfrastructureError.SerdeUnavailable("avro", "schema registry unreachable")
+      )
+    )
     assert(
       !ReconnectPolicy.shouldInvalidate(
         InfrastructureError.Remote(ErrorCode.Timeout, "upstream timed out", Nil)
@@ -43,6 +48,8 @@ final class ReconnectPolicySuite extends KuiSuite {
       ApplicationError.Unauthenticated("no principal"),
       ApplicationError.Unsupported("broker configuration"),
       ApplicationError.InvalidState("not replayed yet"),
+      ApplicationError.Refused(ErrorCode.GroupNotEmpty, "stop consumers first"),
+      ApplicationError.FilterCompile("unexpected token", List(FieldError.of("filter", "line 1 col 1"))),
       ApplicationError.Invalid("bad request", List(FieldError.of("name", "must not be empty"))),
       ApplicationError.Remote(ErrorCode.Validation, "invalid", Nil)
     )
@@ -57,10 +64,13 @@ final class ReconnectPolicySuite extends KuiSuite {
 
   property("thePolicyIsTotal") {
     forAll(ReconnectPolicySuite.anyKuiError) { (error: KuiError) =>
-      // The assertion is that the function answers at all: no MatchError, no exception, for every case the
-      // hierarchy has.
-      val answer = ReconnectPolicy.shouldInvalidate(error)
-      answer || !answer
+      val expected = error match {
+        case _: InfrastructureError.Unreachable | _: InfrastructureError.Timeout |
+            _: InfrastructureError.AuthFailed =>
+          true
+        case _ => false
+      }
+      assertEquals(ReconnectPolicy.shouldInvalidate(error), expected)
     }
   }
 }
@@ -83,6 +93,8 @@ object ReconnectPolicySuite {
       text.map(ApplicationError.Unauthenticated.apply),
       text.map(ApplicationError.Unsupported.apply),
       text.map(ApplicationError.InvalidState.apply),
+      for c <- code; m <- text yield ApplicationError.Refused(c, m),
+      text.map(m => ApplicationError.FilterCompile(m, Nil)),
       text.map(m => ApplicationError.Invalid(m, Nil)),
       for c <- code; m <- text yield ApplicationError.Remote(c, m, Nil),
       for u <- text; c <- text yield InfrastructureError.Unreachable(u, c),
@@ -90,6 +102,7 @@ object ReconnectPolicySuite {
       text.map(InfrastructureError.AuthFailed.apply),
       for u <- text; s <- Gen.chooseNum(400, 599) yield InfrastructureError.Upstream(u, s),
       text.map(u => InfrastructureError.CircuitOpen(u, Instant.EPOCH)),
+      for s <- text; r <- text yield InfrastructureError.SerdeUnavailable(s, r),
       for c <- code; m <- text yield InfrastructureError.Remote(c, m, Nil)
     )
     .flatMap(identity)

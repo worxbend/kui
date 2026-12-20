@@ -1,5 +1,7 @@
 package kui.gateway.api.routing
 
+import scala.annotation.unused
+
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -61,6 +63,15 @@ final class PolicyRbacPreCheck[F[_]: Sync](
       endpoint: AnyEndpoint,
       cluster: Option[ClusterId],
       requestSegments: List[String]
+  ): F[Either[KuiError, Unit]] =
+    checkCompiled(principal, EndpointAuthorization.compile(endpoint), endpoint, cluster, requestSegments)
+
+  override def checkCompiled(
+      principal: Principal,
+      compiled: EndpointAuthorization.Compiled,
+      @unused endpoint: AnyEndpoint,
+      cluster: Option[ClusterId],
+      requestSegments: List[String]
   ): F[Either[KuiError, Unit]] = {
     // The router ignores the empty segments of a `//` or a trailing `/`, so the check must too: a resource
     // name is read off the *end* of the path, and one stray empty segment would shift it onto its
@@ -69,7 +80,7 @@ final class PolicyRbacPreCheck[F[_]: Sync](
     val routed = RequestSegments.normalize(requestSegments)
 
     cluster.fold(ClusterFlags.Writable.pure[F])(flagsFor).flatMap { flags =>
-      EndpointDecision.decide(policy, principal, flags, endpoint, cluster, routed) match {
+      EndpointDecision.decide(policy, principal, flags, compiled, cluster, routed) match {
         case Right(Decision.Allowed) => ().asRight[KuiError].pure[F]
 
         case Right(Decision.Denied(reason)) =>
@@ -77,7 +88,7 @@ final class PolicyRbacPreCheck[F[_]: Sync](
             .warn(
               Map(
                 ContextKeys.UserId -> PrincipalVerification.hashedUserId(principal),
-                "operation" -> LogSafe(operationOf(endpoint)),
+                "operation" -> LogSafe(compiled.operationName),
                 "cluster" -> cluster.fold("-")(_.value),
                 "reason" -> LogSafe(reason.describe)
               )
@@ -86,18 +97,11 @@ final class PolicyRbacPreCheck[F[_]: Sync](
 
         case Left(problem) =>
           logger
-            .error(Map("endpoint" -> LogSafe(operationOf(endpoint))))(
+            .error(Map("endpoint" -> LogSafe(compiled.operationName)))(
               s"${LogSafe(problem)}; the request was refused because it could not be authorized"
             )
             .as(refusal.asLeft[Unit])
       }
     }
   }
-
-  private def operationOf(endpoint: AnyEndpoint): String =
-    EndpointAuthorization
-      .of(endpoint)
-      .map(_.operation)
-      .orElse(endpoint.info.name)
-      .getOrElse(endpoint.showShort)
 }

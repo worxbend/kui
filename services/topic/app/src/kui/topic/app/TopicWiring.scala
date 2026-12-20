@@ -205,6 +205,7 @@ object TopicWiring {
 
     wire[F](
       profiles = domainProfiles,
+      flags = liveProfileFlags[F](profiles),
       adminOf = pool => KafkaTopicAdmin.fromLookup[F](pool, connectionLookup, internalPrefix, logger),
       writerOf = pool => KafkaTopicWriter.fromLookup[F](pool, connectionLookup, logger),
       snapshotsOf = (pool, admin, cacheMetrics) =>
@@ -322,8 +323,10 @@ object TopicWiring {
   ): Resource[F, TopicServer[F]] =
     Resource.eval(ConfiguredClusterProfiles.of[F](clusters)).flatMap { configured =>
       val profiles = liveReadOnlyProfiles[F](configured, readOnlyOf)
+      val staticReadOnly = clusters.reverseIterator.map(cluster => cluster.id -> cluster.readOnly).toMap
       wire[F](
         profiles = profiles,
+        flags = staticOverlayFlags[F](staticReadOnly, readOnlyOf),
         adminOf = pool => new KafkaTopicAdmin[F](pool, configured.connectionFor, internalPrefix, logger),
         writerOf = pool => new KafkaTopicWriter[F](pool, configured.connectionFor, logger),
         snapshotsOf = (pool, admin, cacheMetrics) =>
@@ -347,6 +350,7 @@ object TopicWiring {
 
   private def wire[F[_]: {Async, Parallel, Files}](
       profiles: ClusterProfiles[F],
+      flags: F[ClusterId => ClusterFlags],
       adminOf: AdminClientPool[F] => TopicAdmin[F],
       writerOf: AdminClientPool[F] => TopicWriter[F],
       snapshotsOf: (AdminClientPool[F], TopicAdmin[F], CacheMetrics[F]) => Resource[F, TopicSnapshots[F]],
@@ -376,7 +380,7 @@ object TopicWiring {
       topicAdmin = TopicAdminUseCase.make[F](admin, writer, profiles, guard, tokens, logger)
       capabilities = TopicCapabilityUseCase.make[F](profiles, snapshots)
       readiness = List.empty[ReadinessCheck[F]]
-      permissions = RbacGuard.live[F](rbac, flagsOf[F](profiles), logger)
+      permissions = RbacGuard.live[F](rbac, flags, logger)
     } yield TopicServer(
       routes = TopicApi
         .routes[F](
@@ -423,6 +427,28 @@ object TopicWiring {
     profiles.all.map(refs =>
       (cluster: ClusterId) => ClusterFlags(refs.find(_.id == cluster).exists(_.readOnly))
     )
+
+  /** O(1) cluster-flag lookup directly over live `ClientClusterProfiles` without building or sorting a list
+    * per request.
+    */
+  private[app] def liveProfileFlags[F[_]: Functor](
+      profiles: ClientClusterProfiles[F]
+  ): F[ClusterId => ClusterFlags] =
+    profiles.all.map(current => (cluster: ClusterId) => ClusterFlags(current.get(cluster).exists(_.readOnly)))
+
+  /** O(1) cluster-flag lookup combining precomputed static `readOnly` flags with a live overlay; clusters not
+    * present in `staticReadOnly` remain writable so the use case answers `KUI-CLUSTER-NOT-FOUND`.
+    */
+  private[app] def staticOverlayFlags[F[_]: Functor](
+      staticReadOnly: Map[ClusterId, Boolean],
+      readOnlyOf: F[ClusterId => Option[Boolean]]
+  ): F[ClusterId => ClusterFlags] =
+    readOnlyOf.map { lookup => (cluster: ClusterId) =>
+      staticReadOnly.get(cluster) match {
+        case None => ClusterFlags.Writable
+        case Some(staticFlag) => ClusterFlags(lookup(cluster).getOrElse(staticFlag))
+      }
+    }
 
   /** The key plan tokens are signed with: the configured one, or a fresh one for this process. */
   private[app] def signingKey[F[_]: Async](

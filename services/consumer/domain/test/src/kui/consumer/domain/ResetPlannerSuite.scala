@@ -139,6 +139,32 @@ final class ResetPlannerSuite extends ScalaCheckSuite {
     assertEquals(ResetPlanner.timestampOf(ResetSpec.ToTimestamp(now), now), Some(now))
   }
 
+  test("timestampOf clamps ByDuration at Instant.EPOCH so it never yields negative Kafka sentinels") {
+    val maxDuration = (Long.MaxValue / 1_000_000L).millis
+
+    assertEquals(ResetPlanner.timestampOf(ResetSpec.ByDuration(maxDuration), now), Some(Instant.EPOCH))
+    assertEquals(
+      ResetPlanner.timestampOf(ResetSpec.ByDuration(1001.millis), Instant.ofEpochMilli(1000L)),
+      Some(Instant.EPOCH)
+    )
+    assertEquals(
+      ResetPlanner.timestampOf(ResetSpec.ByDuration(1002.millis), Instant.ofEpochMilli(1000L)),
+      Some(Instant.EPOCH)
+    )
+    assertEquals(
+      ResetPlanner.timestampOf(ResetSpec.ByDuration(1003.millis), Instant.ofEpochMilli(1000L)),
+      Some(Instant.EPOCH)
+    )
+    assertEquals(
+      ResetPlanner.timestampOf(ResetSpec.ByDuration(1000.millis), Instant.ofEpochMilli(1000L)),
+      Some(Instant.EPOCH)
+    )
+    assertEquals(
+      ResetPlanner.timestampOf(ResetSpec.ByDuration(1.second), Instant.MIN),
+      Some(Instant.EPOCH)
+    )
+  }
+
   test("a partition with no leader refuses the whole reset rather than resetting the rest") {
     val offline = window.copy(leaderless = Set(partition(1)))
 

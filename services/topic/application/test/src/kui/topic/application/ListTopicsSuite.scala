@@ -259,4 +259,101 @@ final class ListTopicsSuite extends KuiSuite {
     assertEquals(page.items, Nil)
     assertEquals(page.totalItems, Some(2L))
   }
+
+  test("sortedSnapshotNameDescStreamsAndSlicesAcrossAllFilterVariants") {
+    val snapshot = snapshotOf(
+      row("__internal_a", internal = true),
+      row("alpha"),
+      row("beta"),
+      row("delta"),
+      row("gamma"),
+      row("omega")
+    )
+    val descSort = Some(Sort(TopicSortField.Name, SortOrder.Desc))
+
+    val allPage1 = ListTopics(snapshot, query(showInternal = true, sort = descSort, page = 1, pageSize = 2))
+    val allPage2 = ListTopics(snapshot, query(showInternal = true, sort = descSort, page = 2, pageSize = 2))
+    val allPage3 = ListTopics(snapshot, query(showInternal = true, sort = descSort, page = 3, pageSize = 2))
+    assertEquals(allPage1.items.map(_.name.value), List("omega", "gamma"))
+    assertEquals(allPage2.items.map(_.name.value), List("delta", "beta"))
+    assertEquals(allPage3.items.map(_.name.value), List("alpha", "__internal_a"))
+    assertEquals(allPage1.totalItems, Some(6L))
+
+    val filtered = ListTopics(
+      snapshot,
+      query(
+        showInternal = false,
+        sort = descSort,
+        page = 2,
+        pageSize = 2,
+        visible = name => name.value != "delta"
+      )
+    )
+    assertEquals(filtered.items.map(_.name.value), List("beta", "alpha"))
+    assertEquals(filtered.totalItems, Some(4L))
+  }
+
+  test("ftsAndPlainStreamingPaginationPreserveExactOrderAndTotals") {
+    val snapshot = snapshotOf(
+      row("orders"),
+      row("orders.dlq"),
+      row("orders.retry"),
+      row("ordxrs"),
+      row("payments")
+    )
+
+    val ftsAll =
+      ListTopics(snapshot, query(q = Some("orders"), mode = SearchMode.Fts, page = 1, pageSize = 10))
+    val ftsPage1 =
+      ListTopics(snapshot, query(q = Some("orders"), mode = SearchMode.Fts, page = 1, pageSize = 2))
+    val ftsPage2 =
+      ListTopics(snapshot, query(q = Some("orders"), mode = SearchMode.Fts, page = 2, pageSize = 2))
+    assertEquals(ftsPage1.totalItems, ftsAll.totalItems)
+    assertEquals(ftsPage2.totalItems, ftsAll.totalItems)
+    assertEquals(ftsPage1.items ++ ftsPage2.items, ftsAll.items)
+
+    val plainPage2 =
+      ListTopics(snapshot, query(q = Some("orders"), mode = SearchMode.Plain, page = 2, pageSize = 2))
+    assertEquals(plainPage2.items.map(_.name.value), List("orders.retry"))
+    assertEquals(plainPage2.totalItems, Some(3L))
+  }
+
+  property("optimizedPipelineMatchesReferenceFilterSortSliceOnSortedAndUnsortedSnapshots") {
+    val snapshotsBothOrders = for {
+      raw <- snapshotGen
+      sorted <- Gen.oneOf(true, false)
+    } yield
+      if sorted then TopicSnapshot.of(raw.topics.sortBy(_.name.value), raw.scrapedAt, raw.incomplete)
+      else raw
+
+    forAll(snapshotsBothOrders, queries) { (snapshot, request) =>
+      val actual = ListTopics(snapshot, request)
+
+      // Independent reference pipeline: filter/search -> sort -> slice.
+      val refMatched: Vector[TopicSummary] = request.term match {
+        case None =>
+          snapshot.topics.filter(r => request.visible(r.name) && (request.showInternal || !r.isInternal))
+        case Some(needle) =>
+          snapshot.index
+            .search(needle, request.mode)
+            .flatMap(name => snapshot.get(TopicName.unsafe(name)))
+            .filter(r => request.visible(r.name) && (request.showInternal || !r.isInternal))
+            .toVector
+      }
+      val refOrdered = (request.sort, request.term) match {
+        case (Some(sort), _) => refMatched.sorted(using TopicOrdering.of(sort))
+        case (None, Some(_)) if request.mode == SearchMode.Fts => refMatched
+        case (None, _) => refMatched.sorted(using TopicOrdering.byName)
+      }
+      val offset = request.page.offset
+      val size = request.page.pageSize.value
+      val end = math.min(offset.toLong + size.toLong, refOrdered.length.toLong).toInt
+      val expectedItems = if offset >= refOrdered.length then Nil else refOrdered.slice(offset, end).toList
+
+      assertEquals(actual.items, expectedItems)
+      assertEquals(actual.totalItems, Some(refOrdered.length.toLong))
+      assertEquals(actual.page, request.page.page.value)
+      assertEquals(actual.pageSize, size)
+    }
+  }
 }

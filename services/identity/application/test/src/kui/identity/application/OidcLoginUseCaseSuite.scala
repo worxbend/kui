@@ -303,6 +303,32 @@ final class OidcLoginUseCaseSuite extends KuiIOSuite {
     }
   }
 
+  test("a blank authorization code is refused before calling the provider and consumes the issued state") {
+    forEachRow(List("", "   ", "\t\n")) { blankCode =>
+      rig().flatMap { (useCase, port, _, audit) =>
+        for {
+          started <- useCase.start()
+          state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+          refused <- useCase.complete(blankCode, state)
+          replay <- useCase.complete("valid-code", state)
+          exchanged <- port.completions.get
+          recorded <- audit.entries.get
+        } yield {
+          assertEquals(refused, Left(OidcLoginUseCase.Refusal), clue = s"blank code '$blankCode'")
+          assertEquals(replay, Left(OidcLoginUseCase.Refusal), clue = "consumed state must not be reusable")
+          assertEquals(exchanged, Nil, clue = "blank code must never reach provider.complete")
+          assertEquals(
+            recorded.map(r => (r.event, r.outcome)),
+            List(
+              (AuthenticationEvent.OidcCallback, MutationOutcome.Refused),
+              (AuthenticationEvent.OidcCallback, MutationOutcome.Refused)
+            )
+          )
+        }
+      }
+    }
+  }
+
   /** Runs an assertion over every row of a table, in order, so a failure names the row that failed. */
   private def forEachRow[A](values: List[A])(check: A => IO[Unit]): IO[Unit] =
     values.foldLeft(IO.unit)((acc, value) => acc.flatMap(_ => check(value)))

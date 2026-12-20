@@ -352,4 +352,63 @@ final class ConsumerRoutesSuite extends KuiIOSuite {
       assert(!topicResp.body.contains(hiddenGroup.value), s"hidden group leaked in topic: ${topicResp.body}")
     }
   }
+
+  test("topicConsumers returns typed error envelope when snapshot freshness is Unavailable") {
+    val brokerDown = InfrastructureError.Unreachable("kafka", "connection refused")
+    val unavailableView = kui.consumer.application.TopicConsumersView(
+      topic = Topic,
+      groups = Nil,
+      freshness = SnapshotFreshness.Unavailable(brokerDown),
+      computedAt = At
+    )
+
+    resource(forTopic = unavailableView).use { (server, _) =>
+      for {
+        response <- get(server, path(s"/topics/${Topic.value}/consumer-groups"))
+        rawBody = response.body.swap.getOrElse(fail(s"expected error response, got ${response.body}"))
+        json = parse(rawBody).getOrElse(fail(s"error body was not JSON: $rawBody"))
+      } yield {
+        assertEquals(response.code, StatusCode.ServiceUnavailable)
+        assertEquals(json.hcursor.get[String]("code"), Right("KUI-UPSTREAM-UNAVAILABLE"))
+      }
+    }
+  }
+
+  test("topicConsumers preserves 200 OK for Fresh empty rows and Stale cached rows") {
+    val brokerDown = InfrastructureError.Unreachable("kafka", "connection refused")
+    val freshEmpty = kui.consumer.application.TopicConsumersView(
+      topic = Topic,
+      groups = Nil,
+      freshness = Fresh,
+      computedAt = At
+    )
+    val staleCached = kui.consumer.application.TopicConsumersView(
+      topic = Topic,
+      groups = List(summary(Group, lag = Some(42L))),
+      freshness = SnapshotFreshness.Stale(At, brokerDown),
+      computedAt = At
+    )
+
+    for {
+      freshRes <- resource(forTopic = freshEmpty).use { (server, _) =>
+        get(server, path(s"/topics/${Topic.value}/consumer-groups"))
+      }
+      staleRes <- resource(forTopic = staleCached).use { (server, _) =>
+        get(server, path(s"/topics/${Topic.value}/consumer-groups"))
+      }
+    } yield {
+      assertEquals(freshRes.code, StatusCode.Ok)
+      val freshJson = parse(freshRes.body.getOrElse(fail(s"fresh failed: ${freshRes.body}")))
+        .getOrElse(fail("invalid JSON"))
+      assertEquals(freshJson.hcursor.downField("rows").as[List[io.circe.Json]], Right(Nil))
+
+      assertEquals(staleRes.code, StatusCode.Ok)
+      val staleJson = parse(staleRes.body.getOrElse(fail(s"stale failed: ${staleRes.body}")))
+        .getOrElse(fail("invalid JSON"))
+      assertEquals(
+        staleJson.hcursor.downField("rows").downArray.downField("group").get[String]("groupId"),
+        Right(Group.value)
+      )
+    }
+  }
 }

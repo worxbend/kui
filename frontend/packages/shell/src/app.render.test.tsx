@@ -313,7 +313,7 @@ describe("the application, mounted", () => {
         loginHeader = request.headers.get("X-Csrf-Token");
         if (loginHeader !== "fresh-anonymous") return Response.json({ code: "KUI-FORBIDDEN", message: "CSRF token missing" }, { status: 403 });
         signedIn = true;
-        return Response.json({ principal: { kind: "user", name: "ada", roles: [] } } satisfies ApiModule.components["schemas"]["SignedIn"]);
+        return Response.json({ status: "signed_in", principal: { kind: "user", name: "ada", roles: [] } } satisfies ApiModule.components["schemas"]["SignedIn"]);
       }
       if (request.url.endsWith("/capabilities")) return unauthorized();
       return Response.json({ code: "KUI-NOT-FOUND", message: "unused" }, { status: 404 });

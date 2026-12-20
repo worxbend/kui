@@ -2,7 +2,7 @@ package kui.message.application.produce
 
 import java.nio.charset.StandardCharsets
 
-import cats.effect.kernel.Async
+import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
@@ -62,7 +62,7 @@ object ProduceUseCase {
     new ProduceUseCase[F] {
 
       def produce(principal: Principal, request: ProduceRequest): F[Either[KuiError, List[ProducedAt]]] =
-        guard.guard(
+        guard.guardPreparedResource(
           principal = principal,
           cluster = request.cluster,
           kind = MutationKind.Produce,
@@ -75,30 +75,41 @@ object ProduceUseCase {
             "partition" -> request.partition.fold("any")(_.value.toString),
             "tombstone" -> request.value.isEmpty.toString
           )
-        ) {
-          producers.forCluster(request.cluster).use {
-            case Left(error) => error.asLeft[List[ProducedAt]].pure[F]
-            case Right(producer) => write(producer, request)
-          }
+        )(prepare(request)) { case (producer, records) =>
+          // Only the broker send runs inside `dispatch`: cancelling producer acquisition, partition
+          // validation, or Schema Registry serialization must not record `MutationOutcome.Unknown`.
+          producer.send(records).map(_.flatMap(landed))
         }
 
-      private def write(
+      private def prepare(
+          request: ProduceRequest
+      ): Resource[F, Either[KuiError, (RecordProducer[F], List[RawProducerRecord])]] =
+        producers.forCluster(request.cluster).flatMap {
+          case Left(error) =>
+            Resource.pure[F, Either[KuiError, (RecordProducer[F], List[RawProducerRecord])]](error.asLeft)
+          case Right(producer) =>
+            Resource.eval(validateAndSerialize(producer, request))
+        }
+
+      private def validateAndSerialize(
           producer: RecordProducer[F],
           request: ProduceRequest
-      ): F[Either[KuiError, List[ProducedAt]]] =
+      ): F[Either[KuiError, (RecordProducer[F], List[RawProducerRecord])]] =
         producer.partitionCount(request.topic).flatMap {
-          case Left(error) => error.asLeft[List[ProducedAt]].pure[F]
+          case Left(error) =>
+            error.asLeft[(RecordProducer[F], List[RawProducerRecord])].pure[F]
           case Right(partitions) =>
             partitionWithin(request.partition, partitions, request.topic) match {
-              case Left(error) => error.asLeft[List[ProducedAt]].pure[F]
-              case Right(_) => serializeAndSend(producer, request)
+              case Left(error) =>
+                error.asLeft[(RecordProducer[F], List[RawProducerRecord])].pure[F]
+              case Right(_) =>
+                serialize(request).map(_.map(records => (producer, records)))
             }
         }
 
-      private def serializeAndSend(
-          producer: RecordProducer[F],
+      private def serialize(
           request: ProduceRequest
-      ): F[Either[KuiError, List[ProducedAt]]] =
+      ): F[Either[KuiError, List[RawProducerRecord]]] =
         (
           serdes.serialize(
             request.cluster,
@@ -116,9 +127,9 @@ object ProduceUseCase {
             request.valueSerdeProperties,
             request.value
           )
-        ).tupled.flatMap {
-          case (Left(error), _) => error.asLeft[List[ProducedAt]].pure[F]
-          case (_, Left(error)) => error.asLeft[List[ProducedAt]].pure[F]
+        ).tupled.map {
+          case (Left(error), _) => error.asLeft[List[RawProducerRecord]]
+          case (_, Left(error)) => error.asLeft[List[RawProducerRecord]]
           case (Right(key), Right(value)) =>
             val record = RawProducerRecord(
               topic = request.topic,
@@ -132,7 +143,7 @@ object ProduceUseCase {
 
             // `List.fill`, through one producer. `count` copies of one record is the "fill a topic while
             // testing" case (MP-002), and the server produces exactly what it was handed, n times.
-            producer.send(List.fill(request.count)(record)).map(_.flatMap(landed))
+            List.fill(request.count)(record).asRight[KuiError]
         }
 
       /** What actually landed, or the single failure worth naming when nothing did. */

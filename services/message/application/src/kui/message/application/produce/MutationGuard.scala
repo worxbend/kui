@@ -1,6 +1,9 @@
 package kui.message.application.produce
 
-import cats.effect.kernel.Temporal
+import scala.util.Try
+
+import cats.Monad
+import cats.effect.kernel.{MonadCancel, Ref, Resource, Temporal}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -63,6 +66,48 @@ trait MutationGuard[F[_]] {
       resource: String,
       detail: Map[String, String] = Map.empty
   )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]]
+
+  /** Wraps a mutation separated into a read-only `prepare` phase and a side-effecting `dispatch` phase.
+    *
+    * Preparation runs cancelably without `onCancel(MutationOutcome.Unknown)` because nothing has been sent to
+    * the broker yet — cancelling a pre-dispatch metadata lookup, Schema Registry serialization, or source
+    * scan must not fabricate an `Unknown` audit record. Decided `Left` refusals and raised exceptions from
+    * preparation are still audited uncancelably. Only `dispatch` runs inside
+    * `onCancel(MutationOutcome.Unknown)`.
+    *
+    * Defaults to delegating through [[guard]] for source and binary compatibility with custom
+    * implementations; [[MutationGuard.make]] overrides this to scope `onCancel(MutationOutcome.Unknown)`
+    * strictly to `dispatch`.
+    */
+  def guardPrepared[P, A](
+      principal: Principal,
+      cluster: ClusterId,
+      kind: MutationKind,
+      resource: String,
+      detail: Map[String, String] = Map.empty
+  )(prepare: F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+      Monad[F]
+  ): F[Either[KuiError, A]] =
+    guard(principal, cluster, kind, resource, detail)(prepare.flatMap(_.flatTraverse(dispatch)))
+
+  /** Like [[guardPrepared]], when preparation acquires a `Resource` (such as a `KafkaProducer`) that must be
+    * held across validation/serialization and into `dispatch`, and released on every exit path without
+    * triggering `MutationOutcome.Unknown` if cancelled before `dispatch`.
+    *
+    * Defaults to delegating through [[guard]] for source and binary compatibility with custom
+    * implementations; [[MutationGuard.make]] overrides this to scope `onCancel(MutationOutcome.Unknown)`
+    * strictly to `dispatch`.
+    */
+  def guardPreparedResource[P, A](
+      principal: Principal,
+      cluster: ClusterId,
+      kind: MutationKind,
+      resource: String,
+      detail: Map[String, String] = Map.empty
+  )(prepare: Resource[F, Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+      MonadCancel[F, Throwable]
+  ): F[Either[KuiError, A]] =
+    guard(principal, cluster, kind, resource, detail)(prepare.use(_.flatTraverse(dispatch)))
 }
 
 object MutationGuard {
@@ -79,13 +124,44 @@ object MutationGuard {
   ): MutationGuard[F] =
     new MutationGuard[F] {
 
+      private def safeLog(action: => F[Unit]): F[Unit] =
+        Temporal[F].unit.flatMap { _ =>
+          Try(action).fold(_ => Temporal[F].unit, _.handleError(_ => ()))
+        }
+
       def guard[A](
           principal: Principal,
           cluster: ClusterId,
           kind: MutationKind,
           resource: String,
           detail: Map[String, String]
-      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
+      )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
+        guardPreparedResource[Unit, A](principal, cluster, kind, resource, detail)(
+          Resource.pure[F, Either[KuiError, Unit]](().asRight[KuiError])
+        )(_ => op)
+
+      override def guardPrepared[P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          kind: MutationKind,
+          resource: String,
+          detail: Map[String, String]
+      )(prepare: F[Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+          Monad[F]
+      ): F[Either[KuiError, A]] =
+        guardPreparedResource[P, A](principal, cluster, kind, resource, detail)(
+          Resource.eval(Temporal[F].unit.flatMap(_ => prepare))
+        )(dispatch)
+
+      override def guardPreparedResource[P, A](
+          principal: Principal,
+          cluster: ClusterId,
+          kind: MutationKind,
+          resource: String,
+          detail: Map[String, String]
+      )(prepare: Resource[F, Either[KuiError, P]])(dispatch: P => F[Either[KuiError, A]])(using
+          MonadCancel[F, Throwable]
+      ): F[Either[KuiError, A]] = {
         val context = Map(
           "service.name" -> ServiceName,
           "cluster.id" -> cluster.value,
@@ -117,12 +193,34 @@ object MutationGuard {
                 )
               }
               .handleErrorWith(failure =>
-                logger
-                  .error(context)(
+                safeLog(
+                  logger.error(context)(
                     s"the audit record could not be written (${MutationGuard.describeFailure(failure)})"
                   )
-                  .handleError(_ => ())
+                )
               )
+          }
+
+        def auditResult(result: Either[Throwable, Either[KuiError, A]]): F[Either[KuiError, A]] =
+          result match {
+            case Left(failure) =>
+              write(MutationOutcome.Failed, Map("reason" -> MutationGuard.describeFailure(failure))) >>
+                Temporal[F].raiseError[Either[KuiError, A]](failure)
+
+            case Right(Right(value)) =>
+              // No log line of its own here. The audit sink writes exactly one, with the same
+              // sentence and the structured fields an operator greps on; a second one from the
+              // guard put every successful produce in the log twice, which was visible the first
+              // time this ran against a real broker.
+              write(MutationOutcome.Succeeded, Map.empty).as(value.asRight[KuiError])
+
+            case Right(Left(error)) =>
+              // `KUI-TIMEOUT` is `Unknown`, like a cancellation: the request reached the broker and
+              // nothing says it was not applied. Any other 4xx is `Refused`, any other 5xx `Failed`.
+              write(
+                MutationAuditPolicy.outcomeFor(error),
+                Map("reason" -> s"${error.code.wire}: ${error.message}")
+              ).as(error.asLeft[A])
           }
 
         profiles.cluster(cluster).flatMap {
@@ -138,47 +236,58 @@ object MutationGuard {
             // `write`. Unguarded, it short-circuited the record and turned `KUI-READ-ONLY` into a 500.
             Temporal[F]
               .uncancelable { _ =>
-                logger.info(context)("refused: the cluster is read-only").handleError(_ => ()) >>
+                safeLog(logger.info(context)("refused: the cluster is read-only")) >>
                   write(MutationOutcome.Refused, Map("reason" -> refusal.message))
               }
               .as(refusal.asLeft[A])
 
           case Right(_) =>
-            Temporal[F].uncancelable { poll =>
-              // Only `poll(op)` is cancelable. Once the producer may have sent the record, the audit
-              // write runs uncancelably and exactly once per outcome. Kafka gives no guarantee that a
-              // cancelled write was *not* applied, and a record claiming either way would be a lie;
-              // `Unknown` tells an operator to go and look, which is the only honest thing this arm can
-              // offer. A raised error is a different fact and stays `Failed`: the producer raised, so KUI
-              // knows the send did not complete.
-              poll(op)
-                .onCancel(
-                  write(
-                    MutationOutcome.Unknown,
-                    Map("reason" -> "the operation was cancelled after the request was sent")
-                  )
-                )
-                .attempt
-                .flatMap {
-                  case Left(failure) =>
-                    write(MutationOutcome.Failed, Map("reason" -> MutationGuard.describeFailure(failure))) >>
-                      Temporal[F].raiseError[Either[KuiError, A]](failure)
-
-                  case Right(Right(value)) =>
-                    // No log line of its own here. The audit sink writes exactly one, with the same
-                    // sentence and the structured fields an operator greps on; a second one from the
-                    // guard put every successful produce in the log twice, which was visible the first
-                    // time this ran against a real broker.
-                    write(MutationOutcome.Succeeded, Map.empty).as(value.asRight[KuiError])
-
-                  case Right(Left(error)) =>
-                    // `KUI-TIMEOUT` is `Unknown`, like a cancellation: the request reached the broker and
-                    // nothing says it was not applied. Any other 4xx is `Refused`, any other 5xx `Failed`.
-                    write(
-                      MutationAuditPolicy.outcomeFor(error),
-                      Map("reason" -> s"${error.code.wire}: ${error.message}")
-                    ).as(error.asLeft[A])
+            Ref.of[F, Boolean](false).flatMap { audited =>
+              def auditOnce(result: Either[Throwable, Either[KuiError, A]]): F[Either[KuiError, A]] =
+                Temporal[F].uncancelable { _ =>
+                  audited.getAndSet(true).flatMap {
+                    case true =>
+                      result match {
+                        case Left(failure) => Temporal[F].raiseError[Either[KuiError, A]](failure)
+                        case Right(value) => value.pure[F]
+                      }
+                    case false => auditResult(result)
+                  }
                 }
+
+              // Preparation runs cancelably WITHOUT `onCancel(MutationOutcome.Unknown)` so cancelling
+              // pre-dispatch reads, serialization, or scans does not fabricate an `Unknown` audit record.
+              // Decided `Left` refusals and raised exceptions from preparation are still audited
+              // uncancelably. Only `dispatch` runs inside `onCancel(MutationOutcome.Unknown)`.
+              prepare
+                .use {
+                  case Left(error) =>
+                    auditOnce(Right(Left(error)))
+
+                  case Right(prepared) =>
+                    Temporal[F].uncancelable { poll =>
+                      // Check cancellation once before arming `onCancel(MutationOutcome.Unknown)` so a
+                      // cancellation that arrived right after `prepare` completed does not claim a
+                      // request was sent.
+                      poll(Temporal[F].unit) >>
+                        poll(Temporal[F].unit.flatMap(_ => dispatch(prepared)))
+                          .onCancel(
+                            Temporal[F].uncancelable { _ =>
+                              audited.getAndSet(true).flatMap {
+                                case true => Temporal[F].unit
+                                case false =>
+                                  write(
+                                    MutationOutcome.Unknown,
+                                    Map("reason" -> "the operation was cancelled after the request was sent")
+                                  )
+                              }
+                            }
+                          )
+                          .attempt
+                          .flatMap(auditOnce)
+                    }
+                }
+                .handleErrorWith(failure => auditOnce(Left(failure)))
             }
         }
       }

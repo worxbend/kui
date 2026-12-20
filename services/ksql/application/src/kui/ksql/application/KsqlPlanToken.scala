@@ -14,6 +14,7 @@ import cats.effect.kernel.Sync
 
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, Secret}
+import kui.security.audit.MutationKind
 
 /** The token that says "run exactly the statement the operator was shown" (ADR-045).
   *
@@ -85,7 +86,7 @@ object KsqlPlanToken {
   /** The operation name inside the payload, which is what keeps this token and `TopicPlanToken`'s apart while
     * they share one key. A topic-deletion token replayed here does not parse to this string and is refused.
     */
-  val Operation: String = "ksql.statement"
+  val Operation: String = MutationKind.RunKsqlStatement.operation
 
   /** How long a plan may be confirmed for. ADR-045 fixes five minutes: long enough to read a warning and
     * think about it, short enough that the cluster has probably not moved.

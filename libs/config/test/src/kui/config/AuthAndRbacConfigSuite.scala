@@ -340,6 +340,78 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
     }
   }
 
+  test("oidc issuer requires https under Strict, allows http under Dev, and forbids query/fragment") {
+    def oidcYaml(issuer: String, redirectUri: String): String =
+      s"""kui:
+         |  auth:
+         |    type: oidc
+         |    oidc:
+         |      issuer: $issuer
+         |      clientId: kui
+         |      clientSecret: "env:KUI_OIDC_SECRET"
+         |      redirectUri: $redirectUri
+         |""".stripMargin
+
+    val env = Map("KUI_OIDC_SECRET" -> "s3cret")
+    val callback = "https://kui.example.com/api/v1/auth/oidc/callback"
+
+    def loadWith(yaml: String, policy: UrlPolicy): Either[ConfigErrors, KuiConfig] =
+      KuiConfigSource.loadFrom[IO](Nil, List[Path](ConfigFixtures.yaml(yaml)), env, policy).unsafeRunSync()
+
+    // Public plaintext http:// issuer is refused under Strict (prevents token/JWKS TLS downgrade),
+    // but remains allowed under Dev for local IdPs.
+    loadWith(oidcYaml("http://accounts.example.com/realms/kui", callback), UrlPolicy.Strict) match {
+      case Left(errors) =>
+        assertEquals(errors.problems.toList.map(_.key), List("kui.auth.oidc.issuer"))
+        assert(errors.problems.head.problem.contains("https"), errors.problems.head.problem)
+      case Right(_) => fail("Strict should refuse plaintext http:// OIDC issuer")
+    }
+    assert(loadWith(oidcYaml("http://accounts.example.com/realms/kui", callback), UrlPolicy.Dev).isRight)
+    assert(loadWith(oidcYaml("HTTPS://accounts.example.com/realms/kui", callback), UrlPolicy.Strict).isRight)
+
+    // OIDC Discovery 1.0 §3 forbids query and fragment components in issuer under every policy.
+    List(
+      "https://accounts.example.com/realms/kui?tenant=acme",
+      "https://accounts.example.com/realms/kui?",
+      "https://accounts.example.com/realms/kui#section",
+      "https://accounts.example.com/realms/kui#"
+    ).foreach { badIssuer =>
+      List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+        loadWith(oidcYaml(badIssuer, callback), policy) match {
+          case Left(errors) =>
+            assertEquals(errors.problems.toList.map(_.key), List("kui.auth.oidc.issuer"), clue = badIssuer)
+          case Right(_) => fail(s"$policy should refuse issuer with query/fragment: $badIssuer")
+        }
+      }
+    }
+
+    // RFC 6749 §3.1.2 forbids fragment components in redirectUri under every policy while allowing queries.
+    List(
+      "https://kui.example.com/api/v1/auth/oidc/callback#frag",
+      "https://kui.example.com/api/v1/auth/oidc/callback#",
+      "http://localhost:8080/callback#frag"
+    ).foreach { badRedirect =>
+      List(UrlPolicy.Strict, UrlPolicy.Dev).foreach { policy =>
+        loadWith(oidcYaml("https://accounts.example.com", badRedirect), policy) match {
+          case Left(errors) =>
+            assertEquals(
+              errors.problems.toList.map(_.key),
+              List("kui.auth.oidc.redirectUri"),
+              clue = badRedirect
+            )
+          case Right(_) => fail(s"$policy should refuse redirectUri with fragment: $badRedirect")
+        }
+      }
+    }
+
+    assert(
+      loadWith(
+        oidcYaml("https://accounts.example.com", "https://kui.example.com/callback?tenant=acme"),
+        UrlPolicy.Strict
+      ).isRight
+    )
+  }
+
   // -----------------------------------------------------------------------------------------------
   // kui.rbac
   // -----------------------------------------------------------------------------------------------

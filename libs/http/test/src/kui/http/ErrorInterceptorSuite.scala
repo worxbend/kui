@@ -3,6 +3,7 @@ package kui.http
 import java.time.Instant
 
 import cats.effect.IO
+import cats.syntax.all.*
 import io.circe.parser.decode
 import io.circe.syntax.*
 import io.circe.{Codec as CirceCodec, HCursor, Json}
@@ -23,6 +24,7 @@ import kui.contracts.KernelSchemas.given
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, CorrelationId}
 import kui.observability.{ContextKeys, Correlation}
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** That every way a request can fail produces the same body, with the right code, and that nothing escapes in
   * it that should not.
@@ -1050,6 +1052,58 @@ final class ErrorInterceptorSuite extends CatsEffectSuite {
     assertEquals(ErrorInterceptor.fieldOf(singleLeafInputMapped), Some("cursor"))
     assertEquals(ErrorInterceptor.fieldOf(singleLeafIoMapped), Some("X-Correlation"))
     assertEquals(ErrorInterceptor.fieldOf(multiLeafInputMapped), None)
+  }
+
+  test("ErrorInterceptor still emits typed ErrorEnvelope responses when logging fails or throws") {
+    val raisingLogger = new FailingStructuredLogger[IO](new IllegalStateException("appender failed"))
+    val throwingLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("appender threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    List(raisingLogger, throwingLogger).traverse_ { badLogger =>
+      TestServer
+        .resource(endpoints, interceptors = _ => ErrorInterceptor.interceptors[IO](badLogger))
+        .use { server =>
+          for {
+            notFoundResp <- server.get("/does-not-exist", Map(Correlation.HeaderName -> "corr-404"))
+            badQueryResp <- server.get("/echo/prod-eu?limit=abc", Map(Correlation.HeaderName -> "corr-400"))
+            boomResp <- server.get("/boom", Map(Correlation.HeaderName -> "corr-500"))
+          } yield {
+            assertEquals(notFoundResp.code.code, 404)
+            assertEquals(envelopeOf(notFoundResp.body).code, "KUI-ROUTE-NOT-FOUND")
+            assertEquals(notFoundResp.header(Correlation.HeaderName), Some("corr-404"))
+
+            assertEquals(badQueryResp.code.code, 400)
+            assertEquals(envelopeOf(badQueryResp.body).code, "KUI-VALIDATION")
+            assertEquals(badQueryResp.header(Correlation.HeaderName), Some("corr-400"))
+
+            assertEquals(boomResp.code.code, 500)
+            assertEquals(envelopeOf(boomResp.body).code, "KUI-INTERNAL")
+            assertEquals(envelopeOf(boomResp.body).message, ErrorInterceptor.InternalMessage)
+            assertEquals(boomResp.header(Correlation.HeaderName), Some("corr-500"))
+          }
+        }
+    }
   }
 }
 

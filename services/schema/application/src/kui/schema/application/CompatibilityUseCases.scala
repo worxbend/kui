@@ -149,15 +149,14 @@ object SetCompatibilityUseCase {
           cluster: ClusterId,
           level: CompatibilityLevel
       ): F[Either[KuiError, CompatibilityLevel]] =
-        guarded(principal, cluster, MutationKind.SetGlobalCompatibility, "global", level) { port =>
-          for {
-            before <- port.globalCompatibility
-            outcome <- port.setGlobalCompatibility(level)
-          } yield SchemaMutationGuard.Dispatched(
-            before.toOption.map(_.wire).orElse(Some(UnknownBefore)),
-            outcome.map(_ => level)
-          )
-        }
+        guarded(
+          principal,
+          cluster,
+          MutationKind.SetGlobalCompatibility,
+          "global",
+          level,
+          prepare = port => port.globalCompatibility.map(_.toOption.map(_.wire).orElse(Some(UnknownBefore)))
+        )(port => port.setGlobalCompatibility(level).map(_.map(_ => level)))
 
       def setForSubject(
           principal: Principal,
@@ -165,22 +164,28 @@ object SetCompatibilityUseCase {
           subject: Subject,
           level: CompatibilityLevel
       ): F[Either[KuiError, SubjectCompatibility]] =
-        guarded(principal, cluster, MutationKind.SetSubjectCompatibility, subject.value, level) { port =>
-          for {
-            before <- port.subjectCompatibility(subject)
-            outcome <- port.setSubjectCompatibility(subject, level)
-          } yield SchemaMutationGuard.Dispatched(
-            // A subject that had no level of its own says so, rather than reporting the global level it
-            // was following as though the operator had replaced a setting that was never there.
-            before.toOption
-              .map(_.fold("inherited from the global level")(_.wire))
-              .orElse(Some(UnknownBefore)),
-            // The answer is `own`, always: a subject that has just been given a level has one, whatever
-            // it inherited a moment ago. That is the fact the screen must show, because the operator has
-            // changed which setting governs this subject as well as what it says.
-            outcome.map(_ => SubjectCompatibility.own(level))
-          )
-        }
+        guarded(
+          principal,
+          cluster,
+          MutationKind.SetSubjectCompatibility,
+          subject.value,
+          level,
+          // A subject that had no level of its own says so, rather than reporting the global level it
+          // was following as though the operator had replaced a setting that was never there.
+          prepare = port =>
+            port
+              .subjectCompatibility(subject)
+              .map(
+                _.toOption
+                  .map(_.fold("inherited from the global level")(_.wire))
+                  .orElse(Some(UnknownBefore))
+              )
+        )(port =>
+          // The answer is `own`, always: a subject that has just been given a level has one, whatever
+          // it inherited a moment ago. That is the fact the screen must show, because the operator has
+          // changed which setting governs this subject as well as what it says.
+          port.setSubjectCompatibility(subject, level).map(_.map(_ => SubjectCompatibility.own(level)))
+        )
 
       /** Delegates read-only refusal, strict post-dispatch cancellation scoping, and audit writing to
         * [[SchemaMutationGuard]].
@@ -190,21 +195,25 @@ object SetCompatibilityUseCase {
           cluster: ClusterId,
           kind: MutationKind,
           resource: String,
-          level: CompatibilityLevel
+          level: CompatibilityLevel,
+          prepare: SchemaRegistryPort[F] => F[Option[String]]
       )(
-          run: SchemaRegistryPort[F] => F[SchemaMutationGuard.Dispatched[A]]
+          dispatch: SchemaRegistryPort[F] => F[Either[KuiError, A]]
       ): F[Either[KuiError, A]] = {
         val after = Some(level.wire)
         guard.guard[A](
-          principal = principal,
-          cluster = cluster,
-          kind = kind,
-          resource = resource,
-          defaultAfter = after,
-          afterOnSuccess = _ => after,
-          errorReason = SchemaMutationGuard.ErrorReasonFormat.CodeAndMessage,
-          cancelReason = "the operation was cancelled after the request was sent"
-        )(run)
+          SchemaMutationGuard.Spec[F, A](
+            principal = principal,
+            cluster = cluster,
+            kind = kind,
+            resource = resource,
+            defaultAfter = after,
+            afterOnSuccess = _ => after,
+            errorReason = SchemaMutationGuard.ErrorReasonFormat.CodeAndMessage,
+            cancelReason = "the operation was cancelled after the request was sent",
+            prepare = Some(prepare)
+          )
+        )(dispatch)
       }
     }
   }

@@ -262,4 +262,64 @@ final class TrackMatchingSuite extends FunSuite {
     assert(!viaCharAt)
     assert(!viaSubSeq)
   }
+
+  test("DeadlineGuardedInput breaks immediately when the current thread is interrupted") {
+    val generousDeadline = System.nanoTime() + java.time.Duration.ofSeconds(10).toNanos
+    val outcome = new java.util.concurrent.atomic.AtomicReference[Option[(Boolean, Boolean)]](None)
+    val worker = new Thread(() => {
+      Thread.currentThread().interrupt()
+      val viaCharAt = scala.util.boundary[Boolean] {
+        val input = new PreparedMatch.DeadlineGuardedInput(
+          "abcdef",
+          0,
+          6,
+          summon[scala.util.boundary.Label[Boolean]],
+          generousDeadline
+        )
+        val _ = input.charAt(0)
+        true
+      }
+      val viaSubSeq = scala.util.boundary[Boolean] {
+        val input = new PreparedMatch.DeadlineGuardedInput(
+          "abcdef",
+          0,
+          6,
+          summon[scala.util.boundary.Label[Boolean]],
+          generousDeadline
+        )
+        val _ = input.subSequence(1, 3)
+        true
+      }
+      outcome.set(Some((viaCharAt, viaSubSeq)))
+    })
+    worker.start()
+    worker.join(2000L)
+    assert(!worker.isAlive, "worker thread did not finish")
+    assertEquals(outcome.get(), Some((false, false)))
+  }
+
+  test("interrupting a thread mid-backtracking aborts regex evaluation promptly") {
+    val evil = carries.copy(value = decoded("a" * 40 + "!"), valueSize = 41)
+    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "(a+)+$"))
+    val entered = new java.util.concurrent.CountDownLatch(1)
+    val result = new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
+    val elapsedMs = new java.util.concurrent.atomic.AtomicLong(-1L)
+
+    val worker = new Thread(() => {
+      val started = System.nanoTime()
+      entered.countDown()
+      val matched = prepared.matchesWithin(evil, java.time.Duration.ofSeconds(10).toNanos)
+      elapsedMs.set((System.nanoTime() - started) / 1_000_000L)
+      result.set(Some(matched))
+    })
+    worker.start()
+    assert(entered.await(2L, java.util.concurrent.TimeUnit.SECONDS), "worker did not start")
+    Thread.sleep(15L)
+    worker.interrupt()
+    worker.join(2000L)
+
+    assert(!worker.isAlive, "interrupted regex backtracking thread stayed alive")
+    assertEquals(result.get(), Some(false))
+    assert(elapsedMs.get() < 2000L, s"interrupted regex took too long: ${elapsedMs.get()}ms")
+  }
 }

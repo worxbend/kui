@@ -109,14 +109,19 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       begins: Either[KuiError, BatchResult[TopicPartition, Offset]],
       offline: Set[TopicPartition],
       times: Option[BatchResult[TopicPartition, Option[Offset]]],
-      metadataFailure: Option[KuiError]
+      metadataFailure: Option[KuiError],
+      val askedTimestamps: Ref[IO, List[Map[TopicPartition, Long]]]
   ) extends OffsetLookup[IO] {
     def endOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) = IO.pure(ends)
     def beginningOffsets(conn: ClusterConnection, partitions: Set[TopicPartition]) = IO.pure(begins)
     def offsetsForTimes(conn: ClusterConnection, timestamps: Map[TopicPartition, Long]) =
-      IO.pure(
-        Right(times.getOrElse(BatchResult.complete(timestamps.map((p, _) => p -> Option(Offset.unsafe(7L))))))
-      )
+      askedTimestamps
+        .update(_ :+ timestamps)
+        .as(
+          Right(
+            times.getOrElse(BatchResult.complete(timestamps.map((p, _) => p -> Option(Offset.unsafe(7L)))))
+          )
+        )
     def leaderless(conn: ClusterConnection, partitions: Set[TopicPartition]) =
       IO.pure(metadataFailure.toLeft(offline))
   }
@@ -172,13 +177,15 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       altered <- Ref.of[IO, List[(GroupId, Map[TopicPartition, Offset])]](Nil)
       deleteSkips <- Ref.of[IO, Map[GroupId, SkipReason]](Map.empty)
       stability <- Ref.of[IO, List[Boolean]](Nil)
+      askedTimestamps <- Ref.of[IO, List[Map[TopicPartition, Long]]](Nil)
       admin = new FakeAdmin(listing, describedRef, committedRef, altered, deleteSkips, stability)
       lookup = new FakeOffsets(
         ends.map(batch => BatchResult(batch.values, endsSkipped)),
         begins.map(batch => BatchResult(batch.values, beginsSkipped)),
         offline,
         times,
-        metadataFailure
+        metadataFailure,
+        askedTimestamps
       )
       logger <- loggerOverride.fold(FakeStructuredLogger[IO])(IO.pure)
     } yield (KafkaGroupAdminPort.make[IO](admin, lookup, connection, logger), admin)
@@ -801,6 +808,84 @@ final class KafkaGroupAdminPortSuite extends KuiIOSuite {
       assertEquals(
         missingGroup,
         Left(ApplicationError.NotFound("consumer group", orders.value, ErrorCode.GroupNotFound))
+      )
+    }
+  }
+
+  test(
+    "offsetWindow rejects pre-epoch and overflowing instants without throwing or calling offsetsForTimes"
+  ) {
+    val invalidInstants = List(
+      Instant.ofEpochMilli(-1L),
+      Instant.ofEpochMilli(-2L),
+      Instant.ofEpochMilli(-3L),
+      Instant.MIN,
+      Instant.MAX,
+      Instant.ofEpochMilli(Long.MaxValue).plusMillis(1L)
+    )
+    val validInstants = List(
+      Instant.EPOCH -> 0L,
+      Instant.ofEpochMilli(Long.MaxValue) -> Long.MaxValue
+    )
+
+    for {
+      askedTimestamps <- Ref.of[IO, List[Map[TopicPartition, Long]]](Nil)
+      listing <- Ref.of[IO, Either[KuiError, GroupListingResult]](
+        Right(
+          GroupListingResult.complete(
+            List(GroupListing(orders, isSimple = false, GroupState.Stable, GroupProtocol.Classic))
+          )
+        )
+      )
+      describedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, GroupDescription]]](
+        Right(BatchResult.complete(Map(orders -> description(List(member(Set(0)))))))
+      )
+      committedRef <- Ref.of[IO, Either[KuiError, BatchResult[GroupId, List[CommittedOffset]]]](
+        Right(BatchResult.complete(Map(orders -> Nil)))
+      )
+      altered <- Ref.of[IO, List[(GroupId, Map[TopicPartition, Offset])]](Nil)
+      deleteSkips <- Ref.of[IO, Map[GroupId, SkipReason]](Map.empty)
+      stability <- Ref.of[IO, List[Boolean]](Nil)
+      admin = new FakeAdmin(listing, describedRef, committedRef, altered, deleteSkips, stability)
+      lookup = new FakeOffsets(
+        Right(BatchResult.complete(Map(partition(0) -> Offset.unsafe(100L)))),
+        Right(BatchResult.complete(Map(partition(0) -> Offset.unsafe(10L)))),
+        Set.empty,
+        None,
+        None,
+        askedTimestamps
+      )
+      logger <- FakeStructuredLogger[IO]
+      port = KafkaGroupAdminPort.make[IO](admin, lookup, connection, logger)
+      rejected <- invalidInstants.foldLeft(IO.pure(List.empty[(Instant, Either[KuiError, OffsetWindow])])) {
+        (acc, instant) =>
+          acc.flatMap(list =>
+            port
+              .offsetWindow(orders, ResetScope(topic, Set(partition(0))), Some(instant))
+              .map(res => list :+ (instant -> res))
+          )
+      }
+      askedAfterRejects <- askedTimestamps.get
+      accepted <- validInstants.foldLeft(IO.pure(List.empty[(Long, Either[KuiError, OffsetWindow])])) {
+        case (acc, (instant, expectedMs)) =>
+          acc.flatMap(list =>
+            port
+              .offsetWindow(orders, ResetScope(topic, Set(partition(0))), Some(instant))
+              .map(res => list :+ (expectedMs -> res))
+          )
+      }
+      askedAfterAccepts <- askedTimestamps.get
+    } yield {
+      rejected.foreach { (instant, result) =>
+        assertEquals(result.left.toOption.map(_.code), Some(ErrorCode.Validation), clue = instant.toString)
+      }
+      assertEquals(askedAfterRejects, Nil, "offsetsForTimes must not be invoked for invalid timestamps")
+      accepted.foreach { (expectedMs, result) =>
+        assert(result.isRight, s"expected valid timestamp $expectedMs to succeed, got $result")
+      }
+      assertEquals(
+        askedAfterAccepts,
+        List(Map(partition(0) -> 0L), Map(partition(0) -> Long.MaxValue))
       )
     }
   }

@@ -239,154 +239,180 @@ object PrometheusExposition {
     )
   }
 
+  final private case class RawFiniteLine(
+      name: String,
+      rawLabels: Option[String],
+      value: Double
+  )
+
+  final private case class ParsedMetricLine(
+      nameLower: String,
+      labels: Map[String, String],
+      attrLabelLower: Option[String],
+      value: Double
+  ) {
+    def isRate: Boolean = nameLower.endsWith(RateSuffix)
+
+    /** Whether this line is the named attribute, under either naming scheme.
+      *
+      * The attribute is anchored at a `_` in the metric name, so `replicationbytesinpersec` — which is a
+      * different number, and a much smaller one — cannot be read as `bytesinpersec`, and
+      * `brokerrequesthandleravgidlepercent` cannot be read as `requesthandleravgidlepercent`.
+      */
+    def hasAttribute(attributeToken: String, attribute: String): Boolean =
+      nameLower.contains(attributeToken) || attrLabelLower.contains(attribute)
+  }
+
+  private def parseFiniteLine(line: String): Option[RawFiniteLine] =
+    line match {
+      case Line(name, rawLabels, rawValue) =>
+        // `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute
+        // that has not been populated since the broker started reads as `NaN`, and a counter an exporter
+        // could not read reads as `+Inf`. Charting either is the fabricated figure this product exists not
+        // to draw.
+        rawValue.toDoubleOption
+          .filter(value => !value.isNaN && !value.isInfinite)
+          .map(value => RawFiniteLine(name, Option(rawLabels).filter(_.nonEmpty), value))
+      case _ => None
+    }
+
+  private def isCandidateMetric(nameLower: String): Boolean = {
+    val isRate = nameLower.endsWith(RateSuffix)
+    (isRate && (nameLower.contains(BrokerTopicMetrics) || nameLower.contains(RequestHandlerPool))) ||
+    (nameLower.endsWith(P99Suffix) && nameLower.contains(RequestMetrics)) ||
+    nameLower.contains(SocketServer) ||
+    nameLower.contains(DelayedOperationPurgatory)
+  }
+
   private def accumulateLine(acc: BrokerAccumulator, rawLine: String): BrokerAccumulator = {
     val line = rawLine.trim
     if line.isEmpty || line.startsWith("#") then acc
     else
-      line match {
-        case Line(name, rawLabels, rawValue) =>
-          // `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute
-          // that has not been populated since the broker started reads as `NaN`, and a counter an exporter
-          // could not read reads as `+Inf`. Charting either is the fabricated figure this product exists not
-          // to draw.
-          rawValue.toDoubleOption match {
-            case Some(value) if !value.isNaN && !value.isInfinite =>
-              val counted = acc.copy(sampleCount = acc.sampleCount + 1)
-              val nameLower = name.toLowerCase(Locale.ROOT)
-              val isRate = nameLower.endsWith(RateSuffix)
-              val maybeBrokerTopic = isRate && nameLower.contains(BrokerTopicMetrics)
-              val maybeRequest = nameLower.endsWith(P99Suffix) && nameLower.contains(RequestMetrics)
-              val maybeHandlerPool = isRate && nameLower.contains(RequestHandlerPool)
-              val maybeSocketServer = nameLower.contains(SocketServer)
-              val maybePurgatory = nameLower.contains(DelayedOperationPurgatory)
-
-              if !maybeBrokerTopic && !maybeRequest && !maybeHandlerPool && !maybeSocketServer &&
-                !maybePurgatory
-              then counted
-              else {
-                val labels = Option(rawLabels).fold(Map.empty[String, String])(raw =>
-                  if raw.isEmpty then Map.empty else labelsOf(raw)
-                )
-                val attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT))
-                accumulateCandidate(
-                  counted,
-                  nameLower,
-                  labels,
-                  attrLabelLower,
-                  value,
-                  maybeBrokerTopic,
-                  maybeRequest,
-                  maybeHandlerPool,
-                  maybeSocketServer,
-                  maybePurgatory
-                )
-              }
-            case _ => acc
+      parseFiniteLine(line) match {
+        case None => acc
+        case Some(raw) =>
+          val counted = acc.copy(sampleCount = acc.sampleCount + 1)
+          val nameLower = raw.name.toLowerCase(Locale.ROOT)
+          if !isCandidateMetric(nameLower) then counted
+          else {
+            val labels = raw.rawLabels.fold(Map.empty[String, String])(labelsOf)
+            val parsed = ParsedMetricLine(
+              nameLower = nameLower,
+              labels = labels,
+              attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT)),
+              value = raw.value
+            )
+            accumulateCandidate(counted, parsed)
           }
-        case _ => acc
       }
   }
 
   private def accumulateCandidate(
       acc: BrokerAccumulator,
-      nameLower: String,
-      labels: Map[String, String],
-      attrLabelLower: Option[String],
-      value: Double,
-      maybeBrokerTopic: Boolean,
-      maybeRequest: Boolean,
-      maybeHandlerPool: Boolean,
-      maybeSocketServer: Boolean,
-      maybePurgatory: Boolean
+      line: ParsedMetricLine
   ): BrokerAccumulator = {
-    val afterBrokerTopic =
-      if !maybeBrokerTopic then acc
-      else {
-        val afterBytesIn =
-          if matchesAttribute(nameLower, BytesInToken, BytesIn, attrLabelLower) then {
-            val nextBytesIn =
-              if acc.bytesInPerSecond.isEmpty && hasNoDimensions(labels) then Some(value)
-              else acc.bytesInPerSecond
-            val nextTopics =
-              singleDimensionValue(labels, TopicLabel).fold(acc.topicBytesInReversed)(topic =>
-                TopicProducer(topic, value) :: acc.topicBytesInReversed
-              )
-            acc.copy(
-              bytesInPerSecond = nextBytesIn,
-              hasBytesInFamily = true,
-              topicBytesInReversed = nextTopics
-            )
-          } else acc
-
-        val afterBytesOut =
-          if afterBytesIn.bytesOutPerSecond.isEmpty &&
-            matchesAttribute(nameLower, BytesOutToken, BytesOut, attrLabelLower) &&
-            hasNoDimensions(labels)
-          then afterBytesIn.copy(bytesOutPerSecond = Some(value))
-          else afterBytesIn
-
-        if afterBytesOut.recordsPerSecond.isEmpty &&
-          matchesAttribute(nameLower, MessagesInToken, MessagesIn, attrLabelLower) &&
-          hasNoDimensions(labels)
-        then afterBytesOut.copy(recordsPerSecond = Some(value))
-        else afterBytesOut
-      }
-
-    val afterRequest =
-      if !maybeRequest ||
-        (afterBrokerTopic.produceP99Millis.isDefined && afterBrokerTopic.fetchP99Millis.isDefined) ||
-        !matchesAttribute(nameLower, TotalTimeMsToken, TotalTimeMs, attrLabelLower)
-      then afterBrokerTopic
-      else
-        singleDimensionValue(labels, RequestLabel).map(_.toLowerCase(Locale.ROOT)) match {
-          case Some(ProduceRequest) if afterBrokerTopic.produceP99Millis.isEmpty =>
-            afterBrokerTopic.copy(produceP99Millis = Some(value))
-          case Some(FetchRequest) if afterBrokerTopic.fetchP99Millis.isEmpty =>
-            afterBrokerTopic.copy(fetchP99Millis = Some(value))
-          case _ => afterBrokerTopic
-        }
-
-    val afterHandlerPool =
-      if !maybeHandlerPool ||
-        afterRequest.requestHandlerIdleRatio.isDefined ||
-        !matchesAttribute(nameLower, RequestHandlerIdleToken, RequestHandlerIdle, attrLabelLower) ||
-        !hasNoDimensions(labels)
-      then afterRequest
-      else afterRequest.copy(requestHandlerIdleRatio = Some(value))
-
-    val afterSocketServer =
-      if !maybeSocketServer ||
-        afterHandlerPool.networkProcessorIdleRatio.isDefined ||
-        !matchesAttribute(nameLower, NetworkProcessorIdleToken, NetworkProcessorIdle, attrLabelLower) ||
-        !hasNoDimensions(labels)
-      then afterHandlerPool
-      else afterHandlerPool.copy(networkProcessorIdleRatio = Some(value))
-
-    if !maybePurgatory ||
-      !matchesAttribute(nameLower, PurgatorySizeToken, PurgatorySize, attrLabelLower)
-    then afterSocketServer
-    else
-      singleDimensionValue(labels, DelayedOperationLabel).fold(afterSocketServer)(operation =>
-        afterSocketServer.copy(
-          purgatoryReversed =
-            PurgatoryQueue(operation, Math.round(value)) :: afterSocketServer.purgatoryReversed
-        )
-      )
+    val afterBrokerTopic = accumulateBrokerTopic(acc, line)
+    val afterRequest = accumulateRequestLatency(afterBrokerTopic, line)
+    val afterHandlerPool = accumulateHandlerPool(afterRequest, line)
+    val afterSocketServer = accumulateSocketServer(afterHandlerPool, line)
+    accumulatePurgatory(afterSocketServer, line)
   }
 
-  /** Whether this line is the named attribute, under either naming scheme.
-    *
-    * The attribute is anchored at a `_` in the metric name, so `replicationbytesinpersec` — which is a
-    * different number, and a much smaller one — cannot be read as `bytesinpersec`, and
-    * `brokerrequesthandleravgidlepercent` cannot be read as `requesthandleravgidlepercent`.
-    */
-  private def matchesAttribute(
-      nameLower: String,
-      attributeToken: String,
-      attribute: String,
-      attrLabelLower: Option[String]
-  ): Boolean =
-    nameLower.contains(attributeToken) || attrLabelLower.contains(attribute)
+  private def accumulateBrokerTopic(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.isRate || !line.nameLower.contains(BrokerTopicMetrics) then acc
+    else {
+      val afterBytesIn = accumulateBytesIn(acc, line)
+      val afterBytesOut =
+        if afterBytesIn.bytesOutPerSecond.isEmpty &&
+          line.hasAttribute(BytesOutToken, BytesOut) &&
+          hasNoDimensions(line.labels)
+        then afterBytesIn.copy(bytesOutPerSecond = Some(line.value))
+        else afterBytesIn
+
+      if afterBytesOut.recordsPerSecond.isEmpty &&
+        line.hasAttribute(MessagesInToken, MessagesIn) &&
+        hasNoDimensions(line.labels)
+      then afterBytesOut.copy(recordsPerSecond = Some(line.value))
+      else afterBytesOut
+    }
+
+  private def accumulateBytesIn(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.hasAttribute(BytesInToken, BytesIn) then acc
+    else {
+      val nextBytesIn =
+        if acc.bytesInPerSecond.isEmpty && hasNoDimensions(line.labels) then Some(line.value)
+        else acc.bytesInPerSecond
+      val nextTopics =
+        singleDimensionValue(line.labels, TopicLabel).fold(acc.topicBytesInReversed)(topic =>
+          TopicProducer(topic, line.value) :: acc.topicBytesInReversed
+        )
+      acc.copy(
+        bytesInPerSecond = nextBytesIn,
+        hasBytesInFamily = true,
+        topicBytesInReversed = nextTopics
+      )
+    }
+
+  private def accumulateRequestLatency(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.nameLower.endsWith(P99Suffix) ||
+      !line.nameLower.contains(RequestMetrics) ||
+      (acc.produceP99Millis.isDefined && acc.fetchP99Millis.isDefined) ||
+      !line.hasAttribute(TotalTimeMsToken, TotalTimeMs)
+    then acc
+    else
+      singleDimensionValue(line.labels, RequestLabel).map(_.toLowerCase(Locale.ROOT)) match {
+        case Some(ProduceRequest) if acc.produceP99Millis.isEmpty =>
+          acc.copy(produceP99Millis = Some(line.value))
+        case Some(FetchRequest) if acc.fetchP99Millis.isEmpty =>
+          acc.copy(fetchP99Millis = Some(line.value))
+        case _ => acc
+      }
+
+  private def accumulateHandlerPool(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.isRate ||
+      !line.nameLower.contains(RequestHandlerPool) ||
+      acc.requestHandlerIdleRatio.isDefined ||
+      !line.hasAttribute(RequestHandlerIdleToken, RequestHandlerIdle) ||
+      !hasNoDimensions(line.labels)
+    then acc
+    else acc.copy(requestHandlerIdleRatio = Some(line.value))
+
+  private def accumulateSocketServer(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.nameLower.contains(SocketServer) ||
+      acc.networkProcessorIdleRatio.isDefined ||
+      !line.hasAttribute(NetworkProcessorIdleToken, NetworkProcessorIdle) ||
+      !hasNoDimensions(line.labels)
+    then acc
+    else acc.copy(networkProcessorIdleRatio = Some(line.value))
+
+  private def accumulatePurgatory(
+      acc: BrokerAccumulator,
+      line: ParsedMetricLine
+  ): BrokerAccumulator =
+    if !line.nameLower.contains(DelayedOperationPurgatory) ||
+      !line.hasAttribute(PurgatorySizeToken, PurgatorySize)
+    then acc
+    else
+      singleDimensionValue(line.labels, DelayedOperationLabel).fold(acc)(operation =>
+        acc.copy(
+          purgatoryReversed = PurgatoryQueue(operation, Math.round(line.value)) :: acc.purgatoryReversed
+        )
+      )
 
   /** One label's value, whatever case the exporter spelled the key in.
     *
@@ -421,17 +447,13 @@ object PrometheusExposition {
   }
 
   private def sampleOf(line: String): Option[PrometheusSample] =
-    line match {
-      case Line(name, labels, raw) =>
-        // `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute
-        // that has not been populated since the broker started reads as `NaN`, and a counter an exporter
-        // could not read reads as `+Inf`. Charting either is the fabricated figure this product exists not
-        // to draw.
-        raw.toDoubleOption
-          .filter(value => !value.isNaN && !value.isInfinite)
-          .map(value => PrometheusSample(name, labelsOf(Option(labels).getOrElse("")), value))
-      case _ => None
-    }
+    parseFiniteLine(line).map(parsed =>
+      PrometheusSample(
+        parsed.name,
+        parsed.rawLabels.fold(Map.empty[String, String])(labelsOf),
+        parsed.value
+      )
+    )
 
   /** The label set between a sample's braces: `a="1",b="2",` read left to right in one pass.
     *

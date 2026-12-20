@@ -517,6 +517,176 @@ final class ProtobufPayloadSuite extends KuiSuite {
     assert(deepPayload.isLeft, deepPayload)
   }
 
+  test("split singular embedded messages merge per Protobuf MergeFrom wire spec") {
+    val mergeSchema = ProtoSchema
+      .parse("""syntax = "proto3";
+        |package shop.merge;
+        |
+        |message Envelope {
+        |  Address shipping = 1;
+        |  repeated Address stops = 2;
+        |
+        |  message Address {
+        |    string city = 1;
+        |    string postcode = 2;
+        |    repeated string lines = 3;
+        |    repeated int32 codes = 4;
+        |    map<string, string> meta = 5;
+        |    Geo geo = 6;
+        |
+        |    message Geo {
+        |      string lat = 1;
+        |      string lon = 2;
+        |      repeated string sources = 3;
+        |    }
+        |  }
+        |}
+        |""".stripMargin)
+      .fold(fail(_), identity)
+
+    val chunk1 = Encoder()
+      .string(1, "Kraków")
+      .string(2, "30-001")
+      .string(3, "Line 1")
+      .varintsPacked(4, List(10L, 20L))
+      .message(5, Encoder().string(1, "zone").string(2, "eu").result())
+      .message(5, Encoder().string(1, "tier").string(2, "silver").result())
+      .message(6, Encoder().string(1, "50.0647").string(3, "gps").result())
+      .result()
+
+    val chunk2 = Encoder()
+      .string(2, "30-002")
+      .string(3, "Line 2")
+      .varint(4, 30L)
+      .message(5, Encoder().string(1, "tier").string(2, "gold").result())
+      .message(5, Encoder().string(1, "carrier").string(2, "dhl").result())
+      .message(6, Encoder().string(2, "19.9450").string(3, "cell").result())
+      .result()
+
+    // Third empty chunk must not erase fields merged from earlier chunks.
+    val chunk3 = Array.emptyByteArray
+
+    val stop1 = Encoder().string(1, "Warsaw").result()
+    val stop2 = Encoder().string(2, "00-001").result()
+
+    val body = framed(
+      Nil,
+      Encoder()
+        .message(1, chunk1)
+        .message(2, stop1)
+        .message(1, chunk2)
+        .message(2, stop2)
+        .message(1, chunk3)
+        .result()
+    )
+
+    val json = ProtobufPayload
+      .decode(mergeSchema, body)
+      .flatMap(text => parser.parse(text).left.map(_.getMessage))
+      .fold(fail(_), identity)
+
+    val shipping = json.hcursor.downField("shipping")
+    assertEquals(shipping.get[String]("city"), Right("Kraków"))
+    assertEquals(shipping.get[String]("postcode"), Right("30-002"))
+    assertEquals(shipping.get[List[String]]("lines"), Right(List("Line 1", "Line 2")))
+    assertEquals(shipping.get[List[Int]]("codes"), Right(List(10, 20, 30)))
+    assertEquals(shipping.downField("meta").get[String]("zone"), Right("eu"))
+    assertEquals(shipping.downField("meta").get[String]("tier"), Right("gold"))
+    assertEquals(shipping.downField("meta").get[String]("carrier"), Right("dhl"))
+    assertEquals(shipping.downField("geo").get[String]("lat"), Right("50.0647"))
+    assertEquals(shipping.downField("geo").get[String]("lon"), Right("19.9450"))
+    assertEquals(shipping.downField("geo").get[List[String]]("sources"), Right(List("gps", "cell")))
+
+    // Repeated embedded messages remain distinct array elements and are NOT merged.
+    val stops = json.hcursor.downField("stops").values.map(_.toList).getOrElse(Nil)
+    assertEquals(stops.size, 2)
+    assertEquals(stops(0).hcursor.get[String]("city"), Right("Warsaw"))
+    assertEquals(stops(0).hcursor.get[String]("postcode").toOption, None)
+    assertEquals(stops(1).hcursor.get[String]("city").toOption, None)
+    assertEquals(stops(1).hcursor.get[String]("postcode"), Right("00-001"))
+  }
+
+  test("decodeBounded enforces exact element-count and decoded JSON UTF-8 byte limits") {
+    assertEquals(ProtobufPayload.MaxDecodedJsonBytes, 16 * 1024 * 1024)
+    assertEquals(ProtobufPayload.MaxDecodedElements, 1_000_000L)
+
+    // Packed repeated field: 5 elements pass at limit=5, fail at limit=4.
+    val packedBody = framed(Nil, Encoder().varintsPacked(9, List(1L, 2L, 3L, 4L, 5L)).result())
+    val expectedPacked = ProtobufPayload.decode(file, packedBody).fold(fail(_), identity)
+    assertEquals(
+      ProtobufPayload.decodeBounded(file, packedBody, maxDecodedBytes = 4096, maxDecodedElements = 5L),
+      Right(expectedPacked)
+    )
+    assert(
+      ProtobufPayload
+        .decodeBounded(file, packedBody, maxDecodedBytes = 4096, maxDecodedElements = 4L)
+        .left
+        .exists(_.contains("decoding limit"))
+    )
+
+    // Empty packed runs still charge 1 element per occurrence so repeated empty tags cannot bypass the cap.
+    val emptyPackedBody = framed(
+      Nil,
+      Encoder()
+        .bytes(9, Array.emptyByteArray)
+        .bytes(9, Array.emptyByteArray)
+        .bytes(9, Array.emptyByteArray)
+        .result()
+    )
+    assert(
+      ProtobufPayload
+        .decodeBounded(file, emptyPackedBody, maxDecodedBytes = 4096, maxDecodedElements = 3L)
+        .isRight
+    )
+    assert(
+      ProtobufPayload
+        .decodeBounded(file, emptyPackedBody, maxDecodedBytes = 4096, maxDecodedElements = 2L)
+        .left
+        .exists(_.contains("decoding limit"))
+    )
+
+    // Exact UTF-8 output byte boundary including 2-byte ('ó') and 4-byte surrogate-pair ('🚀') characters.
+    val utf8Body = framed(Nil, Encoder().string(1, "Kraków 🚀").result())
+    val expectedUtf8 = ProtobufPayload.decode(file, utf8Body).fold(fail(_), identity)
+    val exactUtf8Bytes = expectedUtf8.getBytes(StandardCharsets.UTF_8).length
+    assertEquals(
+      ProtobufPayload
+        .decodeBounded(file, utf8Body, maxDecodedBytes = exactUtf8Bytes, maxDecodedElements = 10L),
+      Right(expectedUtf8)
+    )
+    assert(
+      ProtobufPayload
+        .decodeBounded(file, utf8Body, maxDecodedBytes = exactUtf8Bytes - 1, maxDecodedElements = 10L)
+        .left
+        .exists(_.contains("output limit"))
+    )
+
+    // Heap-amplification guard: deeply nested repeated messages whose .spaces2 indentation expands far
+    // beyond the raw wire size fail cleanly once the output byte limit is crossed.
+    val recursive = ProtoSchema
+      .parse("""syntax = "proto3"; message Node { repeated Node children = 1; }""")
+      .fold(fail(_), identity)
+
+    val leaf = Encoder().message(1, Array.emptyByteArray).result()
+    val wideLeaf = (1 to 100).foldLeft(Encoder())((enc, _) => enc.message(1, Array.emptyByteArray)).result()
+    val deeplyNested = (1 to 40).foldLeft(wideLeaf)((inner, _) => Encoder().message(1, inner).result())
+    val amplifiedBody = framed(Nil, deeplyNested)
+    assert(amplifiedBody.length < 1024, s"expected compact input, got ${amplifiedBody.length} bytes")
+    val amplifiedFull = ProtobufPayload.decode(recursive, amplifiedBody).fold(fail(_), identity)
+    val amplifiedBytes = amplifiedFull.getBytes(StandardCharsets.UTF_8).length
+    assert(
+      amplifiedBytes > amplifiedBody.length * 10,
+      s"expected >10x amplification, got $amplifiedBytes bytes from ${amplifiedBody.length} bytes"
+    )
+    assert(
+      ProtobufPayload
+        .decodeBounded(recursive, amplifiedBody, maxDecodedBytes = 2048, maxDecodedElements = 10_000L)
+        .left
+        .exists(_.contains("output limit"))
+    )
+    assert(ProtobufPayload.decode(recursive, framed(Nil, leaf)).isRight)
+  }
+
   test("corrupt 64-bit varint field tags above 2^29 - 1 return Left instead of truncating to Int") {
     def rawTagVarint(fieldNumber: Long, value: Long): Array[Byte] = {
       val out = new ByteArrayOutputStream()

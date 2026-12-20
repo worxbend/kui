@@ -12,6 +12,7 @@ import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
 import munit.CatsEffectSuite
+import org.typelevel.otel4s.metrics.KuiTestFailingMeter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.capabilities.Effect
 import sttp.client4.impl.cats.implicits.*
@@ -428,6 +429,76 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
           counts,
           Map((serviceName, upstream, UpstreamOutcome.Success.wire) -> methods.size.toLong)
         )
+      }
+    }
+  }
+
+  test(
+    "measureAttempts and wrap preserve HTTP responses, upstream errors, and span attributes when histogram recording fails or throws"
+  ) {
+    val failingProviders: List[org.typelevel.otel4s.metrics.MeterProvider[IO]] = List(
+      KuiTestFailingMeter.provider(IO.raiseError(new IllegalStateException("histogram raised"))),
+      KuiTestFailingMeter.provider(throw new IllegalStateException("histogram threw synchronously"))
+    )
+
+    failingProviders.traverse_ { failingMeters =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        val telemetry = Telemetry.fromProviders(testkit.tracerProvider, failingMeters)
+        val okDelegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespond(ResponseStub.adjust("ok-body", StatusCode.Ok))
+        val errDelegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenThrow(new ConnectException("upstream refused"))
+
+        for {
+          attemptOk <- UpstreamInstrumentation.measureAttempts[IO](
+            okDelegate,
+            telemetry,
+            serviceName,
+            upstream
+          )
+          attemptErr <- UpstreamInstrumentation.measureAttempts[IO](
+            errDelegate,
+            telemetry,
+            serviceName,
+            upstream
+          )
+          wrappedOk <- UpstreamInstrumentation.wrap[IO](okDelegate, telemetry, serviceName, upstream)
+          wrappedErr <- UpstreamInstrumentation.wrap[IO](errDelegate, telemetry, serviceName, upstream)
+
+          respAttempt <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(attemptOk)
+          failAttempt <- basicRequest.get(target).send(attemptErr).attempt
+          respWrapped <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(wrappedOk)
+          failWrapped <- basicRequest.get(target).send(wrappedErr).attempt
+          spans <- testkit.finishedSpans
+        } yield {
+          assertEquals(respAttempt.code, StatusCode.Ok)
+          assertEquals(respAttempt.body, "ok-body")
+          assert(
+            failAttempt.left.exists(
+              UpstreamInstrumentation
+                .hasCause(_)(e => e.isInstanceOf[ConnectException] && e.getMessage == "upstream refused")
+            ),
+            failAttempt.toString
+          )
+
+          assertEquals(respWrapped.code, StatusCode.Ok)
+          assertEquals(respWrapped.body, "ok-body")
+          assert(
+            failWrapped.left.exists(
+              UpstreamInstrumentation
+                .hasCause(_)(e => e.isInstanceOf[ConnectException] && e.getMessage == "upstream refused")
+            ),
+            failWrapped.toString
+          )
+
+          // Guarding duration.record independently ensures span attributes are still written.
+          assertEquals(spans.size, 2)
+          assertEquals(spans.map(_.getAttributes.get(UpstreamKey)), List(upstream, upstream))
+          assertEquals(
+            spans.map(_.getAttributes.get(OutcomeKey)),
+            List(UpstreamOutcome.Success.wire, UpstreamOutcome.Unreachable.wire)
+          )
+        }
       }
     }
   }

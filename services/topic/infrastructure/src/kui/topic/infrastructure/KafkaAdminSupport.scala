@@ -1,5 +1,7 @@
 package kui.topic.infrastructure
 
+import scala.collection.mutable
+
 import cats.effect.kernel.{Async, Outcome, Sync}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -183,7 +185,8 @@ private[infrastructure] object KafkaAdminSupport {
       }
     }
 
-  /** Runs `runBatch` over `items` chunked by `batchSize`, accumulating key-value results.
+  /** Runs `runBatch` over `items` chunked by `batchSize`, accumulating key-value results into a single
+    * per-invocation mutable `HashMap` frozen once at completion.
     *
     * Reconnect/timeout and cluster-wide permanent failures short-circuit remaining batches (returning
     * `(acc, true)`) to avoid RPC and timeout amplification; other failures (such as topic-scoped
@@ -197,17 +200,47 @@ private[infrastructure] object KafkaAdminSupport {
       onAbort: (Throwable, Int) => F[Unit],
       onBatchFailure: (Throwable, Int) => F[Unit]
   ): F[(Map[K, V], Boolean)] =
+    runBatchedInto(items, batchSize)(
+      runBatch = (batch, acc) =>
+        runBatch(batch).map { entries =>
+          entries.foreach { case (k, v) =>
+            val _ = acc.put(k, v)
+          }
+        },
+      onAbort = onAbort,
+      onBatchFailure = onBatchFailure
+    )
+
+  /** Runs `runBatch` over `items` chunked by `batchSize`, letting each batch populate `acc` directly so
+    * callers backed by Java maps do not allocate intermediate `List[(K, V)]` buffers or persistent HAMT maps
+    * per batch.
+    */
+  def runBatchedInto[F[_]: Async, I, K, V](
+      items: List[I],
+      batchSize: Int
+  )(
+      runBatch: (List[I], mutable.HashMap[K, V]) => F[Unit],
+      onAbort: (Throwable, Int) => F[Unit],
+      onBatchFailure: (Throwable, Int) => F[Unit]
+  ): F[(Map[K, V], Boolean)] =
     if items.isEmpty then (Map.empty[K, V], false).pure[F]
     else
-      (items.grouped(math.max(1, batchSize)).toList, Map.empty[K, V]).tailRecM {
-        case (Nil, acc) => Right((acc, false)).pure[F]
-        case (batch :: rest, acc) =>
-          runBatch(batch).attempt.flatMap {
-            case Right(entries) => Left((rest, acc ++ entries)).pure[F]
-            case Left(failure) if isClusterWideAbort(failure) =>
-              onAbort(KafkaFutures.unwrap(failure), rest.size + 1).as(Right((acc, true)))
-            case Left(failure) =>
-              onBatchFailure(KafkaFutures.unwrap(failure), batch.size).as(Left((rest, acc)))
+      Async[F].defer {
+        val acc = mutable.HashMap.empty[K, V]
+        acc.sizeHint(items.size)
+        items
+          .grouped(math.max(1, batchSize))
+          .toList
+          .tailRecM {
+            case Nil => Right((acc.toMap, false)).pure[F]
+            case batch :: rest =>
+              runBatch(batch, acc).attempt.flatMap {
+                case Right(()) => Left(rest).pure[F]
+                case Left(failure) if isClusterWideAbort(failure) =>
+                  onAbort(KafkaFutures.unwrap(failure), rest.size + 1).as(Right((acc.toMap, true)))
+                case Left(failure) =>
+                  onBatchFailure(KafkaFutures.unwrap(failure), batch.size).as(Left(rest))
+              }
           }
       }
 }

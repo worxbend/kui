@@ -71,6 +71,21 @@ enum MutationKind(val operation: String) {
 
   /** A schema version registered under a subject. */
   case RegisterSchema extends MutationKind("schema.subject.version.register")
+
+  /** An alert event acknowledged by an operator. */
+  case AcknowledgeAlert extends MutationKind("alerts.event.acknowledge")
+
+  /** A Kafka Connect connector paused. */
+  case PauseConnector extends MutationKind("connect.connector.pause")
+
+  /** A Kafka Connect connector resumed. */
+  case ResumeConnector extends MutationKind("connect.connector.resume")
+
+  /** A Kafka Connect connector restarted. */
+  case RestartConnector extends MutationKind("connect.connector.restart")
+
+  /** A ksqlDB statement executed against a cluster. */
+  case RunKsqlStatement extends MutationKind("ksql.statement")
 }
 
 object MutationKind {

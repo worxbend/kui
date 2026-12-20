@@ -490,6 +490,9 @@ object Sse {
     SseEventName.Error -> Attribute(MetricNames.Attr.Event, SseEventName.Error),
     SseEventName.Heartbeat -> Attribute(MetricNames.Attr.Event, SseEventName.Heartbeat),
     SseEventName.Capabilities -> Attribute(MetricNames.Attr.Event, SseEventName.Capabilities),
-    SseEventName.Row -> Attribute(MetricNames.Attr.Event, SseEventName.Row)
+    SseEventName.Row -> Attribute(MetricNames.Attr.Event, SseEventName.Row),
+    SseEventName.Alerts -> Attribute(MetricNames.Attr.Event, SseEventName.Alerts),
+    SseEventName.Message -> Attribute(MetricNames.Attr.Event, SseEventName.Message),
+    SseEventName.Consumed -> Attribute(MetricNames.Attr.Event, SseEventName.Consumed)
   )
 }

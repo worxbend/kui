@@ -194,15 +194,20 @@ final class BrowserConstantsSuite extends FunSuite {
     assertEquals(BrowserConstantsMain.exitStatus(refused), Some(1))
   }
 
-  test("generated SseEventNames includes Row while SharedSseEventNames omits it") {
+  test("generated SseEventNames includes data events while SharedSseEventNames omits them") {
     val rendered = BrowserConstants.render(ErrorCode.values.toList).fold(fail(_), identity)
     assert(rendered.contains("""  Row: "row","""), rendered)
+    assert(rendered.contains("""  Alerts: "alerts","""), rendered)
+    assert(rendered.contains("""  Message: "message","""), rendered)
+    assert(rendered.contains("""  Consumed: "consumed","""), rendered)
 
     val sharedBlock = rendered.linesIterator
       .dropWhile(!_.startsWith("export const SharedSseEventNames"))
       .takeWhile(_ != "];")
       .mkString("\n")
-    assert(!sharedBlock.contains("\"row\""), sharedBlock)
+    List("\"row\"", "\"alerts\"", "\"message\"", "\"consumed\"").foreach { event =>
+      assert(!sharedBlock.contains(event), sharedBlock)
+    }
   }
 
   test("render rejects duplicate wire codes and validateCodeWires rejects colliding TS identifiers") {
