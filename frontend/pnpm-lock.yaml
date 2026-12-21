@@ -66,8 +66,8 @@ importers:
         specifier: 10.6.3
         version: 10.6.3(@types/react@19.2.18)(react@19.2.8)
       storybook-solidjs-vite:
-        specifier: 10.7.1
-        version: 10.7.1(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
+        specifier: 10.7.4
+        version: 10.7.4(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
       typescript:
         specifier: 5.9.3
         version: 5.9.3
@@ -272,8 +272,8 @@ importers:
         specifier: 10.6.3
         version: 10.6.3(@types/react@19.2.18)(react@19.2.8)
       storybook-solidjs-vite:
-        specifier: 10.7.1
-        version: 10.7.1(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
+        specifier: 10.7.4
+        version: 10.7.4(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
       vitest:
         specifier: 5.0.5
         version: 5.0.5(@types/node@22.13.0)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(jsdom@30.0.1)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
@@ -339,8 +339,8 @@ importers:
         specifier: 10.6.3
         version: 10.6.3(@types/react@19.2.18)(react@19.2.8)
       storybook-solidjs-vite:
-        specifier: 10.7.1
-        version: 10.7.1(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
+        specifier: 10.7.4
+        version: 10.7.4(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
       vitest:
         specifier: 5.0.5
         version: 5.0.5(@types/node@22.13.0)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(jsdom@30.0.1)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
@@ -2064,8 +2064,8 @@ packages:
   std-env@4.3.0:
     resolution: {integrity: sha512-OtU/EgQ1kIm5KwqQpBC6ZEMXrZRui11w8zgfTWp8cdO9B8OaPsbA8bTHO2P+HNo1VlUTGMVBwPhydu6poeXiag==}
 
-  storybook-solidjs-vite@10.7.1:
-    resolution: {integrity: sha512-bxNEcK745kVlL4D8vh4ERMd/G2IGLPzdkr5/I6QdonUj7exp3WReca9eGxQlqYVSWeSB+pkIJgu/KdihgAj2rA==}
+  storybook-solidjs-vite@10.7.4:
+    resolution: {integrity: sha512-6/E114t87ndFHCQdcakcxSB9K4nj13chvNX41dFv8RnY2n1rU5Lr0GTsIlttGN1j5g3W1znBnp/DIs7DTeuEIw==}
     peerDependencies:
       '@solidjs/web': ^2.0.0-0
       solid-js: ^1.8.0-0 || ^2.0.0-0
@@ -3969,7 +3969,7 @@ snapshots:
 
   std-env@4.3.0: {}
 
-  storybook-solidjs-vite@10.7.1(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)):
+  storybook-solidjs-vite@10.7.4(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(solid-js@2.0.0-rc.6)(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(typescript@5.9.3)(vite-plugin-solid@3.0.0-next.27(@solidjs/web@2.0.0-rc.6(solid-js@2.0.0-rc.6))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.1)(vitest@5.0.5))(solid-js@2.0.0-rc.6)(supports-color@10.2.2)(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2)):
     dependencies:
       '@storybook/builder-vite': 10.6.0(storybook@10.6.3(@types/react@19.2.18)(react@19.2.8))(vite@8.2.4(@types/node@22.13.0)(esbuild@0.28.2))
       '@storybook/global': 5.0.0
