@@ -86,7 +86,7 @@ object LiveTopicSnapshots {
       onScrapeTimeout: ClusterId => F[Unit]
   ): Resource[F, TopicSnapshots[F]] =
     for {
-      cells <- allocateCellsConcurrently(clusters.toVector)(cluster =>
+      cells <- allocateCellsConcurrently(clusters.distinct.toVector)(cluster =>
         cellResource[F](cluster, admin, interval, metrics, logger, scrapeTimeout, onScrapeTimeout)
           .map(cluster -> _)
       )

@@ -1,6 +1,7 @@
 package kui.message.infrastructure
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
 import java.util.Optional
 
 import scala.concurrent.duration.DurationInt
@@ -9,15 +10,23 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.kernel.Outcome
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
-import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
+import org.apache.kafka.clients.consumer.{
+  CloseOptions,
+  ConsumerRecord,
+  KafkaConsumer,
+  MockConsumer,
+  OffsetAndTimestamp
+}
+import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
 import org.apache.kafka.common.header.internals.RecordHeaders
 import org.apache.kafka.common.record.TimestampType
 import org.apache.kafka.common.serialization.ByteArrayDeserializer
+import org.apache.kafka.common.{Node, PartitionInfo, TopicPartition}
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.kernel.browse.IsolationLevel
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
-import kui.kernel.{ClusterId, TopicName}
+import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.testkit.KuiIOSuite
 
 final class KafkaBrowseConsumerSuite extends KuiIOSuite {
@@ -313,6 +322,135 @@ final class KafkaBrowseConsumerSuite extends KuiIOSuite {
     } yield {
       assert(failed.isLeft)
       assertEquals(recovered, Right("ok"))
+    }
+  }
+
+  test(
+    "over with MockConsumer exercises partitions, offsets, assign, seek, positions, poll, and error mapping"
+  ) {
+    val topic = TopicName.unsafe("orders.v1")
+    val missingTopic = TopicName.unsafe("missing.topic")
+    val p0 = PartitionId.unsafe(0)
+    val p1 = PartitionId.unsafe(1)
+    val tp0 = new TopicPartition(topic.value, 0)
+    val tp1 = new TopicPartition(topic.value, 1)
+    val node = new Node(0, "localhost", 9092)
+
+    val tsQuery = 1_700_000_005_000L
+    val offsetsByTimeResult: java.util.Map[TopicPartition, OffsetAndTimestamp] = {
+      val map = new java.util.HashMap[TopicPartition, OffsetAndTimestamp]()
+      val _ = map.put(tp0, new OffsetAndTimestamp(12L, tsQuery + 100L))
+      val _ = map.put(tp1, null)
+      map
+    }
+
+    val mock = new MockConsumer[Array[Byte], Array[Byte]]("earliest") {
+      override def offsetsForTimes(
+          timestampsToSearch: java.util.Map[TopicPartition, java.lang.Long]
+      ): java.util.Map[TopicPartition, OffsetAndTimestamp] = {
+        assertEquals(timestampsToSearch.get(tp0), java.lang.Long.valueOf(tsQuery))
+        assertEquals(timestampsToSearch.get(tp1), java.lang.Long.valueOf(tsQuery))
+        offsetsByTimeResult
+      }
+    }
+
+    mock.updatePartitions(
+      topic.value,
+      List(
+        new PartitionInfo(topic.value, 0, node, Array(node), Array(node)),
+        new PartitionInfo(topic.value, 1, node, Array(node), Array(node))
+      ).asJava
+    )
+    mock.updateBeginningOffsets(
+      Map(tp0 -> java.lang.Long.valueOf(10L), tp1 -> java.lang.Long.valueOf(0L)).asJava
+    )
+    mock.updateEndOffsets(Map(tp0 -> java.lang.Long.valueOf(20L), tp1 -> java.lang.Long.valueOf(5L)).asJava)
+
+    val browse = KafkaBrowseConsumer.over[IO](mock, apiTimeoutMs = 450L)
+
+    val rec0 = new ConsumerRecord[Array[Byte], Array[Byte]](
+      topic.value,
+      0,
+      12L,
+      1_700_000_006_000L,
+      TimestampType.CREATE_TIME,
+      3,
+      5,
+      "k-0".getBytes(UTF_8),
+      "val-0".getBytes(UTF_8),
+      new RecordHeaders().add("h", "v".getBytes(UTF_8)),
+      Optional.empty[Integer]()
+    )
+    val rec1 = new ConsumerRecord[Array[Byte], Array[Byte]](
+      topic.value,
+      1,
+      2L,
+      1_700_000_007_000L,
+      TimestampType.LOG_APPEND_TIME,
+      -1,
+      -1,
+      null,
+      null,
+      new RecordHeaders(),
+      Optional.empty[Integer]()
+    )
+
+    for {
+      presentParts <- browse.partitions(topic)
+      missingParts <- browse.partitions(missingTopic)
+      beginOffsets <- browse.beginningOffsets(topic, List(p0, p1))
+      endOffsets <- browse.endOffsets(topic, List(p0, p1))
+      timeOffsets <- browse.offsetsForTimes(topic, List(p0, p1), tsQuery)
+      emptyPositions <- browse.positions
+      assigned <- browse.assign(topic, List(p0, p1))
+      seek0 <- browse.seek(topic, p0, 12L)
+      seek1 <- browse.seek(topic, p1, 2L)
+      positionsBeforePoll <- browse.positions
+      emptyPoll <- browse.poll(10.millis)
+      _ <- IO {
+        mock.addRecord(rec0)
+        mock.addRecord(rec1)
+      }
+      polled <- browse.poll(10.millis)
+      positionsAfterPoll <- browse.positions
+      _ <- IO(mock.setPollException(new TimeoutException("poll timed out")))
+      timedOutPoll <- browse.poll(10.millis)
+      _ <- IO(mock.setOffsetsException(new TopicAuthorizationException("offsets denied")))
+      deniedOffsets <- browse.endOffsets(topic, List(p0))
+    } yield {
+      assertEquals(presentParts, Right(List(p0, p1)))
+      assertEquals(
+        missingParts,
+        Left(ApplicationError.NotFound("topic", missingTopic.value, ErrorCode.TopicNotFound))
+      )
+      assertEquals(beginOffsets, Right(Map(p0 -> 10L, p1 -> 0L)))
+      assertEquals(endOffsets, Right(Map(p0 -> 20L, p1 -> 5L)))
+      assertEquals(timeOffsets, Right(Map(p0 -> Some(12L), p1 -> None)))
+      assertEquals(emptyPositions, Right(Map.empty[PartitionId, Long]))
+      assertEquals(assigned, Right(()))
+      assertEquals(seek0, Right(()))
+      assertEquals(seek1, Right(()))
+      assertEquals(positionsBeforePoll, Right(Map(p0 -> 12L, p1 -> 2L)))
+      assertEquals(emptyPoll, Right(Nil))
+
+      val records = polled.getOrElse(fail(s"expected polled records, got $polled")).sortBy(_.partition.value)
+      assertEquals(records.size, 2)
+      assertEquals(records(0).partition, p0)
+      assertEquals(records(0).offset, Offset.unsafe(12L))
+      assertEquals(records(0).timestamp, Instant.ofEpochMilli(1_700_000_006_000L))
+      assertEquals(records(0).timestampType, kui.message.domain.TimestampType.CreateTime)
+      assertEquals(records(0).key.map(new String(_, UTF_8)), Some("k-0"))
+      assertEquals(records(0).value.map(new String(_, UTF_8)), Some("val-0"))
+      assertEquals(records(0).headers.map(_.key), List("h"))
+      assertEquals(records(1).partition, p1)
+      assertEquals(records(1).offset, Offset.unsafe(2L))
+      assertEquals(records(1).key, None)
+      assertEquals(records(1).value, None)
+      assertEquals(records(1).timestampType, kui.message.domain.TimestampType.LogAppendTime)
+
+      assertEquals(positionsAfterPoll, Right(Map(p0 -> 13L, p1 -> 3L)))
+      assertEquals(timedOutPoll, Left(InfrastructureError.Timeout("poll", 450L)))
+      assertEquals(deniedOffsets.left.map(_.code), Left(ErrorCode.Forbidden))
     }
   }
 }

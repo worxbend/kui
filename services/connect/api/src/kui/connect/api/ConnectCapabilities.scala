@@ -9,6 +9,7 @@ import org.typelevel.log4cats.StructuredLogger
 
 import kui.connect.application.{ClusterConnectSource, ConnectProfileView}
 import kui.connect.contract.ConnectEndpoints
+import kui.connect.domain.ConnectWorkerPort
 import kui.contracts.capability.{CapabilityState, ClusterCapability, DegradedReason, ReasonCode}
 import kui.http.ControlTextSanitizer
 import kui.kernel.error.{ErrorCode, KuiError}
@@ -90,16 +91,20 @@ object ConnectCapabilities {
     new ConnectCapabilities[F] {
 
       def report: F[Map[ClusterId, ClusterCapability]] =
-        clusters.all.flatMap(
-          _.parTraverseN(MaxConcurrentClusters)(profile => stateOf(profile).map(profile.cluster -> _))
-            .map(_.toMap)
+        clusters.resolveAll.flatMap(
+          _.parTraverseN(MaxConcurrentClusters) { (profile, workerOf) =>
+            stateOf(profile, workerOf).map(profile.cluster -> _)
+          }.map(_.toMap)
         )
 
-      private def stateOf(profile: ConnectProfileView): F[ClusterCapability] =
+      private def stateOf(
+          profile: ConnectProfileView,
+          workerOf: ConnectName => F[Option[ConnectWorkerPort[F]]]
+      ): F[ClusterCapability] =
         if !profile.configured then notConfigured(profile).pure[F]
         else
           profile.connects
-            .parTraverseN(MaxConcurrentClusters)(connect => probe(profile, connect))
+            .parTraverseN(MaxConcurrentClusters)(connect => probe(profile, connect, workerOf))
             .map(worst(profile, _))
 
       /** One Connect cluster, asked the question the feature itself asks.
@@ -119,48 +124,60 @@ object ConnectCapabilities {
         * `ApplicationError` so that no failure of this kind reaches the capability registry at all, and
         * `ConnectMapping.section`, which reports it to the screen as `STARTING` rather than as an outage.
         */
-      private def probe(profile: ConnectProfileView, connect: ConnectName): F[Option[String]] =
-        clusters.worker(profile.cluster, connect).flatMap {
-          // Configured but with no client built is a wiring failure rather than a deployment choice, so it
-          // is degraded and says so: reporting it as not configured would hide a KUI bug behind a screen
-          // that looks deliberately switched off.
-          case None =>
-            Some(
-              s"the Kafka Connect cluster '${connect.value}' is configured and this process could not " +
-                "build a client for it"
-            ).pure[F]
+      private def probe(
+          profile: ConnectProfileView,
+          connect: ConnectName,
+          workerOf: ConnectName => F[Option[ConnectWorkerPort[F]]]
+      ): F[Option[String]] =
+        Concurrent[F].unit
+          .flatMap { _ =>
+            try workerOf(connect)
+            catch {
+              case NonFatal(failure) =>
+                Concurrent[F].raiseError[Option[ConnectWorkerPort[F]]](failure)
+            }
+          }
+          .flatMap {
+            // Configured but with no client built is a wiring failure rather than a deployment choice, so it
+            // is degraded and says so: reporting it as not configured would hide a KUI bug behind a screen
+            // that looks deliberately switched off.
+            case None =>
+              Some(
+                s"the Kafka Connect cluster '${connect.value}' is configured and this process could not " +
+                  "build a client for it"
+              ).pure[F]
 
-          case Some(port) =>
-            Concurrent[F].unit
-              .flatMap { _ =>
-                try port.probe
-                catch {
-                  case NonFatal(failure) => Concurrent[F].raiseError[Either[KuiError, Unit]](failure)
+            case Some(port) =>
+              Concurrent[F].unit
+                .flatMap { _ =>
+                  try port.probe
+                  catch {
+                    case NonFatal(failure) => Concurrent[F].raiseError[Either[KuiError, Unit]](failure)
+                  }
                 }
-              }
-              .map {
-                case Right(_) => None
-                case Left(error) if rebalancing(error) => None
-                case Left(error) =>
-                  val detail = sanitizeReason(error.message).getOrElse(FallbackWorkerReason)
-                  Some(
-                    sanitizeReason(s"'${connect.value}': $detail", MaxWorkerReasonLength)
-                      .getOrElse(FallbackWorkerReason)
-                  )
-              }
-              .handleErrorWith { failure =>
-                // The port promises not to throw, so this branch is a defect somewhere below rather than
-                // an outage. It is still answered rather than propagated: a capability report that fails
-                // takes every other cluster's row down with it, at the exact moment the browser needs the
-                // report most.
-                safeLog(
-                  logger.error(failure)(
-                    s"the Kafka Connect probe for '${connect.value}' on cluster " +
-                      s"${profile.cluster.value} threw instead of returning a typed failure"
-                  )
-                ).as(Some(s"'${connect.value}': the Kafka Connect probe failed unexpectedly"))
-              }
-        }
+                .map {
+                  case Right(_) => None
+                  case Left(error) if rebalancing(error) => None
+                  case Left(error) =>
+                    val detail = sanitizeReason(error.message).getOrElse(FallbackWorkerReason)
+                    Some(
+                      sanitizeReason(s"'${connect.value}': $detail", MaxWorkerReasonLength)
+                        .getOrElse(FallbackWorkerReason)
+                    )
+                }
+          }
+          .handleErrorWith { failure =>
+            // The source and port promise not to throw, so this branch is a defect somewhere below rather
+            // than an outage. It is still answered rather than propagated: a capability report that fails
+            // takes every other cluster's row down with it, at the exact moment the browser needs the
+            // report most.
+            safeLog(
+              logger.error(failure)(
+                s"the Kafka Connect probe for '${connect.value}' on cluster " +
+                  s"${profile.cluster.value} threw instead of returning a typed failure"
+              )
+            ).as(Some(s"'${connect.value}': the Kafka Connect probe failed unexpectedly"))
+          }
 
       /** Every configured Connect cluster's verdict folded into one row.
         *

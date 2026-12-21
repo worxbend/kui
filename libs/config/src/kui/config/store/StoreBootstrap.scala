@@ -131,17 +131,18 @@ object StoreBootstrap {
         shapes <-
           if missing.isEmpty then EitherT.rightT[F, StoreError](existing)
           else EitherT(awaitTopicsVisible(admin, wanted, bootstrapServers, VisibilityAttempts))
-        _ <- EitherT(validate(admin, wanted, shapes, replicationFactor, bootstrapServers))
+        _ <- EitherT(validate(admin, wanted, shapes, replicationFactor, bootstrapServers, logger))
       } yield ()
     ).value.flatTap {
-      case Right(()) => logger.info(s"store topics validated: ${wanted.map(_.name).mkString(", ")}")
-      case Left(error) => logger.error(s"${error.code.wire}: ${error.message}")
+      case Right(()) =>
+        StoreLogging.safe(logger.info(s"store topics validated: ${wanted.map(_.name).mkString(", ")}"))
+      case Left(error) => StoreLogging.safe(logger.error(s"${error.code.wire}: ${error.message}"))
     }
 
     run.timeoutTo(
       timeout, {
         val error = StoreError.Unreachable(bootstrapServers, "connection timed out")
-        logger.error(s"${error.code.wire}: ${error.message}").as(Left(error))
+        StoreLogging.safe(logger.error(s"${error.code.wire}: ${error.message}")).as(Left(error))
       }
     )
   }
@@ -179,9 +180,11 @@ object StoreBootstrap {
       .traverse { topic =>
         create(admin, topic, replicationFactor, bootstrapServers).flatTap {
           case Right(()) =>
-            logger.info(
-              s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
-                s"replicationFactor=$replicationFactor"
+            StoreLogging.safe(
+              logger.info(
+                s"store topic created: topic=${topic.name} partitions=${topic.partitions} " +
+                  s"replicationFactor=$replicationFactor"
+              )
             )
           case Left(_) => Async[F].unit
         }
@@ -240,14 +243,14 @@ object StoreBootstrap {
     * would mean building a second accumulation mechanism next to the configuration loader's for a case with
     * at most a handful of entries.
     */
-  private def validate[F[_]: {Async, LoggerFactory}](
+  private def validate[F[_]: Async](
       admin: BootstrapAdmin[F],
       wanted: List[StoreTopic],
       shapes: Map[String, TopicShape],
       replicationFactor: Short,
-      bootstrapServers: String
-  ): F[Either[StoreError, Unit]] = {
-    val logger = LoggerFactory[F].getLogger
+      bootstrapServers: String,
+      logger: Logger[F]
+  ): F[Either[StoreError, Unit]] =
     admin
       .describeConfigs(wanted.map(_.name))
       .attempt
@@ -260,14 +263,13 @@ object StoreBootstrap {
             )
             .map(_.sequence.void)
       }
-  }
 
   private def checkOne[F[_]: Async](
       topic: StoreTopic,
       shapes: Map[String, TopicShape],
       settings: Map[String, String],
       replicationFactor: Short,
-      logger: org.typelevel.log4cats.Logger[F]
+      logger: Logger[F]
   ): F[Either[StoreError, Unit]] = {
     val shape = shapes.get(topic.name)
 
@@ -313,8 +315,8 @@ object StoreBootstrap {
         s"store topic ${topic.name} has $setting=${settings(setting)}, KUI would have set $expected; leaving it alone"
     }
 
-    replicationWarning.traverse_(logger.warn(_)) *>
-      advisoryDifferences.traverse_(logger.info(_)) *>
+    replicationWarning.traverse_(msg => StoreLogging.safe(logger.warn(msg))) *>
+      advisoryDifferences.traverse_(msg => StoreLogging.safe(logger.info(msg))) *>
       Async[F].pure(partitionProblem.orElse(settingProblem).toLeft(()))
   }
 

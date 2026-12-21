@@ -272,6 +272,41 @@ object ConnectWiring {
           if lookup(cluster) == LiveClusterState.Removed then Option.empty[ConnectWorkerPort[F]].pure[F]
           else underlying.worker(cluster, connect)
         }
+
+      override def resolve(
+          cluster: ClusterId
+      )(using
+          monad: Monad[F]
+      ): F[Either[KuiError, (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+        monad.flatMap(clusterStateOf) { lookup =>
+          if lookup(cluster) == LiveClusterState.Removed then
+            monad.pure(
+              ApplicationError
+                .NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound)
+                .asLeft[(ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]
+            )
+          else
+            monad.map(underlying.resolve(cluster)(using monad)) {
+              case left @ Left(_) => left
+              case Right((view, workerOf)) =>
+                overlay(lookup)(view)
+                  .toRight(
+                    ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError
+                  )
+                  .map(updated => (updated, workerOf))
+            }
+        }
+
+      override def resolveAll(using
+          monad: Monad[F]
+      ): F[List[(ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+        monad.flatMap(clusterStateOf) { lookup =>
+          monad.map(underlying.resolveAll(using monad)) { entries =>
+            entries.flatMap { case (view, workerOf) =>
+              overlay(lookup)(view).map(updated => (updated, workerOf))
+            }
+          }
+        }
     }
 
   /** Live RBAC cluster flags, preserving existing unknown-cluster semantics (writable at guard so the use

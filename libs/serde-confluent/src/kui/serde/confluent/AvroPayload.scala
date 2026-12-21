@@ -3,7 +3,7 @@ package kui.serde.confluent
 import java.io.{ByteArrayOutputStream, EOFException, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.annotation.tailrec
 import scala.util.control.{NoStackTrace, NonFatal}
@@ -54,6 +54,12 @@ object AvroPayload {
     */
   val MaxCollectionElements: Long = 1_000_000L
 
+  /** Maximum nesting depth of recursive Avro `GenericDatumReader.read` calls in a single payload. Prevents
+    * small recursive records (1 byte per nesting level) from overflowing the JVM call stack with an uncaught
+    * `StackOverflowError`.
+    */
+  val MaxRecursionDepth: Int = 100
+
   private val MaxInitialOutputBytes: Int = 64 * 1024
 
   /** Parses schema text into the form the codec needs.
@@ -77,7 +83,7 @@ object AvroPayload {
     * producer/consumer concern that a viewer has no reason to impose.
     */
   def decode(schema: Schema, body: Array[Byte]): Either[String, String] =
-    decodeBounded(schema, body, MaxDecodedJsonBytes, MaxCollectionElements)
+    decodeBounded(schema, body, MaxDecodedJsonBytes, MaxCollectionElements, MaxRecursionDepth)
 
   // scalafix:off DisableSyntax.null
   //
@@ -90,10 +96,11 @@ object AvroPayload {
       schema: Schema,
       body: Array[Byte],
       maxDecodedBytes: Int,
-      maxCollectionElements: Long
+      maxCollectionElements: Long,
+      maxDepth: Int = MaxRecursionDepth
   ): Either[String, String] =
     try {
-      val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
+      val reader = new BoundedGenericDatumReader(schema, maxCollectionElements, maxDepth)
       val decoder = DecoderFactory.get().binaryDecoder(body, null)
       val datum = reader.read(null, decoder)
       val out =
@@ -121,7 +128,8 @@ object AvroPayload {
   final private[confluent] class Compiled(
       schema: Schema,
       maxDecodedBytes: Int = MaxDecodedJsonBytes,
-      maxCollectionElements: Long = MaxCollectionElements
+      maxCollectionElements: Long = MaxCollectionElements,
+      maxDepth: Int = MaxRecursionDepth
   ) {
     private val writer = new GenericDatumWriter[Object](schema)
     private val pool = new ArrayBlockingQueue[DecodeSlot](SlotPoolCapacity)
@@ -138,7 +146,7 @@ object AvroPayload {
             else DecodeSlot(existing.reader, decoder, encoder)
           case None =>
             DecodeSlot(
-              reader = new BoundedGenericDatumReader(schema, maxCollectionElements),
+              reader = new BoundedGenericDatumReader(schema, maxCollectionElements, maxDepth),
               binaryDecoder = DecoderFactory.get().binaryDecoder(bytes, offset, length, null),
               jsonEncoder = EncoderFactory.get().jsonEncoder(schema, out)
             )
@@ -167,9 +175,10 @@ object AvroPayload {
   private[confluent] def compileBounded(
       schema: Schema,
       maxDecodedBytes: Int,
-      maxCollectionElements: Long
+      maxCollectionElements: Long,
+      maxDepth: Int = MaxRecursionDepth
   ): Compiled =
-    new Compiled(schema, maxDecodedBytes, maxCollectionElements)
+    new Compiled(schema, maxDecodedBytes, maxCollectionElements, maxDepth)
 
   final private case class DecodeSlot(
       reader: BoundedGenericDatumReader,
@@ -193,17 +202,18 @@ object AvroPayload {
     * send it" works, and that round trip is the single most common thing anyone does with a produce form.
     */
   def encode(schema: Schema, json: String): Either[String, Array[Byte]] =
-    encodeBounded(schema, json, MaxDecodedJsonBytes, MaxCollectionElements)
+    encodeBounded(schema, json, MaxDecodedJsonBytes, MaxCollectionElements, MaxRecursionDepth)
 
   private[confluent] def encodeBounded(
       schema: Schema,
       json: String,
       maxEncodedBytes: Int,
-      maxCollectionElements: Long
+      maxCollectionElements: Long,
+      maxDepth: Int = MaxRecursionDepth
   ): Either[String, Array[Byte]] =
     JsonSchemaPayload.validateJsonInput(json).flatMap { _ =>
       try {
-        val reader = new BoundedGenericDatumReader(schema, maxCollectionElements)
+        val reader = new BoundedGenericDatumReader(schema, maxCollectionElements, maxDepth)
         val decoder = DecoderFactory.get().jsonDecoder(schema, json)
         val datum = reader.read(null, decoder)
         val out =
@@ -263,18 +273,33 @@ object AvroPayload {
     }
   }
 
-  /** `GenericDatumReader` enforcing a cumulative element budget across all arrays and maps read in one `read`
-    * invocation, preventing small payloads with zero-byte element schemas (e.g. `array<null>`) from
-    * triggering unbounded heap allocation.
+  /** `GenericDatumReader` enforcing both a cumulative element budget across all arrays and maps and a
+    * recursion nesting depth limit in one `read` invocation, preventing small payloads with zero-byte
+    * elements or deeply recursive schemas from exhausting heap or call stack.
     */
-  final private class BoundedGenericDatumReader(schema: Schema, maxElements: Long)
-      extends GenericDatumReader[Object](schema, schema, NoFastReadData) {
+  final private class BoundedGenericDatumReader(
+      schema: Schema,
+      maxElements: Long,
+      maxDepth: Int = MaxRecursionDepth
+  ) extends GenericDatumReader[Object](schema, schema, NoFastReadData) {
 
     private val elementsRead = new AtomicLong(0L)
+    private val currentDepth = new AtomicInteger(0)
 
     override def read(reuse: Object, in: Decoder): Object = {
       elementsRead.set(0L)
+      currentDepth.set(0)
       super.read(reuse, in)
+    }
+
+    override protected def read(old: Object, expected: Schema, in: ResolvingDecoder): Object = {
+      val depth = currentDepth.incrementAndGet()
+      try {
+        if depth > maxDepth then failLimit(s"Avro payload exceeded the $maxDepth-level nesting limit")
+        super.read(old, expected, in)
+      } finally {
+        val _ = currentDepth.decrementAndGet()
+      }
     }
 
     private def recordElements(count: Long): Unit = {

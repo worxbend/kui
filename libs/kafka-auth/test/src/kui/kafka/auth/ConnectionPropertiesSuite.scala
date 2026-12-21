@@ -131,6 +131,48 @@ final class ConnectionPropertiesSuite extends KuiIOSuite {
     }
   }
 
+  test("clearingHostnameVerificationViaOverridesEmitsTheHostnameVerificationWarning") {
+    val blankAlgorithms = List("", "   ", "\t")
+
+    blankAlgorithms.foldLeft(IO.unit) { (acc, rawAlgorithm) =>
+      acc >> {
+        val overridden = connection(inlineTls).copy(
+          overrides = ClientProperties.fromRaw(
+            Map("ssl.endpoint.identification.algorithm" -> rawAlgorithm)
+          )
+        )
+
+        FakeStructuredLogger[IO].flatMap { fake =>
+          ConnectionProperties
+            .resource[IO](overridden, ClientPurpose.Admin, "kui-admin-prod-1", Some(fake))
+            .use(_ => fake.entries)
+            .map { entries =>
+              val warnings = entries.filter(_.level == "warn")
+              assertEquals(warnings.size, 1, clue = s"algorithm='$rawAlgorithm', entries=$entries")
+              assert(
+                warnings.head.message.contains("prod") &&
+                  warnings.head.message.contains("hostname verification"),
+                clue = warnings.head.message
+              )
+            }
+        }
+      }
+    }
+  }
+
+  test("overrideKeepingHttpsHostnameVerificationDoesNotWarn") {
+    val overridden = connection(inlineTls).copy(
+      overrides = ClientProperties.fromRaw(Map("ssl.endpoint.identification.algorithm" -> "https"))
+    )
+
+    FakeStructuredLogger[IO].flatMap { fake =>
+      ConnectionProperties
+        .resource[IO](overridden, ClientPurpose.Admin, "kui-admin-prod-1", Some(fake))
+        .use(_ => fake.entries)
+        .map(entries => assertEquals(entries.count(_.level == "warn"), 0, clue = entries.toString))
+    }
+  }
+
   test("aMissingCloudHandlerFailsBeforeAnyFileIsWritten") {
     // AWS MSK IAM's login module is not on this module's classpath and never will be — the
     // coordinate is deliberately optional. The check has to run before materialization, so a

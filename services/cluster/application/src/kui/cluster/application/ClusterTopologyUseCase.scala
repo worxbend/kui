@@ -1,5 +1,7 @@
 package kui.cluster.application
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -66,6 +68,12 @@ object ClusterTopologyUseCase {
       private val context: Map[String, String] =
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
 
+      private def safeLog(effect: => F[Unit]): F[Unit] =
+        Temporal[F].unit.flatMap { _ =>
+          try effect.recover { case NonFatal(_) => () }
+          catch { case NonFatal(_) => Temporal[F].unit }
+        }
+
       def view(id: ClusterId): F[Either[KuiError, TopologyView]] =
         registry.resolve(id).flatMap {
           case Left(error) => error.asLeft[TopologyView].pure[F]
@@ -81,9 +89,9 @@ object ClusterTopologyUseCase {
           case Right(profile) =>
             snapshots.requestRefresh(profile.id).flatMap { started =>
               if started then
-                logger
-                  .debug(context ++ Map("cluster.id" -> profile.id.value))("a refresh was requested")
-                  .as(().asRight[KuiError])
+                safeLog(
+                  logger.debug(context ++ Map("cluster.id" -> profile.id.value))("a refresh was requested")
+                ).as(().asRight[KuiError])
               else {
                 // The cluster resolves but has no cell: the registry changed between the two reads,
                 // or the cells have not caught up yet. A 404 would be wrong — the cluster exists —

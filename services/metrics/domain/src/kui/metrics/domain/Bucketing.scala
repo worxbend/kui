@@ -2,6 +2,8 @@ package kui.metrics.domain
 
 import java.time.Instant
 
+import scala.annotation.tailrec
+
 /** The time axis every series in this service is drawn on, in one place.
   *
   * Throughput and latency are folded into buckets by two different rules — a mean of rates, and the worst of
@@ -37,31 +39,107 @@ private[domain] object Bucketing {
     val stepSeconds = range.step.toSeconds
     val to = floorTo(endingAt, stepSeconds).plusSeconds(stepSeconds)
     val from = to.minusSeconds(range.window.toSeconds)
+    val fromEpoch = from.getEpochSecond
+    val toEpoch = to.getEpochSecond
 
-    val byBucket: Map[Instant, List[S]] =
-      samples
-        .filter { sample =>
-          val at = instantOf(sample)
-          !at.isBefore(from) && at.isBefore(to)
-        }
-        .groupBy(sample => floorTo(instantOf(sample), stepSeconds))
+    @tailrec
+    def group(remaining: List[S], acc: Map[Long, List[S]]): Map[Long, List[S]] =
+      remaining match {
+        case Nil => acc
+        case head :: tail =>
+          val at = instantOf(head)
+          if !at.isBefore(from) && at.isBefore(to) then {
+            val key = Math.floorDiv(at.getEpochSecond, stepSeconds) * stepSeconds
+            val updated = acc.updated(key, head :: acc.getOrElse(key, Nil))
+            group(tail, updated)
+          } else group(tail, acc)
+      }
 
-    (from, to, boundaries(from, to, stepSeconds).map(start => bucket(start, byBucket.getOrElse(start, Nil))))
+    val byBucket = group(samples, Map.empty)
+
+    @tailrec
+    def buildBuckets(cursorEpoch: Long, acc: List[B]): List[B] =
+      if cursorEpoch < fromEpoch then acc
+      else {
+        val start = Instant.ofEpochSecond(cursorEpoch)
+        val built = bucket(start, byBucket.getOrElse(cursorEpoch, Nil))
+        buildBuckets(cursorEpoch - stepSeconds, built :: acc)
+      }
+
+    val buckets =
+      if fromEpoch >= toEpoch then Nil
+      else buildBuckets(toEpoch - stepSeconds, Nil)
+
+    (from, to, buckets)
   }
 
   /** `None` for a figure nothing in the bucket measured — which is the one arithmetic mistake this file
     * exists to prevent, since `0.0 / 0` is `NaN` and a `NaN` serialises to `null` by a route nobody chose.
     */
   def mean(values: List[Double]): Option[Double] = {
-    val measured = values.filter(_.isFinite)
-    Option
-      .when(measured.nonEmpty) {
-        val count = measured.size.toDouble
-        val direct = measured.sum / count
-        // Two readings near `Double.MaxValue` overflow the plain sum; dividing first keeps the mean finite.
-        if direct.isFinite then direct else measured.map(_ / count).sum
+    @tailrec
+    def sumFinite(remaining: List[Double], sum: Double, count: Int): Option[Double] =
+      remaining match {
+        case Nil =>
+          if count == 0 then None
+          else {
+            val divisor = count.toDouble
+            val direct = sum / divisor
+            // Two readings near `Double.MaxValue` overflow the plain sum; dividing first keeps the mean finite.
+            if direct.isFinite then Some(direct)
+            else scaledMean(values, divisor, 0.0)
+          }
+        case head :: tail =>
+          if head.isFinite then sumFinite(tail, sum + head, count + 1)
+          else sumFinite(tail, sum, count)
       }
-      .filter(_.isFinite)
+
+    @tailrec
+    def scaledMean(remaining: List[Double], divisor: Double, acc: Double): Option[Double] =
+      remaining match {
+        case Nil => Option.when(acc.isFinite)(acc)
+        case head :: tail =>
+          if head.isFinite then scaledMean(tail, divisor, acc + head / divisor)
+          else scaledMean(tail, divisor, acc)
+      }
+
+    sumFinite(values, 0.0, 0)
+  }
+
+  /** Single-pass finite mean over an extracted optional reading, avoiding intermediate boxed `List[Double]`.
+    */
+  def meanOf[S](samples: List[S])(extract: S => Option[Double]): Option[Double] = {
+    @tailrec
+    def sumFinite(remaining: List[S], sum: Double, count: Int): Option[Double] =
+      remaining match {
+        case Nil =>
+          if count == 0 then None
+          else {
+            val divisor = count.toDouble
+            val direct = sum / divisor
+            // Two readings near `Double.MaxValue` overflow the plain sum; dividing first keeps the mean finite.
+            if direct.isFinite then Some(direct)
+            else scaledMean(samples, divisor, 0.0)
+          }
+        case head :: tail =>
+          extract(head) match {
+            case Some(value) if value.isFinite => sumFinite(tail, sum + value, count + 1)
+            case _ => sumFinite(tail, sum, count)
+          }
+      }
+
+    @tailrec
+    def scaledMean(remaining: List[S], divisor: Double, acc: Double): Option[Double] =
+      remaining match {
+        case Nil => Option.when(acc.isFinite)(acc)
+        case head :: tail =>
+          extract(head) match {
+            case Some(value) if value.isFinite => scaledMean(tail, divisor, acc + value / divisor)
+            case _ => scaledMean(tail, divisor, acc)
+          }
+      }
+
+    sumFinite(samples, 0.0, 0)
   }
 
   /** The largest of the readings, or `None` when there were none.
@@ -75,17 +153,40 @@ private[domain] object Bucketing {
     * otherwise win the fold and serialise to `null`.
     */
   def worst(values: List[Double]): Option[Double] = {
-    val measured = values.filter(_.isFinite)
-    Option.when(measured.nonEmpty)(measured.max)
+    @tailrec
+    def loop(remaining: List[Double], found: Boolean, best: Double): Option[Double] =
+      remaining match {
+        case Nil => Option.when(found)(best)
+        case head :: tail =>
+          if !head.isFinite then loop(tail, found, best)
+          else if !found || java.lang.Double.compare(head, best) > 0 then loop(tail, true, head)
+          else loop(tail, found, best)
+      }
+
+    loop(values, found = false, best = 0.0)
+  }
+
+  /** Single-pass finite maximum over an extracted optional reading, avoiding intermediate boxed
+    * `List[Double]`.
+    */
+  def worstOf[S](samples: List[S])(extract: S => Option[Double]): Option[Double] = {
+    @tailrec
+    def loop(remaining: List[S], found: Boolean, best: Double): Option[Double] =
+      remaining match {
+        case Nil => Option.when(found)(best)
+        case head :: tail =>
+          extract(head) match {
+            case Some(value) if value.isFinite =>
+              if !found || java.lang.Double.compare(value, best) > 0 then loop(tail, true, value)
+              else loop(tail, found, best)
+            case _ => loop(tail, found, best)
+          }
+      }
+
+    loop(samples, found = false, best = 0.0)
   }
 
   /** The start of the step `at` falls in, measured from the epoch rather than from the request. */
   def floorTo(at: Instant, stepSeconds: Long): Instant =
     Instant.ofEpochSecond(Math.floorDiv(at.getEpochSecond, stepSeconds) * stepSeconds)
-
-  private def boundaries(from: Instant, to: Instant, stepSeconds: Long): List[Instant] =
-    Iterator
-      .iterate(from)(_.plusSeconds(stepSeconds))
-      .takeWhile(_.isBefore(to))
-      .toList
 }

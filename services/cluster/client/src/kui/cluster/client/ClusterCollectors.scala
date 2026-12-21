@@ -1,5 +1,7 @@
 package kui.cluster.client
 
+import scala.util.control.NonFatal
+
 import cats.Functor
 import cats.effect.kernel.{Async, Deferred, Ref, Resource}
 import cats.effect.std.{Queue, Semaphore}
@@ -105,9 +107,14 @@ final class ClusterCollectors[F[_]: Async, P, K, A] private (
   def watch(changes: Stream[F, List[P]], logger: StructuredLogger[F]): Resource[F, Unit] =
     changes
       .evalMap(profiles =>
-        reconcile(profiles).handleErrorWith(error =>
-          logger.error(error)("could not reconcile cluster collectors")
-        )
+        reconcile(profiles).handleErrorWith {
+          case NonFatal(error) =>
+            Async[F]
+              .defer(logger.error(error)("could not reconcile cluster collectors"))
+              .recover { case NonFatal(_) => () }
+          case fatal =>
+            Async[F].raiseError(fatal)
+        }
       )
       .compile
       .drain

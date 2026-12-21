@@ -4,6 +4,7 @@ import scala.concurrent.duration.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
+import cats.syntax.all.*
 import org.apache.kafka.common.errors.{
   ClusterAuthorizationException,
   DisconnectException,
@@ -13,7 +14,7 @@ import org.apache.kafka.common.errors.{
   TopicAuthorizationException,
   TopicExistsException
 }
-import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
+import org.typelevel.log4cats.LoggerFactory
 
 import kui.config.StoreConfig
 import kui.kernel.PositiveInt
@@ -41,49 +42,8 @@ final class StoreBootstrapSuite extends KuiIOSuite {
   private val validConfigs: Map[String, Map[String, String]] =
     topics.managedNow.map(topic => topic.name -> topic.creationConfig).toMap
 
-  private def loggerFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] = {
-    val selfAware: SelfAwareStructuredLogger[IO] = new SelfAwareStructuredLogger[IO] {
-      def isTraceEnabled: IO[Boolean] = IO.pure(true)
-      def isDebugEnabled: IO[Boolean] = IO.pure(true)
-      def isInfoEnabled: IO[Boolean] = IO.pure(true)
-      def isWarnEnabled: IO[Boolean] = IO.pure(true)
-      def isErrorEnabled: IO[Boolean] = IO.pure(true)
-
-      def trace(message: => String): IO[Unit] = logger.trace(message)
-      def debug(message: => String): IO[Unit] = logger.debug(message)
-      def info(message: => String): IO[Unit] = logger.info(message)
-      def warn(message: => String): IO[Unit] = logger.warn(message)
-      def error(message: => String): IO[Unit] = logger.error(message)
-
-      def trace(t: Throwable)(message: => String): IO[Unit] = logger.trace(t)(message)
-      def debug(t: Throwable)(message: => String): IO[Unit] = logger.debug(t)(message)
-      def info(t: Throwable)(message: => String): IO[Unit] = logger.info(t)(message)
-      def warn(t: Throwable)(message: => String): IO[Unit] = logger.warn(t)(message)
-      def error(t: Throwable)(message: => String): IO[Unit] = logger.error(t)(message)
-
-      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = logger.trace(ctx)(message)
-      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = logger.debug(ctx)(message)
-      def info(ctx: Map[String, String])(message: => String): IO[Unit] = logger.info(ctx)(message)
-      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = logger.warn(ctx)(message)
-      def error(ctx: Map[String, String])(message: => String): IO[Unit] = logger.error(ctx)(message)
-
-      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.trace(ctx, t)(message)
-      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.debug(ctx, t)(message)
-      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.info(ctx, t)(message)
-      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.warn(ctx, t)(message)
-      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.error(ctx, t)(message)
-    }
-
-    new LoggerFactory[IO] {
-      def getLoggerFromName(name: String): SelfAwareStructuredLogger[IO] = selfAware
-      def fromName(name: String): IO[SelfAwareStructuredLogger[IO]] = IO.pure(selfAware)
-    }
-  }
+  private def loggerFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] =
+    StoreFixtures.loggerFactory(logger)
 
   private def staticAdmin(
       shapes: Map[String, StoreBootstrap.TopicShape],
@@ -452,5 +412,87 @@ final class StoreBootstrapSuite extends KuiIOSuite {
       StoreBootstrap.classify(cycleA, bootstrapServers),
       StoreError.Unreachable(bootstrapServers, "the admin client failed with IllegalStateException")
     )
+  }
+
+  test("failingOrThrowingLoggerNeverMasksStoreErrorsOrAbortsBootstrap") {
+    val factories: List[(String, LoggerFactory[IO])] = List(
+      "raised" -> StoreFixtures.failingLoggerFactory(IO.raiseError(new RuntimeException("logger raised"))),
+      "sync-throw" -> StoreFixtures.failingLoggerFactory(
+        throw new IllegalStateException("logger sync throw")
+      )
+    )
+
+    val rfDiffShapes = Map(
+      topics.config.name -> StoreBootstrap.TopicShape(partitions = 1, replicationFactor = 1),
+      topics.files.name -> validShape
+    )
+    val advisoryConfigs = validConfigs.updated(
+      topics.config.name,
+      validConfigs(topics.config.name).updated("min.cleanable.dirty.ratio", "0.5")
+    )
+    val incompatibleConfigs = validConfigs.updated(
+      topics.config.name,
+      validConfigs(topics.config.name) - "cleanup.policy"
+    )
+
+    factories.traverse_ { case (label, factory) =>
+      given LoggerFactory[IO] = factory
+      val program = for {
+        // 1. Creation + advisory warnings + validation success.
+        created <- Ref.of[IO, Set[String]](Set.empty)
+        creatingAdmin = new StoreBootstrap.BootstrapAdmin[IO] {
+          def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] =
+            created.get.map(done => Option.when(done.contains(name))(rfDiffShapes(name)))
+          def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] =
+            created.update(_ + topic.name)
+          def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] =
+            IO.pure(advisoryConfigs.view.filterKeys(names.contains).toMap)
+        }
+        createResult <- StoreBootstrap.ensureTopicsWith[IO](
+          creatingAdmin,
+          topics,
+          replicationFactor,
+          bootstrapServers
+        )
+
+        // 2. Incompatible topic returns typed StoreError instead of logger failure.
+        describeCalls <- Ref.of[IO, List[String]](Nil)
+        incompatibleResult <- StoreBootstrap.ensureTopicsWith[IO](
+          staticAdmin(rfDiffShapes, incompatibleConfigs, describeCalls),
+          topics,
+          replicationFactor,
+          bootstrapServers
+        )
+
+        // 3. Timeout returns typed StoreError.Unreachable instead of logger failure.
+        hangingAdmin = new StoreBootstrap.BootstrapAdmin[IO] {
+          def describeTopic(name: String): IO[Option[StoreBootstrap.TopicShape]] = IO.never
+          def createTopic(topic: StoreTopic, replicationFactor: Short): IO[Unit] = IO.unit
+          def describeConfigs(names: List[String]): IO[Map[String, Map[String, String]]] =
+            IO.pure(validConfigs)
+        }
+        timeoutResult <- StoreBootstrap.ensureTopicsWith[IO](
+          hangingAdmin,
+          topics,
+          replicationFactor,
+          bootstrapServers,
+          timeout = 1.second
+        )
+      } yield (createResult, incompatibleResult, timeoutResult)
+
+      TestControl.executeEmbed(program).map { case (createResult, incompatibleResult, timeoutResult) =>
+        assertEquals(createResult, Right(()), clue = label)
+        assertEquals(
+          incompatibleResult,
+          Left(StoreError.TopicIncompatible(topics.config.name, "cleanup.policy", "compact", "<unset>")),
+          clue = label
+        )
+        assertEquals(
+          timeoutResult,
+          Left(StoreError.Unreachable(bootstrapServers, "connection timed out")),
+          clue = label
+        )
+      }
+    }
   }
 }

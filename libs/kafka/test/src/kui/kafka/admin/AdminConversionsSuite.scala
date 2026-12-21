@@ -164,6 +164,183 @@ final class AdminConversionsSuite extends KuiSuite {
     assertEquals(converted.synonyms.map(_.value), List(None, None))
   }
 
+  test("isSensitiveConfigName matches credential suffixes/exact keys without false positives") {
+    val sensitiveNames = List(
+      "password",
+      "PASSPHRASE",
+      "  passwd  ",
+      "ssl.key.password",
+      "ssl.keystore.password",
+      "ssl.truststore.password",
+      "sasl.oauthbearer.assertion.private.key.passphrase",
+      "sasl.jaas.config",
+      "listener.name.sasl_ssl.scram-sha-512.sasl.jaas.config",
+      "ssl.keystore.key",
+      "listener.name.ssl.ssl.keystore.key",
+      "ssl.keystore.certificate.chain",
+      "password.encoder.secret",
+      "delegation.token.secret.key",
+      "delegation.token.master.key",
+      "config.providers.vault.param.token",
+      "config.providers.vault.param.vault_token",
+      "config.providers.vault.param.secret",
+      "config.providers.vault.param.client.secret",
+      "config.providers.vault.param.client_secret",
+      "config.providers.custom.param.password",
+      "config.providers.custom.param.apikey",
+      "config.providers.custom.param.api.key",
+      "config.providers.custom.param.api_key",
+      "config.providers.custom.param.api-key",
+      "plugin.authorizer.private.key",
+      "plugin.authorizer.private_key",
+      "plugin.authorizer.private-key",
+      "schema.registry.basic.auth.user.info",
+      "custom.plugin.credential",
+      "custom.plugin.credentials",
+      "custom.plugin.authorization"
+    )
+    sensitiveNames.foreach { name =>
+      assert(AdminConversions.isSensitiveConfigName(name), s"expected '$name' to be classified sensitive")
+    }
+
+    val nonSensitiveNames = List(
+      "",
+      "   ",
+      "delegation.token.expiry.time.ms",
+      "delegation.token.max.lifetime.ms",
+      "delegation.token.expiry.check.interval.ms",
+      "password.encoder.iterations",
+      "password.encoder.cipher.algorithm",
+      "password.encoder.key.length",
+      "password.encoder.keyfactory.algorithm",
+      "sasl.oauthbearer.token.endpoint.url",
+      "sasl.oauthbearer.jwks.endpoint.url",
+      "sasl.oauthbearer.assertion.private.key.file",
+      "ssl.keystore.location",
+      "ssl.truststore.location",
+      "ssl.endpoint.identification.algorithm",
+      "authorizer.class.name",
+      "config.providers",
+      "config.providers.vault.class",
+      "log.retention.ms"
+    )
+    nonSensitiveNames.foreach { name =>
+      assert(!AdminConversions.isSensitiveConfigName(name), s"expected '$name' to remain non-sensitive")
+    }
+  }
+
+  test(
+    "configEntry and synonym redact sensitive-named plugin/config-provider entries even when broker reports isSensitive=false"
+  ) {
+    val secretValue = "kUiS3cr3t-vault-token-value"
+    val synonymSecret = "kUiS3cr3t-synonym-value"
+    val raw = entry(
+      name = "config.providers.vault.param.token",
+      value = secretValue,
+      sensitive = false,
+      source = jadmin.ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG,
+      synonyms = List(
+        KuiTestSynonyms.synonym(
+          "config.providers.vault.param.token",
+          synonymSecret,
+          jadmin.ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG
+        ),
+        KuiTestSynonyms.synonym(
+          "custom.alias.name",
+          synonymSecret,
+          jadmin.ConfigEntry.ConfigSource.DEFAULT_CONFIG
+        )
+      )
+    )
+
+    val converted = AdminConversions.configEntry(raw)
+    assertEquals(converted.isSensitive, true)
+    assertEquals(converted.value, None)
+    assertEquals(converted.synonyms.map(_.value), List(None, None))
+
+    // Non-sensitive entry carrying a sensitive-named synonym still redacts that synonym's value.
+    val mixed = AdminConversions.configEntry(
+      entry(
+        name = "custom.plugin.mode",
+        value = "enabled",
+        sensitive = false,
+        synonyms = List(
+          KuiTestSynonyms.synonym(
+            "custom.plugin.api_key",
+            secretValue,
+            jadmin.ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG
+          ),
+          KuiTestSynonyms.synonym(
+            "custom.plugin.mode",
+            "enabled",
+            jadmin.ConfigEntry.ConfigSource.DEFAULT_CONFIG
+          )
+        )
+      )
+    )
+    assertEquals(mixed.isSensitive, false)
+    assertEquals(mixed.value, Some("enabled"))
+    assertEquals(mixed.synonyms.map(_.value), List(None, Some("enabled")))
+
+    // Direct AdminConversions.synonym call also enforces the name check.
+    val directSensitiveSyn = AdminConversions.synonym(
+      KuiTestSynonyms.synonym(
+        "config.providers.aws.param.secret.key",
+        secretValue,
+        jadmin.ConfigEntry.ConfigSource.STATIC_BROKER_CONFIG
+      )
+    )
+    assertEquals(directSensitiveSyn.value, None)
+  }
+
+  test("ConfigEntry and ConfigSynonym toString never leak sensitive values") {
+    val canary = "kUiS3cr3t-tostring-canary"
+    val synCanary = "kUiS3cr3t-synonym-canary"
+
+    val flagged = ConfigEntry(
+      name = "custom.broker.setting",
+      value = Some(canary),
+      source = ConfigSource.StaticBrokerConfig,
+      isSensitive = true,
+      isReadOnly = false,
+      isDefault = false,
+      documentation = None,
+      synonyms =
+        List(ConfigSynonym("custom.broker.setting", Some(synCanary), ConfigSource.StaticBrokerConfig))
+    )
+    assert(!flagged.toString.contains(canary), flagged.toString)
+    assert(!flagged.toString.contains(synCanary), flagged.toString)
+
+    val byName = ConfigEntry(
+      name = "config.providers.vault.param.password",
+      value = Some(canary),
+      source = ConfigSource.StaticBrokerConfig,
+      isSensitive = false,
+      isReadOnly = false,
+      isDefault = false,
+      documentation = None,
+      synonyms = List(ConfigSynonym("alias.setting", Some(synCanary), ConfigSource.StaticBrokerConfig))
+    )
+    assert(!byName.toString.contains(canary), byName.toString)
+    assert(!byName.toString.contains(synCanary), byName.toString)
+
+    val sensitiveSynonym =
+      ConfigSynonym("config.providers.vault.param.apikey", Some(synCanary), ConfigSource.StaticBrokerConfig)
+    assert(!sensitiveSynonym.toString.contains(synCanary), sensitiveSynonym.toString)
+
+    val plain = ConfigEntry(
+      name = "log.retention.ms",
+      value = Some("604800000"),
+      source = ConfigSource.DefaultConfig,
+      isSensitive = false,
+      isReadOnly = false,
+      isDefault = true,
+      documentation = None,
+      synonyms = List(ConfigSynonym("log.retention.ms", Some("604800000"), ConfigSource.DefaultConfig))
+    )
+    assert(plain.toString.contains("604800000"), plain.toString)
+  }
+
   test("sourcesAreMappedTable") {
     val table = List(
       jadmin.ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG -> ConfigSource.DynamicBrokerConfig,

@@ -1362,6 +1362,15 @@ object services extends Module {
           mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
           mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}"
         )
+
+        // Isolate JVM-global `Locale.setDefault` mutation from sibling test suites.
+        override def testForkGrouping = Task {
+          val isolated = Set("kui.message.application.BrowseUseCaseSuite")
+          val discovered = discoveredTestClasses()
+          val rest = discovered.filterNot(isolated.contains)
+          val localeMutating = discovered.filter(isolated.contains)
+          Seq(rest).filter(_.nonEmpty) ++ localeMutating.map(Seq(_))
+        }
       }
     }
 
@@ -1403,7 +1412,16 @@ object services extends Module {
           mvn"com.softwaremill.sttp.client4::fs2::${Versions.sttp}"
         )
 
-        object test extends KuiCoverageTests with KuiCrossTests
+        object test extends KuiCoverageTests with KuiCrossTests {
+          // Isolate JVM-global `Locale.setDefault` mutation from sibling test suites.
+          override def testForkGrouping = Task {
+            val isolated = Set("kui.message.contract.BrowseParamsSuite")
+            val discovered = discoveredTestClasses()
+            val rest = discovered.filterNot(isolated.contains)
+            val localeMutating = discovered.filter(isolated.contains)
+            Seq(rest).filter(_.nonEmpty) ++ localeMutating.map(Seq(_))
+          }
+        }
       }
 
     }
@@ -1502,6 +1520,7 @@ object services extends Module {
 
         def mvnDeps = super.mvnDeps() ++ Seq(
           mvn"org.typelevel::munit-cats-effect::${Versions.munitCatsEffect}",
+          mvn"org.typelevel::cats-effect-testkit::${Versions.catsEffect}",
           mvn"com.softwaremill.sttp.tapir::tapir-sttp-stub4-server::${Versions.tapir}",
           mvn"com.softwaremill.sttp.client4::core::${Versions.sttp}",
           mvn"com.softwaremill.sttp.client4::cats::${Versions.sttp}",
@@ -4453,7 +4472,16 @@ object tools extends Module {
     // apart (ADR-048 §3).
     def moduleDeps = Seq(libs.kernel.jvm, libs.contractsCore.jvm, libs.securityCore.jvm)
 
-    object test extends KuiCoverageTests
+    object test extends KuiCoverageTests {
+      // Isolate JVM-global `Locale.setDefault` mutation from sibling test suites.
+      override def testForkGrouping = Task {
+        val isolated = Set("kui.tools.BrowserConstantsSuite")
+        val discovered = discoveredTestClasses()
+        val rest = discovered.filterNot(isolated.contains)
+        val localeMutating = discovered.filter(isolated.contains)
+        Seq(rest).filter(_.nonEmpty) ++ localeMutating.map(Seq(_))
+      }
+    }
   }
 }
 

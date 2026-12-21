@@ -411,4 +411,47 @@ final class ConsumerRoutesSuite extends KuiIOSuite {
       )
     }
   }
+
+  test(
+    "invalid direction, group, and topic parameters blame their wire parameter names in 400 KUI-VALIDATION"
+  ) {
+    resource().use { (server, _) =>
+      for {
+        badDirection <- get(server, path("/consumer-groups?sort=lag&direction=UP"))
+        badGroup <- get(server, path("/consumer-groups/lag?group="))
+        badTopic <- get(server, path("/topics/../consumer-groups"))
+      } yield {
+        val dirJson = parse(badDirection.body.swap.getOrElse(fail(s"expected 400, got ${badDirection.body}")))
+          .getOrElse(fail("direction error was not JSON"))
+        assertEquals(badDirection.code, StatusCode.BadRequest)
+        assertEquals(dirJson.hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(
+          dirJson.hcursor.downField("details").downArray.get[String]("field"),
+          Right("direction")
+        )
+        assertEquals(
+          dirJson.hcursor.downField("details").downArray.get[List[String]]("restrictions"),
+          Right(List("direction must be 'asc' or 'desc', got 'UP'"))
+        )
+
+        val groupJson = parse(badGroup.body.swap.getOrElse(fail(s"expected 400, got ${badGroup.body}")))
+          .getOrElse(fail("group error was not JSON"))
+        assertEquals(badGroup.code, StatusCode.BadRequest)
+        assertEquals(groupJson.hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(
+          groupJson.hcursor.downField("details").downArray.get[String]("field"),
+          Right("group")
+        )
+
+        val topicJson = parse(badTopic.body.swap.getOrElse(fail(s"expected 400, got ${badTopic.body}")))
+          .getOrElse(fail("topic error was not JSON"))
+        assertEquals(badTopic.code, StatusCode.BadRequest)
+        assertEquals(topicJson.hcursor.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(
+          topicJson.hcursor.downField("details").downArray.get[String]("field"),
+          Right("topic")
+        )
+      }
+    }
+  }
 }

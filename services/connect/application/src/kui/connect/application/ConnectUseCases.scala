@@ -4,7 +4,7 @@ import cats.effect.kernel.Clock
 import cats.syntax.all.*
 import cats.{Functor, Monad}
 
-import kui.connect.domain.{ConnectorFacts, ConnectorOperation}
+import kui.connect.domain.{ConnectWorkerPort, ConnectorFacts, ConnectorOperation}
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{ClusterId, ConnectName, ConnectorName}
 import kui.security.Principal
@@ -147,14 +147,14 @@ object ConnectUseCases {
           cluster: ClusterId,
           visible: ConnectName => Boolean
       ): F[Either[KuiError, ConnectListing]] =
-        profiles.profileOf(cluster).flatMap {
+        profiles.resolve(cluster).flatMap {
           case Left(error) => error.asLeft[ConnectListing].pure[F]
-          case Right(profile) =>
+          case Right((profile, workerOf)) =>
             profile.connects.filter(visible) match {
               case Nil => ConnectListing.NotConfigured.asRight[KuiError].pure[F]
               case shown =>
                 shown
-                  .traverse(connect => reportOf(cluster, connect))
+                  .traverse(connect => reportOf(connect, workerOf))
                   .map(reports => ConnectListing.Workers(reports).asRight[KuiError])
             }
         }
@@ -163,8 +163,11 @@ object ConnectUseCases {
         * than a deployment choice, and it says so: reporting it as "not configured" would hide a KUI defect
         * behind a row that looks deliberately switched off.
         */
-      private def reportOf(cluster: ClusterId, connect: ConnectName): F[WorkerReport] =
-        profiles.worker(cluster, connect).flatMap {
+      private def reportOf(
+          connect: ConnectName,
+          workerOf: ConnectName => F[Option[ConnectWorkerPort[F]]]
+      ): F[WorkerReport] =
+        workerOf(connect).flatMap {
           case None =>
             WorkerReport(
               connect,
@@ -194,7 +197,7 @@ object ConnectUseCases {
           connector: ConnectorName,
           operation: ConnectorOperation
       ): F[Either[KuiError, AcceptedOperation]] =
-        guard.guardWithProfile(principal, cluster, connect, connector, operation) { profile =>
+        guard.guardWithResolved(principal, cluster, connect, connector, operation) { (profile, workerOf) =>
           // A Connect cluster this deployment did not configure is `KUI-UNSUPPORTED`, which is the same
           // classification the read gives a cluster with no Connect at all: one fact, one code, whether
           // it arrives as a section or as a status. It is checked here rather than left to `worker`
@@ -209,7 +212,7 @@ object ConnectUseCases {
               .asLeft[AcceptedOperation]
               .pure[F]
           else
-            profiles.worker(cluster, connect).flatMap {
+            workerOf(connect).flatMap {
               case None =>
                 ApplicationError
                   .InvalidState(
@@ -227,6 +230,6 @@ object ConnectUseCases {
                       .map(now => AcceptedOperation(connect, connector, operation, now).asRight[KuiError])
                 }
             }
-        }(profiles.profileOf(cluster))
+        }(profiles.resolve(cluster))
     }
 }

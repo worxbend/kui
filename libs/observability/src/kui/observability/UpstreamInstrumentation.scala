@@ -6,12 +6,13 @@ import java.util.concurrent.TimeoutException
 
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
-import cats.effect.kernel.{Async, Outcome}
+import cats.effect.kernel.{Async, Outcome, Poll, Ref, Resource}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
-import org.typelevel.otel4s.metrics.Histogram
-import org.typelevel.otel4s.trace.{SpanKind, Tracer}
+import org.typelevel.otel4s.metrics.{Histogram, Meter}
+import org.typelevel.otel4s.trace.{Span, SpanKind, Tracer}
 import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.capabilities.Effect
 import sttp.client4.wrappers.DelegateBackend
@@ -54,13 +55,13 @@ object UpstreamInstrumentation {
   ): F[Backend[F]] = {
     val scope = s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream"
     for {
-      tracer <- telemetry.tracer(scope)
-      meter <- telemetry.meter(scope)
-      duration <- meter
-        .histogram[Double](MetricNames.UpstreamDuration)
-        .withUnit("s")
-        .withDescription("How long a call to another system took, and how it ended")
-        .create
+      tracer <- safeTracer[F](telemetry, scope)
+      duration <- safeDurationHistogram[F](
+        telemetry,
+        scope,
+        MetricNames.UpstreamDuration,
+        "How long a call to another system took, and how it ended"
+      )
     } yield new InstrumentedBackend[F](backend, tracer, duration, serviceName, upstream, classify)
   }
 
@@ -70,36 +71,216 @@ object UpstreamInstrumentation {
       telemetry: Telemetry[F],
       serviceName: String,
       upstream: String
-  ): F[Backend[F]] =
-    telemetry.meter(s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream").flatMap { meter =>
-      meter
-        .histogram[Double](MetricNames.UpstreamAttemptDuration)
-        .withUnit("s")
-        .withDescription("Duration of individual transport attempts, excluding retry backoff")
-        .create
-        .map { histogram =>
-          val metricAttrsByOutcome = metricAttributesByOutcome(serviceName, upstream)
-          new DelegateBackend[F, Any](backend) with Backend[F] {
-            override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] =
-              Async[F].monotonic.flatMap { started =>
-                backend.send(request).guaranteeCase { exit =>
-                  for {
-                    outcome <- classifyExit(exit, outcomeOf)
-                    ended <- Async[F].monotonic
-                    _ <- Async[F]
-                      .defer(
-                        histogram.record(
-                          elapsedSeconds(started, ended),
-                          metricAttrsByOutcome(outcome.ordinal)
-                        )
+  ): F[Backend[F]] = {
+    val scope = s"kui.${KuiInterceptors.contextOf(serviceName)}.upstream"
+    Async[F]
+      .defer(
+        telemetry
+          .meter(scope)
+          .flatMap(
+            _.histogram[Double](MetricNames.UpstreamAttemptDuration)
+              .withUnit("s")
+              .withDescription("Duration of individual transport attempts, excluding retry backoff")
+              .create
+          )
+      )
+      .map { histogram =>
+        val metricAttrsByOutcome = metricAttributesByOutcome(serviceName, upstream)
+        new DelegateBackend[F, Any](backend) with Backend[F] {
+          override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] =
+            Async[F].monotonic.flatMap { started =>
+              backend.send(request).guaranteeCase { exit =>
+                for {
+                  outcome <- classifyExit(exit, outcomeOf)
+                  ended <- Async[F].monotonic
+                  _ <- Async[F]
+                    .defer(
+                      histogram.record(
+                        elapsedSeconds(started, ended),
+                        metricAttrsByOutcome(outcome.ordinal)
                       )
-                      .handleError(_ => ())
-                  } yield ()
+                    )
+                    .recover { case NonFatal(_) => () }
+                } yield ()
+              }
+            }
+        }: Backend[F]
+      }
+      .recover { case NonFatal(_) => backend }
+  }
+
+  private def safeTracer[F[_]: Async](telemetry: Telemetry[F], scope: String): F[Tracer[F]] =
+    Async[F]
+      .defer(telemetry.tracer(scope))
+      .recover { case NonFatal(_) => Tracer.noop[F] }
+
+  private def safeDurationHistogram[F[_]: Async](
+      telemetry: Telemetry[F],
+      scope: String,
+      metricName: String,
+      description: String
+  ): F[Histogram[F, Double]] =
+    Async[F]
+      .defer(
+        telemetry
+          .meter(scope)
+          .flatMap(
+            _.histogram[Double](metricName)
+              .withUnit("s")
+              .withDescription(description)
+              .create
+          )
+      )
+      .recoverWith { case NonFatal(_) =>
+        Meter.noop[F].histogram[Double](metricName).create
+      }
+
+  /** Adds `traceparent` for `span`, unless the caller already set one or the span context is invalid.
+    *
+    * The header is written from the span context by hand rather than through a propagator, because the W3C
+    * format is four fixed fields and a two-line encoding here is easier to read — and to be sure of — than
+    * plumbing a `TextMapPropagator` through an sttp request. Any non-fatal failure reading the span context
+    * leaves `request` unchanged so tracing faults can never abort an outbound call.
+    */
+  def withTraceparent[F[_], O, R](
+      request: GenericRequest[O, R],
+      span: Span[F]
+  ): GenericRequest[O, R] =
+    try {
+      val context = span.context
+      if !context.isValid || request.headers.exists(_.is(TraceparentHeader)) then request
+      else {
+        val flags = if context.isSampled then "01" else "00"
+        val value = s"00-${context.traceIdHex}-${context.spanIdHex}-$flags"
+        request.header(TraceparentHeader, value)
+      }
+    } catch {
+      case NonFatal(_) => request
+    }
+
+  private enum TraceProgress[+A] {
+    case NotStarted
+    case Started
+    case Succeeded(value: A)
+    case Failed(error: Throwable)
+  }
+
+  /** Runs an outbound client call inside a `SpanKind.Client` span while isolating non-fatal tracing failures.
+    *
+    * Non-fatal sync and async failures during span acquisition, `spanRes.trace`, `onExit`, or span release
+    * are absorbed without aborting the outbound call or masking its response/error; fatal errors propagate.
+    * `run` receives `Some(span)` when the span was acquired and `None` when acquisition failed.
+    */
+  def traceClientCall[F[_]: Async, A](
+      tracer: Tracer[F],
+      spanName: String
+  )(run: Option[Span[F]] => F[A]): F[A] =
+    traceClientCall[F, A](tracer, spanName, (_, _) => Async[F].unit)(run)
+
+  /** Runs an outbound client call inside a `SpanKind.Client` span with an isolated `onExit` hook invoked
+    * before the span is released.
+    */
+  def traceClientCall[F[_]: Async, A](
+      tracer: Tracer[F],
+      spanName: String,
+      onExit: (Span[F], Outcome[F, Throwable, A]) => F[Unit]
+  )(run: Option[Span[F]] => F[A]): F[A] =
+    Async[F].uncancelable { poll =>
+      traceClientCallWithPoll[F, A](tracer, spanName, poll, onExit)((maybeSpan, p) =>
+        p(Async[F].defer(run(maybeSpan)))
+      )
+    }
+
+  /** Like [[traceClientCall]] for callers already inside an uncancelable region (such as `Resource.makeFull`)
+    * that must control cancellation via an existing [[Poll]].
+    */
+  def traceClientCallWithPoll[F[_]: Async, A](
+      tracer: Tracer[F],
+      spanName: String,
+      poll: Poll[F]
+  )(run: (Option[Span[F]], Poll[F]) => F[A]): F[A] =
+    traceClientCallWithPoll[F, A](tracer, spanName, poll, (_, _) => Async[F].unit)(run)
+
+  /** Like [[traceClientCall]] with an `onExit` hook for callers already inside an uncancelable region that
+    * must control cancellation via an existing [[Poll]].
+    */
+  def traceClientCallWithPoll[F[_]: Async, A](
+      tracer: Tracer[F],
+      spanName: String,
+      poll: Poll[F],
+      onExit: (Span[F], Outcome[F, Throwable, A]) => F[Unit]
+  )(run: (Option[Span[F]], Poll[F]) => F[A]): F[A] =
+    Async[F]
+      .defer(
+        tracer
+          .spanBuilder(spanName)
+          // `Client`, not the default `Internal`: a trace backend uses the kind to lay a trace out,
+          // and a call that leaves the process drawn as an internal step makes the picture wrong.
+          .withSpanKind(SpanKind.Client)
+          .build
+          .resource
+          .allocatedCase
+      )
+      .attempt
+      .flatMap {
+        case Left(NonFatal(_)) =>
+          Async[F].defer(run(None, poll))
+        case Left(fatal) =>
+          Async[F].raiseError(fatal)
+        case Right((spanRes, release)) =>
+          def releaseSafely(exitCase: Resource.ExitCase): F[Unit] =
+            Async[F].defer(release(exitCase)).recover { case NonFatal(_) => () }
+
+          val resolvedSpan: Either[Throwable, Span[F]] =
+            try Right(spanRes.span)
+            catch { case NonFatal(err) => Left(err) }
+
+          resolvedSpan match {
+            case Left(err) =>
+              releaseSafely(Resource.ExitCase.Errored(err)) *> Async[F].defer(run(None, poll))
+            case Right(span) =>
+              Ref.of[F, TraceProgress[A]](TraceProgress.NotStarted).flatMap { progress =>
+                val trackedRun: F[A] =
+                  progress.set(TraceProgress.Started) *>
+                    Async[F].defer(run(Some(span), poll)).attempt.flatMap {
+                      case Right(value) =>
+                        progress.set(TraceProgress.Succeeded(value)).as(value)
+                      case Left(error) =>
+                        progress.set(TraceProgress.Failed(error)) *> Async[F].raiseError(error)
+                    }
+
+                val scoped: F[A] =
+                  try spanRes.trace(trackedRun)
+                  catch { case NonFatal(_) => Async[F].defer(run(Some(span), poll)) }
+
+                val isolated: F[A] = scoped.handleErrorWith {
+                  case NonFatal(err) =>
+                    progress.get.flatMap {
+                      case TraceProgress.NotStarted => Async[F].defer(run(Some(span), poll))
+                      case TraceProgress.Succeeded(value) => Async[F].pure(value)
+                      case TraceProgress.Failed(primary) => Async[F].raiseError(primary)
+                      case TraceProgress.Started => Async[F].raiseError(err)
+                    }
+                  case fatal =>
+                    Async[F].raiseError(fatal)
+                }
+
+                isolated.guaranteeCase { exit =>
+                  val exitCase = exit match {
+                    case Outcome.Succeeded(_) => Resource.ExitCase.Succeeded
+                    case Outcome.Errored(error) => Resource.ExitCase.Errored(error)
+                    case Outcome.Canceled() => Resource.ExitCase.Canceled
+                  }
+
+                  val notifyExit = Async[F]
+                    .defer(onExit(span, exit))
+                    .recover { case NonFatal(_) => () }
+
+                  notifyExit.guarantee(releaseSafely(exitCase))
                 }
               }
           }
-        }
-    }
+      }
 
   private def classifyExit[F[_]: Async, T](
       exit: Outcome[F, Throwable, Response[T]],
@@ -224,52 +405,31 @@ object UpstreamInstrumentation {
     override def send[T](request: GenericRequest[T, Any & Effect[F]]): F[Response[T]] = {
       val name = spanNamesByMethod.getOrElse(request.method, s"${request.method.method} $upstream")
 
-      tracer
-        .spanBuilder(name)
-        // `Client`, not the default `Internal`: a trace backend uses the kind to lay a trace out,
-        // and a call that leaves the process drawn as an internal step makes the picture wrong.
-        .withSpanKind(SpanKind.Client)
-        .build
-        .use { span =>
-          Async[F].monotonic.flatMap { startedAt =>
-            val propagated = withTraceparent(request, span)
-            delegate.send(propagated).guaranteeCase { exit =>
-              for {
-                outcome <- classifyExit(exit, classify)
-                endedAt <- Async[F].monotonic
-                _ <- Async[F]
-                  .defer(
-                    duration.record(
-                      elapsedSeconds(startedAt, endedAt),
-                      metricAttrsByOutcome(outcome.ordinal)
-                    )
-                  )
-                  .handleError(_ => ())
-                _ <- Async[F]
-                  .defer(span.addAttributes(spanAttrsByOutcome(outcome.ordinal)))
-                  .handleError(_ => ())
-              } yield ()
-            }
-          }
+      Async[F].monotonic.flatMap { startedAt =>
+        traceClientCall[F, Response[T]](
+          tracer = tracer,
+          spanName = name,
+          onExit = (span, exit) =>
+            classifyExit(exit, classify).flatMap(outcome =>
+              span.addAttributes(spanAttrsByOutcome(outcome.ordinal))
+            )
+        ) { maybeSpan =>
+          val propagated = maybeSpan.fold(request)(withTraceparent(request, _))
+          delegate.send(propagated)
+        }.guaranteeCase { exit =>
+          for {
+            outcome <- classifyExit(exit, classify)
+            endedAt <- Async[F].monotonic
+            _ <- Async[F]
+              .defer(
+                duration.record(
+                  elapsedSeconds(startedAt, endedAt),
+                  metricAttrsByOutcome(outcome.ordinal)
+                )
+              )
+              .recover { case NonFatal(_) => () }
+          } yield ()
         }
-    }
-
-    /** Adds `traceparent` for this span, unless the caller already set one.
-      *
-      * The header is written from the span context by hand rather than through a propagator, because the W3C
-      * format is four fixed fields and a two-line encoding here is easier to read — and to be sure of — than
-      * plumbing a `TextMapPropagator` through an sttp request.
-      */
-    private def withTraceparent[T](
-        request: GenericRequest[T, Any & Effect[F]],
-        span: org.typelevel.otel4s.trace.Span[F]
-    ): GenericRequest[T, Any & Effect[F]] = {
-      val context = span.context
-      if !context.isValid || request.headers.exists(_.is(TraceparentHeader)) then request
-      else {
-        val flags = if context.isSampled then "01" else "00"
-        val value = s"00-${context.traceIdHex}-${context.spanIdHex}-$flags"
-        request.header(TraceparentHeader, value)
       }
     }
   }

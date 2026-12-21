@@ -1,5 +1,7 @@
 package kui.cluster.api
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
@@ -274,6 +276,9 @@ object ClusterWriteRoutes {
       ContextKeys.Operation -> operation
     ) ++ clusterId.map(id => ContextKeys.ClusterId -> id.value) ++ extra
 
+  private def safeLog[F[_]: Async](effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
+
   /** The permission gate, as one value, so that three routes cannot check it three slightly different ways —
     * or, as has happened elsewhere in this project, so that the third route cannot forget.
     */
@@ -286,13 +291,13 @@ object ClusterWriteRoutes {
   )(action: => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
     if permitted(principal) then action
     else
-      logger
-        .warn(actorContext(principal, operation, clusterId, Map("outcome" -> "forbidden")))(
+      safeLog(
+        logger.warn(actorContext(principal, operation, clusterId, Map("outcome" -> "forbidden")))(
           s"refused $operation: caller lacks $RequiredPermission"
         )
-        .as(
-          Left(ApplicationError.Forbidden(s"changing a cluster requires $RequiredPermission"): KuiError)
-        )
+      ).as(
+        Left(ApplicationError.Forbidden(s"changing a cluster requires $RequiredPermission"): KuiError)
+      )
 
   private def rejectInvalid[F[_]: Async, A](
       logger: StructuredLogger[F],
@@ -303,8 +308,8 @@ object ClusterWriteRoutes {
       message: String,
       extra: Map[String, String] = Map.empty
   ): F[Either[KuiError, A]] =
-    logger
-      .warn(
+    safeLog(
+      logger.warn(
         actorContext(
           principal,
           operation,
@@ -312,9 +317,9 @@ object ClusterWriteRoutes {
           extra ++ Map("outcome" -> "invalid", "error.code" -> error.code.wire)
         )
       )(message)
-      .as(Left(error))
+    ).as(Left(error))
 
-  private def logOutcome[F[_], A](
+  private def logOutcome[F[_]: Async, A](
       logger: StructuredLogger[F],
       principal: Principal,
       operation: String,
@@ -327,23 +332,27 @@ object ClusterWriteRoutes {
   ): F[Unit] =
     result match {
       case Right(value) =>
-        logger.info(
-          actorContext(
-            principal,
-            operation,
-            successClusterId.fold(clusterId)(_(value)),
-            extra ++ successExtra(value)
-          )
-        )(s"$actionName audit")
+        safeLog(
+          logger.info(
+            actorContext(
+              principal,
+              operation,
+              successClusterId.fold(clusterId)(_(value)),
+              extra ++ successExtra(value)
+            )
+          )(s"$actionName audit")
+        )
       case Left(error) =>
-        logger.warn(
-          actorContext(
-            principal,
-            operation,
-            clusterId,
-            extra ++ Map("outcome" -> "failed", "error.code" -> error.code.wire)
-          )
-        )(s"$actionName failed")
+        safeLog(
+          logger.warn(
+            actorContext(
+              principal,
+              operation,
+              clusterId,
+              extra ++ Map("outcome" -> "failed", "error.code" -> error.code.wire)
+            )
+          )(s"$actionName failed")
+        )
     }
 
   /** The unsaved profile a connection test is run against.

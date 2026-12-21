@@ -152,7 +152,6 @@ private[config] object StoreConfigSection {
     val single = layers.first("kui.store.encryptionKey")
     val many = layers.first("kui.store.encryptionKeys")
     val activeEntry = layers.first("kui.store.encryptionKeyId")
-    val activeSource = activeEntry.map(_._1)
 
     (single, many) match {
       case (Some(_), Some((source, _))) =>
@@ -166,63 +165,10 @@ private[config] object StoreConfigSection {
         )
 
       case (Some((source, raw)), None) =>
-        val id = activeEntry.map(_._2.trim).getOrElse(StoreConfig.DefaultKeyId)
-        val idValid = id.matches(EncryptionKey.IdPattern)
-        val idCheck: Problems[String] =
-          if idValid then id.validNel
-          else
-            ConfigProblem(
-              "kui.store.encryptionKeyId",
-              s"the key id does not match ${EncryptionKey.IdPattern}",
-              activeSource.getOrElse(source)
-            ).invalidNel
-        val materialCheck: F[Problems[Secret[String]]] =
-          SecretRef.resolve[F](SecretRef.parse(raw), layers.env).map {
-            case Left(problem) => ConfigProblem("kui.store.encryptionKey", problem, source).invalidNel
-            case Right(secret) =>
-              val checkId = if idValid then id else StoreConfig.DefaultKeyId
-              EncryptionKey.fromBase64(checkId, secret.value) match {
-                case Right(_) => secret.validNel
-                case Left(StoreError.InvalidKeyMaterial(_, why)) =>
-                  ConfigProblem("kui.store.encryptionKey", why, source).invalidNel
-                case Left(other) =>
-                  ConfigProblem("kui.store.encryptionKey", other.message, source).invalidNel
-              }
-          }
-        materialCheck.map { resolvedSecret =>
-          (resolvedSecret, idCheck).mapN((secret, validId) =>
-            Some(StoreEncryptionConfig(Map(validId -> secret), validId))
-          )
-        }
+        decodeSingleEncryptionKey[F](layers, source, raw, activeEntry)
 
       case (None, Some((source, raw))) =>
-        val activeId = activeEntry.map(_._2.trim).filter(_.nonEmpty)
-        parseKeyList(raw, source) match {
-          case Validated.Invalid(problems) =>
-            Async[F].pure(Validated.Invalid(problems))
-          case Validated.Valid(keys) =>
-            val checkedActive: Problems[String] = activeId match {
-              case None =>
-                ConfigProblem(
-                  "kui.store.encryptionKeyId",
-                  s"is required with kui.store.encryptionKeys; it names which of ${keys.keys.toList.sorted
-                      .mkString(", ")} new writes use",
-                  activeSource.getOrElse(ConfigSourceName.Default)
-                ).invalidNel
-              case Some(id) if keys.contains(id) => id.validNel
-              case Some(id) =>
-                ConfigProblem(
-                  "kui.store.encryptionKeyId",
-                  s"'$id' is not among the configured key ids (${keys.keys.toList.sorted.mkString(", ")})",
-                  activeSource.getOrElse(source)
-                ).invalidNel
-            }
-            resolveStoreKeyRefs[F](keys, "kui.store.encryptionKeys", source, layers.env).map { resolved =>
-              (resolved, checkedActive).mapN((resolvedKeys, id) =>
-                Some(StoreEncryptionConfig(resolvedKeys, id))
-              )
-            }
-        }
+        decodeEncryptionKeyList[F](layers, source, raw, activeEntry)
 
       case (None, None) =>
         activeEntry match {
@@ -240,6 +186,71 @@ private[config] object StoreConfigSection {
     }
   }
 
+  private def decodeSingleEncryptionKey[F[_]: Async](
+      layers: Layers,
+      source: ConfigSourceName,
+      raw: String,
+      activeEntry: Option[(ConfigSourceName, String)]
+  ): F[Problems[Option[StoreEncryptionConfig]]] = {
+    val id = activeEntry.map(_._2.trim).getOrElse(StoreConfig.DefaultKeyId)
+    val idValid = id.matches(EncryptionKey.IdPattern)
+    val idCheck: Problems[String] =
+      if idValid then id.validNel
+      else
+        ConfigProblem(
+          "kui.store.encryptionKeyId",
+          s"the key id does not match ${EncryptionKey.IdPattern}",
+          activeEntry.map(_._1).getOrElse(source)
+        ).invalidNel
+    val checkId = if idValid then id else StoreConfig.DefaultKeyId
+    resolveEncryptionKey[F](
+      id = checkId,
+      ref = SecretRef.parse(raw),
+      configKey = "kui.store.encryptionKey",
+      source = source,
+      env = layers.env,
+      formatInvalidMaterial = identity
+    ).map { resolvedSecret =>
+      (resolvedSecret, idCheck).mapN((secret, validId) =>
+        Some(StoreEncryptionConfig(Map(validId -> secret), validId))
+      )
+    }
+  }
+
+  private def decodeEncryptionKeyList[F[_]: Async](
+      layers: Layers,
+      source: ConfigSourceName,
+      raw: String,
+      activeEntry: Option[(ConfigSourceName, String)]
+  ): F[Problems[Option[StoreEncryptionConfig]]] = {
+    val activeSource = activeEntry.map(_._1)
+    val activeId = activeEntry.map(_._2.trim).filter(_.nonEmpty)
+    parseKeyList(raw, source) match {
+      case Validated.Invalid(problems) =>
+        Async[F].pure(Validated.Invalid(problems))
+      case Validated.Valid(keys) =>
+        val checkedActive: Problems[String] = activeId match {
+          case None =>
+            ConfigProblem(
+              "kui.store.encryptionKeyId",
+              s"is required with kui.store.encryptionKeys; it names which of ${keys.keys.toList.sorted
+                  .mkString(", ")} new writes use",
+              activeSource.getOrElse(ConfigSourceName.Default)
+            ).invalidNel
+          case Some(id) if keys.contains(id) => id.validNel
+          case Some(id) =>
+            ConfigProblem(
+              "kui.store.encryptionKeyId",
+              s"'$id' is not among the configured key ids (${keys.keys.toList.sorted.mkString(", ")})",
+              activeSource.getOrElse(source)
+            ).invalidNel
+        }
+        resolveStoreKeyRefs[F](keys, "kui.store.encryptionKeys", source, layers.env).map { resolved =>
+          (resolved, checkedActive).mapN((resolvedKeys, id) => Some(StoreEncryptionConfig(resolvedKeys, id)))
+        }
+    }
+  }
+
   private def resolveStoreKeyRefs[F[_]: Async](
       refs: Map[String, SecretRef],
       key: String,
@@ -249,19 +260,36 @@ private[config] object StoreConfigSection {
     refs.toList
       .sortBy(_._1)
       .traverse { (id, ref) =>
-        SecretRef.resolve[F](ref, env).map {
-          case Left(problem) => ConfigProblem(key, problem, source).invalidNel
-          case Right(secret) =>
-            EncryptionKey.fromBase64(id, secret.value) match {
-              case Right(_) => (id -> secret).validNel
-              case Left(StoreError.InvalidKeyMaterial(_, why)) =>
-                ConfigProblem(key, s"key '$id': $why", source).invalidNel
-              case Left(other) =>
-                ConfigProblem(key, other.message, source).invalidNel
-            }
-        }
+        resolveEncryptionKey[F](
+          id = id,
+          ref = ref,
+          configKey = key,
+          source = source,
+          env = env,
+          formatInvalidMaterial = why => s"key '$id': $why"
+        ).map(_.map(id -> _))
       }
       .map(_.sequence.map(_.toMap))
+
+  private def resolveEncryptionKey[F[_]: Async](
+      id: String,
+      ref: SecretRef,
+      configKey: String,
+      source: ConfigSourceName,
+      env: Map[String, String],
+      formatInvalidMaterial: String => String
+  ): F[Problems[Secret[String]]] =
+    SecretRef.resolve[F](ref, env).map {
+      case Left(problem) => ConfigProblem(configKey, problem, source).invalidNel
+      case Right(secret) =>
+        EncryptionKey.fromBase64(id, secret.value) match {
+          case Right(_) => secret.validNel
+          case Left(StoreError.InvalidKeyMaterial(_, why)) =>
+            ConfigProblem(configKey, formatInvalidMaterial(why), source).invalidNel
+          case Left(other) =>
+            ConfigProblem(configKey, other.message, source).invalidNel
+        }
+    }
 
   /** `id:base64,id:base64`. The material is never echoed, whatever went wrong. */
   private def parseKeyList(raw: String, source: ConfigSourceName): Problems[Map[String, SecretRef]] = {
@@ -324,18 +352,10 @@ private[config] object StoreConfigSection {
         ).invalidNel
       else ().validNel
 
-    val envPropertiesRule = layers.envNamesUnder("kui.store.kafka.properties") match {
-      case Nil => ().validNel
-      case names =>
-        ConfigProblem(
-          "kui.store.kafka.properties",
-          s"cannot be set from the environment (${names.mkString(", ")}); a Kafka property name contains " +
-            "dots that the KUI_* mapping cannot round-trip, so raw properties are read from a YAML file " +
-            "only. A secret inside properties still uses env:NAME, which travels through the environment " +
-            "as a value rather than as a key",
-          ConfigSourceName.Env
-        ).invalidNel
-    }
+    val envPropertiesRule = ConfigLayers.rejectEnvironmentProperties(
+      "kui.store.kafka.properties",
+      layers.envNamesUnder("kui.store.kafka.properties")
+    )
 
     (isrRule, keyRule, envPropertiesRule).mapN((_, _, _) => ())
   }

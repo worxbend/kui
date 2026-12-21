@@ -1,5 +1,7 @@
 package kui.observability
 
+import scala.util.control.NonFatal
+
 import cats.Monad
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
@@ -47,12 +49,14 @@ object KuiLogger {
       telemetry: Telemetry[F],
       instrumentation: String
   ): F[StructuredLogger[F]] =
-    for {
-      logger <- make[F](serviceName)
-      tracer <- telemetry.tracer(instrumentation)
-    } yield {
-      given Tracer[F] = tracer
-      spanAware[F](logger)
+    make[F](serviceName).flatMap { logger =>
+      Sync[F]
+        .defer(telemetry.tracer(instrumentation))
+        .map { tracer =>
+          given Tracer[F] = tracer
+          spanAware[F](logger)
+        }
+        .recover { case NonFatal(_) => logger }
     }
 
   /** Wraps a logger so that every entry it produces carries `trace_id` and `span_id` for the span that is
@@ -86,33 +90,47 @@ object KuiLogger {
   private def mergeSpanIds[F[_]: {Sync, Tracer}](ctx: Map[String, String])(
       emit: Map[String, String] => F[Unit]
   ): F[Unit] =
-    MdcBridge.currentSpanIds[F].flatMap { ids =>
-      val merged =
-        if ids.isEmpty then ctx
-        else if ctx.isEmpty then ids
-        else ctx ++ ids
-      emit(merged)
-    }
+    Sync[F]
+      .defer(MdcBridge.currentSpanIds[F])
+      .recover { case NonFatal(_) => Map.empty[String, String] }
+      .flatMap { ids =>
+        val merged =
+          if ids.isEmpty then ctx
+          else if ctx.isEmpty then ids
+          else ctx ++ ids
+        emit(merged)
+      }
 
-  final private class SpanAwareLogger[F[_]: {Sync, Tracer}](under: StructuredLogger[F])
+  abstract private class SpanAwareBase[F[_]: {Sync, Tracer}](under: StructuredLogger[F])
       extends StructuredLogger[F] {
 
-    def trace(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.trace(_)(msg))
-    def debug(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.debug(_)(msg))
-    def info(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.info(_)(msg))
-    def warn(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.warn(_)(msg))
-    def error(ctx: Map[String, String])(msg: => String): F[Unit] = mergeSpanIds(ctx)(under.error(_)(msg))
+    protected def emitTrace(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
+      mergeSpanIds(ctx)(emit)
+    protected def emitDebug(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
+      mergeSpanIds(ctx)(emit)
+    protected def emitInfo(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
+      mergeSpanIds(ctx)(emit)
+    protected def emitWarn(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
+      mergeSpanIds(ctx)(emit)
+    protected def emitError(ctx: Map[String, String])(emit: Map[String, String] => F[Unit]): F[Unit] =
+      mergeSpanIds(ctx)(emit)
+
+    def trace(ctx: Map[String, String])(msg: => String): F[Unit] = emitTrace(ctx)(under.trace(_)(msg))
+    def debug(ctx: Map[String, String])(msg: => String): F[Unit] = emitDebug(ctx)(under.debug(_)(msg))
+    def info(ctx: Map[String, String])(msg: => String): F[Unit] = emitInfo(ctx)(under.info(_)(msg))
+    def warn(ctx: Map[String, String])(msg: => String): F[Unit] = emitWarn(ctx)(under.warn(_)(msg))
+    def error(ctx: Map[String, String])(msg: => String): F[Unit] = emitError(ctx)(under.error(_)(msg))
 
     def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      mergeSpanIds(ctx)(under.trace(_, t)(msg))
+      emitTrace(ctx)(under.trace(_, t)(msg))
     def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      mergeSpanIds(ctx)(under.debug(_, t)(msg))
+      emitDebug(ctx)(under.debug(_, t)(msg))
     def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      mergeSpanIds(ctx)(under.info(_, t)(msg))
+      emitInfo(ctx)(under.info(_, t)(msg))
     def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      mergeSpanIds(ctx)(under.warn(_, t)(msg))
+      emitWarn(ctx)(under.warn(_, t)(msg))
     def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      mergeSpanIds(ctx)(under.error(_, t)(msg))
+      emitError(ctx)(under.error(_, t)(msg))
 
     def trace(msg: => String): F[Unit] = trace(Map.empty[String, String])(msg)
     def debug(msg: => String): F[Unit] = debug(Map.empty[String, String])(msg)
@@ -127,8 +145,12 @@ object KuiLogger {
     def error(t: Throwable)(msg: => String): F[Unit] = error(Map.empty[String, String], t)(msg)
   }
 
+  final private class SpanAwareLogger[F[_]: {Sync, Tracer}](under: StructuredLogger[F])
+      extends SpanAwareBase[F](under)
+
   final private class SelfAwareSpanAwareLogger[F[_]: {Sync, Tracer}](under: SelfAwareStructuredLogger[F])
-      extends SelfAwareStructuredLogger[F] {
+      extends SpanAwareBase[F](under)
+      with SelfAwareStructuredLogger[F] {
 
     private def whenEnabled(enabled: F[Boolean])(run: => F[Unit]): F[Unit] =
       enabled.ifM(run, Sync[F].unit)
@@ -139,39 +161,30 @@ object KuiLogger {
     def isWarnEnabled: F[Boolean] = under.isWarnEnabled
     def isErrorEnabled: F[Boolean] = under.isErrorEnabled
 
-    def trace(ctx: Map[String, String])(msg: => String): F[Unit] =
-      whenEnabled(under.isTraceEnabled)(mergeSpanIds(ctx)(under.trace(_)(msg)))
-    def debug(ctx: Map[String, String])(msg: => String): F[Unit] =
-      whenEnabled(under.isDebugEnabled)(mergeSpanIds(ctx)(under.debug(_)(msg)))
-    def info(ctx: Map[String, String])(msg: => String): F[Unit] =
-      whenEnabled(under.isInfoEnabled)(mergeSpanIds(ctx)(under.info(_)(msg)))
-    def warn(ctx: Map[String, String])(msg: => String): F[Unit] =
-      whenEnabled(under.isWarnEnabled)(mergeSpanIds(ctx)(under.warn(_)(msg)))
-    def error(ctx: Map[String, String])(msg: => String): F[Unit] =
-      whenEnabled(under.isErrorEnabled)(mergeSpanIds(ctx)(under.error(_)(msg)))
+    override protected def emitTrace(ctx: Map[String, String])(
+        emit: Map[String, String] => F[Unit]
+    ): F[Unit] =
+      whenEnabled(under.isTraceEnabled)(mergeSpanIds(ctx)(emit))
 
-    def trace(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      whenEnabled(under.isTraceEnabled)(mergeSpanIds(ctx)(under.trace(_, t)(msg)))
-    def debug(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      whenEnabled(under.isDebugEnabled)(mergeSpanIds(ctx)(under.debug(_, t)(msg)))
-    def info(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      whenEnabled(under.isInfoEnabled)(mergeSpanIds(ctx)(under.info(_, t)(msg)))
-    def warn(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      whenEnabled(under.isWarnEnabled)(mergeSpanIds(ctx)(under.warn(_, t)(msg)))
-    def error(ctx: Map[String, String], t: Throwable)(msg: => String): F[Unit] =
-      whenEnabled(under.isErrorEnabled)(mergeSpanIds(ctx)(under.error(_, t)(msg)))
+    override protected def emitDebug(ctx: Map[String, String])(
+        emit: Map[String, String] => F[Unit]
+    ): F[Unit] =
+      whenEnabled(under.isDebugEnabled)(mergeSpanIds(ctx)(emit))
 
-    def trace(msg: => String): F[Unit] = trace(Map.empty[String, String])(msg)
-    def debug(msg: => String): F[Unit] = debug(Map.empty[String, String])(msg)
-    def info(msg: => String): F[Unit] = info(Map.empty[String, String])(msg)
-    def warn(msg: => String): F[Unit] = warn(Map.empty[String, String])(msg)
-    def error(msg: => String): F[Unit] = error(Map.empty[String, String])(msg)
+    override protected def emitInfo(ctx: Map[String, String])(
+        emit: Map[String, String] => F[Unit]
+    ): F[Unit] =
+      whenEnabled(under.isInfoEnabled)(mergeSpanIds(ctx)(emit))
 
-    def trace(t: Throwable)(msg: => String): F[Unit] = trace(Map.empty[String, String], t)(msg)
-    def debug(t: Throwable)(msg: => String): F[Unit] = debug(Map.empty[String, String], t)(msg)
-    def info(t: Throwable)(msg: => String): F[Unit] = info(Map.empty[String, String], t)(msg)
-    def warn(t: Throwable)(msg: => String): F[Unit] = warn(Map.empty[String, String], t)(msg)
-    def error(t: Throwable)(msg: => String): F[Unit] = error(Map.empty[String, String], t)(msg)
+    override protected def emitWarn(ctx: Map[String, String])(
+        emit: Map[String, String] => F[Unit]
+    ): F[Unit] =
+      whenEnabled(under.isWarnEnabled)(mergeSpanIds(ctx)(emit))
+
+    override protected def emitError(ctx: Map[String, String])(
+        emit: Map[String, String] => F[Unit]
+    ): F[Unit] =
+      whenEnabled(under.isErrorEnabled)(mergeSpanIds(ctx)(emit))
   }
 
   /** [[withContext]] plus `trace_id` and `span_id` for the span that is current when this is called.

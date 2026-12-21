@@ -81,11 +81,13 @@ object LatencySeries {
     */
   def over(range: ThroughputRange, endingAt: Instant, samples: List[LatencySample]): LatencySeries = {
     val (from, to, buckets) = Bucketing.over(range, endingAt, samples, _.at) { (start, inBucket) =>
-      LatencyBucket(
-        startingAt = start,
-        produceP99Millis = Bucketing.worst(inBucket.flatMap(_.produceP99Millis)),
-        fetchP99Millis = Bucketing.worst(inBucket.flatMap(_.fetchP99Millis))
-      )
+      if inBucket.isEmpty then LatencyBucket(start, None, None)
+      else
+        LatencyBucket(
+          startingAt = start,
+          produceP99Millis = Bucketing.worstOf(inBucket)(_.produceP99Millis),
+          fetchP99Millis = Bucketing.worstOf(inBucket)(_.fetchP99Millis)
+        )
     }
 
     LatencySeries(range, from, to, buckets)

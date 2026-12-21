@@ -6,8 +6,10 @@ import java.nio.file.{Files, Path}
 import scala.io.Source
 import scala.util.Using
 
+import cats.effect.IO
 import io.circe.Json
 import io.circe.parser.parse
+import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger, StructuredLogger}
 
 /** Reads a committed golden file out of `libs/config/test/resources/store` and parses it.
   *
@@ -50,6 +52,92 @@ object StoreFixtures {
     val _ = Files.createDirectories(target.getParent)
     write(target, contents)
   }
+
+  /** Wraps a `StructuredLogger[IO]` (such as `FakeStructuredLogger[IO]`) as a `LoggerFactory[IO]` so store
+    * suites share one adapter instead of duplicating the 20+ `SelfAwareStructuredLogger` forwarding methods.
+    */
+  def loggerFactory(logger: StructuredLogger[IO]): LoggerFactory[IO] = {
+    val selfAware: SelfAwareStructuredLogger[IO] = new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(true)
+      def isDebugEnabled: IO[Boolean] = IO.pure(true)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      def trace(message: => String): IO[Unit] = logger.trace(message)
+      def debug(message: => String): IO[Unit] = logger.debug(message)
+      def info(message: => String): IO[Unit] = logger.info(message)
+      def warn(message: => String): IO[Unit] = logger.warn(message)
+      def error(message: => String): IO[Unit] = logger.error(message)
+
+      def trace(t: Throwable)(message: => String): IO[Unit] = logger.trace(t)(message)
+      def debug(t: Throwable)(message: => String): IO[Unit] = logger.debug(t)(message)
+      def info(t: Throwable)(message: => String): IO[Unit] = logger.info(t)(message)
+      def warn(t: Throwable)(message: => String): IO[Unit] = logger.warn(t)(message)
+      def error(t: Throwable)(message: => String): IO[Unit] = logger.error(t)(message)
+
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = logger.trace(ctx)(message)
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = logger.debug(ctx)(message)
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = logger.info(ctx)(message)
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = logger.warn(ctx)(message)
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = logger.error(ctx)(message)
+
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.trace(ctx, t)(message)
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.debug(ctx, t)(message)
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.info(ctx, t)(message)
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.warn(ctx, t)(message)
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
+        logger.error(ctx, t)(message)
+    }
+
+    new LoggerFactory[IO] {
+      def getLoggerFromName(name: String): SelfAwareStructuredLogger[IO] = selfAware
+      def fromName(name: String): IO[SelfAwareStructuredLogger[IO]] = IO.pure(selfAware)
+    }
+  }
+
+  /** A structured logger whose every log method executes `action` (raising an `IO` error or throwing
+    * synchronously) so store logging-isolation tests can verify non-fatal isolation uniformly.
+    */
+  def failingLogger(action: => IO[Unit]): SelfAwareStructuredLogger[IO] =
+    new SelfAwareStructuredLogger[IO] {
+      def isTraceEnabled: IO[Boolean] = IO.pure(true)
+      def isDebugEnabled: IO[Boolean] = IO.pure(true)
+      def isInfoEnabled: IO[Boolean] = IO.pure(true)
+      def isWarnEnabled: IO[Boolean] = IO.pure(true)
+      def isErrorEnabled: IO[Boolean] = IO.pure(true)
+
+      def trace(message: => String): IO[Unit] = action
+      def debug(message: => String): IO[Unit] = action
+      def info(message: => String): IO[Unit] = action
+      def warn(message: => String): IO[Unit] = action
+      def error(message: => String): IO[Unit] = action
+
+      def trace(t: Throwable)(message: => String): IO[Unit] = action
+      def debug(t: Throwable)(message: => String): IO[Unit] = action
+      def info(t: Throwable)(message: => String): IO[Unit] = action
+      def warn(t: Throwable)(message: => String): IO[Unit] = action
+      def error(t: Throwable)(message: => String): IO[Unit] = action
+
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = action
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = action
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = action
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = action
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = action
+
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = action
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = action
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = action
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = action
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = action
+    }
+
+  def failingLoggerFactory(action: => IO[Unit]): LoggerFactory[IO] =
+    loggerFactory(failingLogger(action))
 
   private def read(resource: String): String =
     Using.resource(

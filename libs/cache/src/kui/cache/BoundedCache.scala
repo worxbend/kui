@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.duration.FiniteDuration
 
-import cats.effect.kernel.Outcome
+import cats.effect.kernel.{Outcome, Poll}
 import cats.effect.std.Mutex
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Clock, Deferred, Ref, Resource, Sync}
@@ -189,35 +189,31 @@ object BoundedCache {
       lock: Mutex[F]
   ) extends TypedBoundedCache[F, K, E, V] {
 
+    private type Flight = Deferred[F, Option[FlightOutcome[E, V]]]
+
     /** Monotonically advances Caffeine's ticker without moving backwards under concurrent fibers. */
     private def advanceClock(c: AtomicLong, now: Long): Unit =
       if now > c.get() then {
         val _ = c.accumulateAndGet(now, Math.max)
       }
 
-    private def peek(key: K): F[Option[V]] =
+    private def withTicker[A](op: => A): F[A] =
       clock match {
-        case None => Sync[F].delay(Option(underlying.getIfPresent(key)))
+        case None => Sync[F].delay(op)
         case Some(c) =>
           Clock[F].monotonic.flatMap { d =>
             Sync[F].delay {
               advanceClock(c, d.toNanos)
-              Option(underlying.getIfPresent(key))
+              op
             }
           }
       }
 
+    private def peek(key: K): F[Option[V]] =
+      withTicker(Option(underlying.getIfPresent(key)))
+
     private def writeEntry(key: K, value: V): F[Unit] =
-      clock match {
-        case None => Sync[F].delay(underlying.put(key, value))
-        case Some(c) =>
-          Clock[F].monotonic.flatMap { d =>
-            Sync[F].delay {
-              advanceClock(c, d.toNanos)
-              underlying.put(key, value)
-            }
-          }
-      }
+      withTicker(underlying.put(key, value))
 
     def get(key: K): F[Option[V]] =
       peek(key).flatTap {
@@ -253,92 +249,112 @@ object BoundedCache {
     private[cache] def joinOrLoadEither(key: K)(load: => F[Either[E, V]]): F[Either[E, V]] =
       Async[F].uncancelable { poll =>
         Deferred[F, Option[FlightOutcome[E, V]]].flatMap { candidate =>
-          lock.lock
-            .surround(
-              inFlight
-                .modify { current =>
-                  current.get(key) match {
-                    case Some(running) => (current, Left(running))
-                    case None => (current.updated(key, candidate), Right(()))
-                  }
-                }
-            )
-            .flatMap {
-              case Left(running) =>
-                poll(running.get).flatMap {
-                  case Some(FlightOutcome.Value(value)) => metrics.hit.as(Right(value))
-                  case Some(FlightOutcome.Failed(error)) => metrics.miss.as(Left(error))
-                  case Some(FlightOutcome.Defect(failure)) =>
-                    metrics.miss >> Async[F].raiseError(failure)
-                  case None => poll(getOrLoadEither(key)(load))
-                }
-
-              case Right(()) =>
-                // The gate is the generation token. Publication, puts, and invalidation share this short
-                // lock; loaders never hold it while doing I/O, so unrelated keys still load concurrently.
-                // Only entries produced by `load` (`loaded == true`) are written back to Caffeine so a
-                // post-race `peek` hit never resets `expireAfterWrite`.
-                def complete(outcome: Option[(FlightOutcome[E, V], Boolean)]): F[Boolean] =
-                  lock.lock.surround {
-                    inFlight
-                      .modify { current =>
-                        if current.get(key).contains(candidate) then (current - key, true)
-                        else (current, false)
-                      }
-                      .flatMap {
-                        case false => candidate.complete(None).as(false)
-                        case true =>
-                          outcome
-                            .traverse_ {
-                              case (FlightOutcome.Value(value), true) => writeEntry(key, value)
-                              case _ => Async[F].unit
-                            }
-                            .guaranteeCase {
-                              case Outcome.Succeeded(_) =>
-                                candidate.complete(outcome.map(_._1)).void
-                              case Outcome.Errored(err) =>
-                                candidate.complete(Some(FlightOutcome.Defect(err))).void
-                              case Outcome.Canceled() =>
-                                candidate.complete(None).void
-                            }
-                            .as(true)
-                      }
-                  }
-
-                // Close the race between the fast-path miss and registering this flight: an earlier leader
-                // may have populated the cache before this caller won the empty slot.
-                val readThrough: F[(FlightOutcome[E, V], Boolean)] =
-                  peek(key).flatMap {
-                    case Some(value) => metrics.hit.as((FlightOutcome.Value(value), false))
-                    case None =>
-                      metrics.miss >> load.attempt.map {
-                        case Right(Right(value)) => (FlightOutcome.Value(value), true)
-                        case Right(Left(error)) => (FlightOutcome.Failed(error), false)
-                        case Left(defect) => (FlightOutcome.Defect(defect), false)
-                      }
-                  }
-
-                poll(readThrough.attempt)
-                  .onCancel(complete(None).void)
-                  .flatMap {
-                    case Left(defect) =>
-                      complete(Some((FlightOutcome.Defect(defect), false))).flatMap {
-                        case true => Async[F].raiseError(defect)
-                        case false => poll(getOrLoadEither(key)(load))
-                      }
-                    case Right(loaded) =>
-                      complete(Some(loaded)).flatMap {
-                        case true =>
-                          loaded._1 match {
-                            case FlightOutcome.Value(value) => Async[F].pure(Right(value))
-                            case FlightOutcome.Failed(error) => Async[F].pure(Left(error))
-                            case FlightOutcome.Defect(defect) => Async[F].raiseError(defect)
-                          }
-                        case false => poll(getOrLoadEither(key)(load))
-                      }
-                  }
-            }
+          claimOrJoinFlight(key, candidate).flatMap {
+            case Left(running) => awaitFlight(key, running, poll)(load)
+            case Right(()) => runLeaderFlight(key, candidate, poll)(load)
+          }
         }
+      }
+
+    private def claimOrJoinFlight(key: K, candidate: Flight): F[Either[Flight, Unit]] =
+      lock.lock.surround {
+        inFlight.modify { current =>
+          current.get(key) match {
+            case Some(running) => (current, Left(running))
+            case None => (current.updated(key, candidate), Right(()))
+          }
+        }
+      }
+
+    private def awaitFlight(
+        key: K,
+        running: Flight,
+        poll: Poll[F]
+    )(load: => F[Either[E, V]]): F[Either[E, V]] =
+      poll(running.get).flatMap {
+        case Some(outcome) => recordWaiterMetric(outcome) >> deliverOutcome(outcome)
+        case None => poll(getOrLoadEither(key)(load))
+      }
+
+    private def runLeaderFlight(
+        key: K,
+        candidate: Flight,
+        poll: Poll[F]
+    )(load: => F[Either[E, V]]): F[Either[E, V]] =
+      poll(readThrough(key)(load).attempt)
+        .onCancel(completeFlight(key, candidate, None).void)
+        .flatMap { result =>
+          val loaded: (FlightOutcome[E, V], Boolean) = result match {
+            case Left(defect) => (FlightOutcome.Defect(defect), false)
+            case Right(entry) => entry
+          }
+          completeFlight(key, candidate, Some(loaded)).flatMap {
+            case true => deliverOutcome(loaded._1)
+            case false => poll(getOrLoadEither(key)(load))
+          }
+        }
+
+    // Close the race between the fast-path miss and registering this flight: an earlier leader
+    // may have populated the cache before this caller won the empty slot.
+    private def readThrough(key: K)(load: => F[Either[E, V]]): F[(FlightOutcome[E, V], Boolean)] =
+      peek(key).flatMap {
+        case Some(value) => metrics.hit.as((FlightOutcome.Value(value), false))
+        case None =>
+          metrics.miss >> load.attempt.map {
+            case Right(Right(value)) => (FlightOutcome.Value(value), true)
+            case Right(Left(error)) => (FlightOutcome.Failed(error), false)
+            case Left(defect) => (FlightOutcome.Defect(defect), false)
+          }
+      }
+
+    // The gate is the generation token. Publication, puts, and invalidation share this short
+    // lock; loaders never hold it while doing I/O, so unrelated keys still load concurrently.
+    // Only entries produced by `load` (`loaded == true`) are written back to Caffeine so a
+    // post-race `peek` hit never resets `expireAfterWrite`.
+    private def completeFlight(
+        key: K,
+        candidate: Flight,
+        outcome: Option[(FlightOutcome[E, V], Boolean)]
+    ): F[Boolean] =
+      lock.lock.surround {
+        inFlight
+          .modify { current =>
+            if current.get(key).contains(candidate) then (current - key, true)
+            else (current, false)
+          }
+          .flatMap {
+            case false => candidate.complete(None).as(false)
+            case true => publishFlight(key, candidate, outcome).as(true)
+          }
+      }
+
+    private def publishFlight(
+        key: K,
+        candidate: Flight,
+        outcome: Option[(FlightOutcome[E, V], Boolean)]
+    ): F[Unit] =
+      outcome
+        .traverse_ {
+          case (FlightOutcome.Value(value), true) => writeEntry(key, value)
+          case _ => Async[F].unit
+        }
+        .guaranteeCase {
+          case Outcome.Succeeded(_) => candidate.complete(outcome.map(_._1)).void
+          case Outcome.Errored(err) => candidate.complete(Some(FlightOutcome.Defect(err))).void
+          case Outcome.Canceled() => candidate.complete(None).void
+        }
+
+    private def recordWaiterMetric(outcome: FlightOutcome[E, V]): F[Unit] =
+      outcome match {
+        case FlightOutcome.Value(_) => metrics.hit
+        case FlightOutcome.Failed(_) | FlightOutcome.Defect(_) => metrics.miss
+      }
+
+    private def deliverOutcome(outcome: FlightOutcome[E, V]): F[Either[E, V]] =
+      outcome match {
+        case FlightOutcome.Value(value) => Async[F].pure(Right(value))
+        case FlightOutcome.Failed(error) => Async[F].pure(Left(error))
+        case FlightOutcome.Defect(defect) => Async[F].raiseError(defect)
       }
 
     def put(key: K, value: V): F[Unit] = Async[F].uncancelable { _ =>
@@ -367,8 +383,8 @@ object BoundedCache {
       }
     }
 
-    def stats: F[CacheStats] = {
-      def readStats: CacheStats = {
+    def stats: F[CacheStats] =
+      withTicker {
         // Caffeine's own counters are approximate under concurrency and are enough for this: the numbers
         // exist to tell an operator whether the cache is helping, not to balance a ledger. `cleanUp` is
         // called first so that an eviction that has been decided but not yet applied is counted, which is
@@ -382,17 +398,5 @@ object BoundedCache {
           size = underlying.estimatedSize()
         )
       }
-
-      clock match {
-        case None => Sync[F].delay(readStats)
-        case Some(c) =>
-          Clock[F].monotonic.flatMap { d =>
-            Sync[F].delay {
-              advanceClock(c, d.toNanos)
-              readStats
-            }
-          }
-      }
-    }
   }
 }

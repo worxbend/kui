@@ -329,6 +329,143 @@ final class OidcLoginUseCaseSuite extends KuiIOSuite {
     }
   }
 
+  test("an in-flight cancellation during OIDC code exchange cancels cleanly and records Unknown") {
+    TestControl.executeEmbed {
+      for {
+        exchangeStarted <- Deferred[IO, Unit]
+        tokens <- SingleUseTokens.make[IO, PendingLogin]()
+        audit <- RecordingAudit.make
+        logger <- FakeStructuredLogger[IO]
+        blockingProvider = new OidcProviderPort[IO] {
+          def start(state: String): IO[Either[KuiError, (String, PendingLogin)]] =
+            IO.pure(Right(("https://accounts.example.com/authorize?state=" + state, waiting)))
+          def complete(code: String, pending: PendingLogin): IO[Either[KuiError, Identity]] =
+            exchangeStarted.complete(()) >> IO.never
+        }
+        useCase = new OidcLoginUseCase[IO](oidcConfig(), blockingProvider, tokens, audit, logger)
+        started <- useCase.start()
+        state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+        running <- useCase.complete("the-code", state).start
+        _ <- exchangeStarted.get
+        _ <- running.cancel
+        outcome <- running.join
+        entries <- audit.entries.get
+      } yield {
+        assert(outcome.isCanceled, s"expected canceled fiber, got $outcome")
+        assertEquals(
+          entries.map(e => (e.event, e.subject, e.outcome)),
+          List((AuthenticationEvent.OidcCallback, "unknown", MutationOutcome.Unknown))
+        )
+      }
+    }
+  }
+
+  test("a cancellation requested during state redemption still audits the consumed state") {
+    TestControl.executeEmbed {
+      for {
+        redeemStarted <- Deferred[IO, Unit]
+        releaseRedeem <- Deferred[IO, Unit]
+        providerCalls <- Ref.of[IO, Int](0)
+        backing <- SingleUseTokens.make[IO, PendingLogin]()
+        gatedTokens = new SingleUseTokens[IO, PendingLogin] {
+          def issue(payload: PendingLogin, now: java.time.Instant): IO[Secret[String]] =
+            backing.issue(payload, now)
+          def mint: IO[Secret[String]] = backing.mint
+          def remember(token: Secret[String], payload: PendingLogin, now: java.time.Instant): IO[Unit] =
+            backing.remember(token, payload, now)
+          def redeem(token: Secret[String], now: java.time.Instant): IO[Option[PendingLogin]] =
+            redeemStarted.complete(()) >> releaseRedeem.get >> backing.redeem(token, now)
+        }
+        countingProvider = new OidcProviderPort[IO] {
+          def start(state: String): IO[Either[KuiError, (String, PendingLogin)]] =
+            IO.pure(Right(("https://accounts.example.com/authorize?state=" + state, waiting)))
+          def complete(code: String, pending: PendingLogin): IO[Either[KuiError, Identity]] =
+            providerCalls.update(_ + 1).as(Right(ada))
+        }
+        audit <- RecordingAudit.make
+        logger <- FakeStructuredLogger[IO]
+        useCase = new OidcLoginUseCase[IO](oidcConfig(), countingProvider, gatedTokens, audit, logger)
+        started <- useCase.start()
+        state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+        running <- useCase.complete("the-code", state).start
+        _ <- redeemStarted.get
+        cancelling <- running.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseRedeem.complete(())
+        _ <- cancelling.joinWithNever
+        outcome <- running.join
+        calls <- providerCalls.get
+        entries <- audit.entries.get
+        replay <- backing.redeem(state, IdentityFixtures.Now)
+      } yield {
+        assert(outcome.isCanceled, s"expected canceled fiber, got $outcome")
+        assertEquals(calls, 0, "provider.complete must not run when canceled before poll")
+        assertEquals(replay, None, "state was consumed before cancellation")
+        assertEquals(
+          entries.map(e => (e.event, e.subject, e.outcome)),
+          List((AuthenticationEvent.OidcCallback, "unknown", MutationOutcome.Unknown))
+        )
+      }
+    }
+  }
+
+  test(
+    "unhandled async and synchronous errors from provider.complete record Failed and preserve throwable identity"
+  ) {
+    val asyncBoom = new IllegalStateException("async token exchange crash")
+    val syncBoom = new IllegalArgumentException("sync token exchange crash")
+    val brokenAudit = new AuthAuditSink[IO] {
+      def record(entry: AuthenticationRecord): IO[Unit] =
+        IO.raiseError(new RuntimeException("audit sink down"))
+    }
+
+    def checkCase(label: String, boom: Throwable, failSync: Boolean): IO[Unit] = {
+      val explodingProvider = new OidcProviderPort[IO] {
+        def start(state: String): IO[Either[KuiError, (String, PendingLogin)]] =
+          IO.pure(Right(("https://accounts.example.com/authorize?state=" + state, waiting)))
+        def complete(code: String, pending: PendingLogin): IO[Either[KuiError, Identity]] =
+          if failSync then throw boom else IO.raiseError(boom)
+      }
+
+      for {
+        tokens <- SingleUseTokens.make[IO, PendingLogin]()
+        audit <- RecordingAudit.make
+        logger <- FakeStructuredLogger[IO]
+        useCase = new OidcLoginUseCase[IO](oidcConfig(), explodingProvider, tokens, audit, logger)
+        started <- useCase.start()
+        state = started.toOption.map(_.state).getOrElse(fail("start refused"))
+        raised <- useCase.complete("the-code", state).attempt
+        entries <- audit.entries.get
+
+        tokens2 <- SingleUseTokens.make[IO, PendingLogin]()
+        brokenSinkUseCase = new OidcLoginUseCase[IO](
+          oidcConfig(),
+          explodingProvider,
+          tokens2,
+          brokenAudit,
+          logger
+        )
+        started2 <- brokenSinkUseCase.start()
+        state2 = started2.toOption.map(_.state).getOrElse(fail("start refused"))
+        raisedWithBrokenSink <- brokenSinkUseCase.complete("the-code", state2).attempt
+      } yield {
+        assert(raised.left.exists(_ eq boom), s"$label: expected original throwable $boom, got $raised")
+        assert(
+          raisedWithBrokenSink.left.exists(_ eq boom),
+          s"$label: audit sink error masked primary throwable: $raisedWithBrokenSink"
+        )
+        assertEquals(
+          entries.map(e => (e.event, e.subject, e.outcome)),
+          List((AuthenticationEvent.OidcCallback, "unknown", MutationOutcome.Failed)),
+          clue = label
+        )
+      }
+    }
+
+    checkCase("async", asyncBoom, failSync = false) >>
+      checkCase("sync", syncBoom, failSync = true)
+  }
+
   /** Runs an assertion over every row of a table, in order, so a failure names the row that failed. */
   private def forEachRow[A](values: List[A])(check: A => IO[Unit]): IO[Unit] =
     values.foldLeft(IO.unit)((acc, value) => acc.flatMap(_ => check(value)))

@@ -6,7 +6,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import kui.contracts.Section
 import kui.http.principal.SecuredRoutes
-import kui.topic.application.{Planned, TopicAdminUseCase}
+import kui.topic.application.{ConfigAlterResult, Planned, TopicAdminUseCase}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.contract.dto.*
 import kui.topic.domain.{DeletionPlan, NewTopicSpec, PartitionPlan, TopicConfigChange}
@@ -90,12 +90,12 @@ object TopicAdminRoutes {
         case Left(error) => error.asLeft[TopicConfigResponse].pure[F]
         case Right(change) =>
           for {
-            answer <- admin.alterConfigWithReadBack(principal, cluster, topic, change)
+            answer <- admin.alterConfigResult(principal, cluster, topic, change)
             now <- Clock[F].realTimeInstant
           } yield answer.map {
-            case Right(view) =>
+            case ConfigAlterResult.ReadBack(view) =>
               TopicConfigResponse(Section.Ok(TopicMapping.configView(view), now))
-            case Left(readBackError) =>
+            case ConfigAlterResult.ReadBackUnavailable(readBackError) =>
               TopicConfigResponse(
                 Section.Unavailable(
                   TopicSections.reasonOf(readBackError),

@@ -6,6 +6,7 @@ import java.util.concurrent.CompletableFuture
 import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
+import cats.syntax.all.*
 import org.apache.kafka.clients.admin.{
   Admin,
   KuiClusterAdminResults,
@@ -21,11 +22,12 @@ import org.apache.kafka.common.errors.{
 }
 import org.apache.kafka.common.internals.KafkaFutureImpl
 import org.apache.kafka.common.{KafkaFuture, Node, TopicCollection, TopicPartitionInfo, Uuid}
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.kernel.error.ErrorCode
 import kui.kernel.{BrokerId, TopicName}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** `KafkaPartitionSweeper.sweep` itself — the listing, the chunking, and the refusal.
   *
@@ -336,6 +338,59 @@ final class KafkaPartitionSweepSuite extends KuiIOSuite {
       assert(pendingA.isCancelled, "awaited future a must be cancelled on fiber cancellation")
       assert(pendingB.isCancelled, "remaining future b must be cancelled on fiber cancellation")
       assert(pendingC.isCancelled, "remaining future c must be cancelled on fiber cancellation")
+    }
+  }
+
+  test("failingAndThrowingLoggerOnSuppressibleTopicFailureStillCompletesClusterSweep") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    val admin = cluster(
+      List("orders", "audit.internal"),
+      {
+        case "audit.internal" => Left(new TopicAuthorizationException("audit.internal"))
+        case name => Right(description(name, 3))
+      }
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        pool <- RecordingAdminPool(Some(admin))
+        sweeper = new KafkaPartitionSweeper[IO](pool, badLogger)
+        swept <- sweeper.sweep(connection)
+      } yield {
+        val sweep = swept.fold(err => fail(s"$label: expected Right sweep, got $err"), identity)
+        assertEquals(sweep.topics, 2, label)
+        assertEquals(sweep.described, 1, label)
+        assertEquals(sweep.unreadable, Set(TopicName.unsafe("audit.internal")), label)
+        assertEquals(sweep.complete, None, label)
+      }
     }
   }
 }

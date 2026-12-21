@@ -286,4 +286,68 @@ final class ConnectUseCasesSuite extends KuiIOSuite {
       assertEquals(nothing, Right(ConnectListing.NotConfigured))
     }
   }
+
+  test(
+    "connectors and operate use atomic resolve so concurrent removal after profile lookup cannot misclassify as InvalidState"
+  ) {
+    for {
+      worker <- FakeWorker.create()
+      logger <- FakeStructuredLogger[IO]
+      removed <- cats.effect.Ref.of[IO, Boolean](false)
+      base = new Source(Map((cluster, payments) -> worker))
+      atomicSource = new ClusterConnectSource[IO] {
+        def profileOf(id: ClusterId) = base.profileOf(id)
+        def all = base.all
+        // Simulate a split worker lookup observing post-removal absence if called separately.
+        def worker(id: ClusterId, connect: kui.kernel.ConnectName) = IO.pure(None)
+        override def resolve(
+            id: ClusterId
+        )(using
+            monad: cats.Monad[IO]
+        ): IO[
+          Either[
+            kui.kernel.error.KuiError,
+            (
+                ConnectProfileView,
+                kui.kernel.ConnectName => IO[Option[kui.connect.domain.ConnectWorkerPort[IO]]]
+            )
+          ]
+        ] =
+          removed.get.flatMap { isRemoved =>
+            if isRemoved then
+              IO.pure(
+                Left(
+                  kui.kernel.error.ApplicationError
+                    .NotFound("cluster", id.value, ErrorCode.ClusterNotFound)
+                )
+              )
+            else
+              base
+                .profileOf(id)
+                .map(_.map(view => (view, (connect: kui.kernel.ConnectName) => base.worker(id, connect))))
+          }
+      }
+      cases = ConnectUseCases.make[IO](
+        atomicSource,
+        MutationGuard.make[IO](atomicSource, ConnectorOperationSink.noop[IO], logger)
+      )
+      listedBeforeRemoval <- cases.connectors(caller, cluster, _ == payments)
+      operatedBeforeRemoval <- cases.operate(caller, cluster, payments, elastic, ConnectorOperation.Pause)
+      _ <- removed.set(true)
+      listedAfterRemoval <- cases.connectors(caller, cluster, _ == payments)
+      operatedAfterRemoval <- cases.operate(caller, cluster, payments, elastic, ConnectorOperation.Pause)
+    } yield {
+      listedBeforeRemoval match {
+        case Right(ConnectListing.Workers(reports)) =>
+          assertEquals(reports.map(_.facts.isRight), List(true))
+        case other => fail(s"expected healthy listing via atomic resolve, got $other")
+      }
+      assert(
+        operatedBeforeRemoval.isRight,
+        s"expected operate via atomic resolve to succeed, got $operatedBeforeRemoval"
+      )
+      assertEquals(listedAfterRemoval.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+      assertEquals(operatedAfterRemoval.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+    }
+  }
 }

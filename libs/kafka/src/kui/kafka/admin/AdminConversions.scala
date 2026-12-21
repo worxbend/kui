@@ -1,5 +1,7 @@
 package kui.kafka.admin
 
+import java.util.Locale
+
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
@@ -110,6 +112,58 @@ object AdminConversions {
 
   // ------------------------------------------------------------------ configuration
 
+  private val SensitiveConfigExactOrSuffixedTerms: Vector[String] = Vector(
+    "password",
+    "passphrase",
+    "passwd",
+    "sasl.jaas.config",
+    "ssl.keystore.key",
+    "ssl.keystore.certificate.chain",
+    "secret",
+    "secret.key",
+    "secret_key",
+    "secret-key",
+    "client.secret",
+    "master.key",
+    "master_key",
+    "master-key",
+    "private.key",
+    "private_key",
+    "private-key",
+    "api.key",
+    "apikey",
+    "api_key",
+    "api-key",
+    "basic.auth.user.info",
+    "token",
+    "credential",
+    "credentials",
+    "authorization"
+  )
+
+  private def matchesSensitiveTerm(lowered: String, term: String): Boolean =
+    lowered == term || (
+      lowered.length > term.length &&
+        lowered.endsWith(term) && {
+          val sep = lowered.charAt(lowered.length - term.length - 1)
+          sep == '.' || sep == '_' || sep == '-'
+        }
+    )
+
+  /** False-positive-safe name-based sensitivity check for broker configuration keys and synonyms.
+    *
+    * Matches known credential suffixes/exact keys (case-insensitive, trimmed, delimited by start-of-string or
+    * `.`, `_`, `-`) so custom broker/plugin/authorizer credentials and
+    * `config.providers.<name>.param.<secret|token|password|apikey>` entries are redacted even when a broker
+    * reports `isSensitive = false`, while avoiding broad substring matches that would hide non-sensitive
+    * settings such as `delegation.token.expiry.time.ms`, `password.encoder.iterations`, or
+    * `sasl.oauthbearer.assertion.private.key.file`.
+    */
+  private[admin] def isSensitiveConfigName(name: String): Boolean = {
+    val lowered = name.trim.toLowerCase(Locale.ROOT)
+    lowered.nonEmpty && SensitiveConfigExactOrSuffixedTerms.exists(matchesSensitiveTerm(lowered, _))
+  }
+
   def configSource(raw: jadmin.ConfigEntry.ConfigSource): ConfigSource = raw match {
     case jadmin.ConfigEntry.ConfigSource.DYNAMIC_BROKER_CONFIG => ConfigSource.DynamicBrokerConfig
     case jadmin.ConfigEntry.ConfigSource.DYNAMIC_DEFAULT_BROKER_CONFIG =>
@@ -122,29 +176,38 @@ object AdminConversions {
     case _ => ConfigSource.Unknown
   }
 
-  def synonym(raw: jadmin.ConfigEntry.ConfigSynonym): ConfigSynonym = ConfigSynonym(
-    name = raw.name,
-    value = Option(raw.value),
-    source = configSource(raw.source)
-  )
+  def synonym(raw: jadmin.ConfigEntry.ConfigSynonym): ConfigSynonym = {
+    val name = Option(raw.name).getOrElse("")
+    val sensitive = isSensitiveConfigName(name)
+    ConfigSynonym(
+      name = name,
+      value = if sensitive then None else Option(raw.value),
+      source = configSource(raw.source)
+    )
+  }
 
   /** One entry.
     *
     * A sensitive entry keeps `isSensitive = true` and `value = None`, always, and strips synonym values too:
-    * standard Kafka sends `null` for sensitive values, and enforcing the invariant unconditionally here
-    * guarantees a non-standard broker or proxy cannot leak a secret through either the entry or its synonyms.
+    * standard Kafka sends `null` for sensitive values, and enforcing the invariant unconditionally here (for
+    * both broker-flagged entries and known sensitive key names) guarantees a non-standard broker, proxy, or
+    * plugin/config-provider entry cannot leak a secret through either the entry or its synonyms.
     */
   def configEntry(raw: jadmin.ConfigEntry): ConfigEntry = {
-    val sensitive = raw.isSensitive
+    val name = Option(raw.name).getOrElse("")
+    val sensitive = raw.isSensitive || isSensitiveConfigName(name)
     val synonyms = Option(raw.synonyms).fold(List.empty[ConfigSynonym]) { list =>
-      list.asScala.iterator.map { rawSynonym =>
-        val converted = synonym(rawSynonym)
-        if sensitive then converted.copy(value = None) else converted
-      }.toList
+      list.asScala.iterator
+        .flatMap(Option(_))
+        .map { rawSynonym =>
+          val converted = synonym(rawSynonym)
+          if sensitive then converted.copy(value = None) else converted
+        }
+        .toList
     }
 
     ConfigEntry(
-      name = raw.name,
+      name = name,
       value = if sensitive then None else Option(raw.value),
       source = configSource(raw.source),
       isSensitive = sensitive,

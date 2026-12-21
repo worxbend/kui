@@ -12,6 +12,7 @@ import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -31,7 +32,7 @@ import kui.observability.Telemetry
 import kui.security.*
 import kui.security.rbac as rbac
 import kui.security.rbac.{Action, DefaultRole, RbacPolicy, Role}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** That the one write M1 ships is safe to expose to a wizard a milestone from now.
   *
@@ -1097,6 +1098,123 @@ final class ClusterWriteRoutesSuite extends CatsEffectSuite {
         assertEquals(code(response), Some(ErrorCode.Validation.wire))
         assert(!response.body.contains(sentinel), s"raw input echoed in 400 body: ${response.body}")
       }
+    }
+  }
+
+  test("failingAndThrowingLoggerPreserveWriteDeleteAndProbeStatusCodes") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    val conflict = ApplicationError.Remote(
+      ErrorCode.ConfigVersionConflict,
+      "the cluster was changed by someone else",
+      Nil
+    )
+
+    def serverWithLogger(
+        writes: ClusterWriteUseCaseStub,
+        routeLogger: StructuredLogger[IO],
+        permitted: Principal => Boolean = _ => true
+    ): Resource[IO, ClusterTestServer] =
+      OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
+        val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+        val codec = PrincipalCodec.inProcess[IO]
+
+        for {
+          interceptorLogger <- FakeStructuredLogger[IO]
+          rejections <- ClusterTestServer.rejectionCounter(testkit)
+          interceptors <- ClusterApi.interceptors[IO](telemetry, rejections, interceptorLogger)
+        } yield ClusterTestServer(
+          TapirStreamStubInterpreter(interceptors, StreamBackendStub[IO, Fs2Streams[IO]](summon))
+            .whenServerEndpointsRunLogic(
+              ClusterWriteRoutes[IO](
+                writes,
+                new ClusterFixtures.StubProbe(),
+                codec,
+                rejections,
+                routeLogger,
+                RbacGuard.allowAll[IO],
+                permitted
+              )
+            )
+            .backend(),
+          interceptorLogger,
+          codec,
+          testkit
+        )
+      }
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        _ <- serverWithLogger(new ClusterWriteUseCaseStub(), badLogger, permitted = underPolicy).use {
+          service =>
+            for {
+              putOk <- put(service)
+              putInvalidVersion <- put(service, ifMatch = Some("\"bad\""))
+              putInvalidBody <- put(service, body = request.copy(bootstrapServers = "bad").asJson)
+              putForbidden <- put(service, principal = Principal.Anonymous)
+              deleteOk <- remove(service)
+              deleteZero <- remove(service, ifMatch = Some("\"0\""))
+              deleteInvalidVersion <- remove(service, ifMatch = Some("\"bad\""))
+              deleteForbidden <- remove(service, principal = Principal.Anonymous)
+              probeOk <- test_connection(service)
+              probeInvalid <- test_connection(service, body = request.copy(bootstrapServers = "bad").asJson)
+              probeForbidden <- test_connection(service, principal = Principal.Anonymous)
+            } yield {
+              assertEquals(putOk.code.code, 200, s"$label putOk: ${putOk.body}")
+              assertEquals(putInvalidVersion.code.code, 400, s"$label putInvalidVersion")
+              assertEquals(putInvalidBody.code.code, 400, s"$label putInvalidBody")
+              assertEquals(putForbidden.code.code, 403, s"$label putForbidden")
+              assertEquals(deleteOk.code.code, 200, s"$label deleteOk: ${deleteOk.body}")
+              assertEquals(deleteZero.code.code, 400, s"$label deleteZero")
+              assertEquals(deleteInvalidVersion.code.code, 400, s"$label deleteInvalidVersion")
+              assertEquals(deleteForbidden.code.code, 403, s"$label deleteForbidden")
+              assertEquals(probeOk.code.code, 200, s"$label probeOk: ${probeOk.body}")
+              assertEquals(probeInvalid.code.code, 400, s"$label probeInvalid")
+              assertEquals(probeForbidden.code.code, 403, s"$label probeForbidden")
+            }
+        }
+        _ <- serverWithLogger(
+          new ClusterWriteUseCaseStub(answer = _ => Left(conflict), removal = Left(conflict)),
+          badLogger
+        ).use { service =>
+          for {
+            putConflict <- put(service)
+            deleteConflict <- remove(service)
+          } yield {
+            assertEquals(putConflict.code.code, 409, s"$label putConflict")
+            assertEquals(code(putConflict), Some(ErrorCode.ConfigVersionConflict.wire), label)
+            assertEquals(deleteConflict.code.code, 409, s"$label deleteConflict")
+            assertEquals(code(deleteConflict), Some(ErrorCode.ConfigVersionConflict.wire), label)
+          }
+        }
+      } yield ()
     }
   }
 }

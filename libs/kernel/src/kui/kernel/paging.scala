@@ -99,7 +99,7 @@ object PageToken {
   private val MaxLength: Int = 32 * 1024
 
   def from(raw: String): Either[ValidationError, PageToken] =
-    Checks.bounded("pageToken", MaxLength)(raw)
+    Checks.boundedNonBlankSingleLine("pageToken", MaxLength)(raw)
 
   /** Wraps a value that has already been validated somewhere else. Never call it on user input. */
   def unsafe(raw: String): PageToken = raw

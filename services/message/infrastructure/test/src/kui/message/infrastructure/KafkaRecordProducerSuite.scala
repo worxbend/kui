@@ -1,21 +1,27 @@
 package kui.message.infrastructure
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters.*
 
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Chunk
-import fs2.kafka.{ProducerRecord, ProducerSettings, Serializer}
-import org.apache.kafka.clients.producer.{ProducerConfig, RecordMetadata}
-import org.apache.kafka.common.TopicPartition
+import fs2.kafka.producer.MkProducer
+import fs2.kafka.{KafkaProducer, ProducerRecord, ProducerSettings, Serializer}
+import org.apache.kafka.clients.producer.{MockProducer, ProducerConfig, RecordMetadata}
 import org.apache.kafka.common.errors.{TimeoutException, TopicAuthorizationException}
+import org.apache.kafka.common.serialization.ByteArraySerializer
+import org.apache.kafka.common.{Cluster, Node, PartitionInfo, TopicPartition}
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
-import kui.kernel.{ClusterId, Offset, PartitionId}
+import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
+import kui.message.application.RawHeader
+import kui.message.application.produce.{RawProducerRecord, RecordProducer}
 import kui.message.domain.ProducedAt
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -340,6 +346,151 @@ final class KafkaRecordProducerSuite extends KuiIOSuite {
           )
         )
       )
+    }
+  }
+
+  private def withMockProducer[A](
+      cluster: Cluster,
+      apiTimeoutMs: Long
+  )(
+      use: (RecordProducer[IO], MockProducer[Array[Byte], Array[Byte]]) => IO[A]
+  ): IO[A] = {
+    val mock = new MockProducer[Array[Byte], Array[Byte]](
+      cluster,
+      true,
+      null,
+      new ByteArraySerializer,
+      new ByteArraySerializer
+    )
+    given MkProducer[IO] = new MkProducer[IO] {
+      def apply[G[_]](settings: ProducerSettings[G, ?, ?]): IO[fs2.kafka.KafkaByteProducer] =
+        IO.pure(mock)
+    }
+    val settings = ProducerSettings[IO, Array[Byte], Array[Byte]](
+      Serializer.identity[IO],
+      Serializer.identity[IO]
+    )
+    KafkaProducer.resource[IO, Array[Byte], Array[Byte]](settings).use { producer =>
+      use(KafkaRecordProducer.over[IO](producer, apiTimeoutMs), mock)
+    }
+  }
+
+  private def clusterWith(topic: String, partitionCount: Int): Cluster = {
+    val node = new Node(0, "localhost", 9092)
+    val partitions = (0 until partitionCount).map { p =>
+      new PartitionInfo(topic, p, node, Array(node), Array(node))
+    }.asJava
+    new Cluster(
+      "test-cluster",
+      List(node).asJava,
+      partitions,
+      Set.empty[String].asJava,
+      Set.empty[String].asJava
+    )
+  }
+
+  test("over partitionCount returns partition count, TopicNotFound for missing topic, and maps errors") {
+    val orders = TopicName.unsafe("orders")
+    val missing = TopicName.unsafe("ghost-topic")
+    val cluster = clusterWith("orders", partitionCount = 3)
+
+    withMockProducer(cluster, apiTimeoutMs = 450L) { (producer, mock) =>
+      for {
+        present <- producer.partitionCount(orders)
+        absent <- producer.partitionCount(missing)
+        _ <- IO { mock.partitionsForException = new TimeoutException("metadata timed out") }
+        timedOut <- producer.partitionCount(orders)
+        _ <- IO { mock.partitionsForException = new TopicAuthorizationException("denied") }
+        denied <- producer.partitionCount(orders)
+      } yield {
+        assertEquals(present, Right(3))
+        assertEquals(
+          absent,
+          Left(ApplicationError.NotFound("topic", missing.value, ErrorCode.TopicNotFound))
+        )
+        assertEquals(timedOut, Left(InfrastructureError.Timeout("partitionsFor", 450L)))
+        assertEquals(denied.left.map(_.code), Left(ErrorCode.Forbidden))
+      }
+    }
+  }
+
+  test(
+    "over send preserves keys, tombstones, null vs empty headers, timestamps, partitions, and maps failures"
+  ) {
+    val orders = TopicName.unsafe("orders")
+    val cluster = clusterWith("orders", partitionCount = 3)
+    val ts = Instant.parse("2026-09-03T10:11:12Z")
+
+    val fullRecord = RawProducerRecord(
+      topic = orders,
+      partition = Some(PartitionId.unsafe(2)),
+      key = Some("order-1".getBytes(UTF_8)),
+      value = Some("""{"id":1}""".getBytes(UTF_8)),
+      headers = List(
+        RawHeader("trace", Some("t-1".getBytes(UTF_8))),
+        RawHeader("empty-val", Some(Array.emptyByteArray)),
+        RawHeader("null-val", None)
+      ),
+      timestamp = Some(ts)
+    )
+    val tombstone = RawProducerRecord(
+      topic = orders,
+      partition = None,
+      key = Some("order-1".getBytes(UTF_8)),
+      value = None,
+      headers = Nil,
+      timestamp = None
+    )
+    val keyless = RawProducerRecord(
+      topic = orders,
+      partition = None,
+      key = None,
+      value = Some(Array.emptyByteArray),
+      headers = Nil,
+      timestamp = None
+    )
+
+    withMockProducer(cluster, apiTimeoutMs = 600L) { (producer, mock) =>
+      for {
+        sent <- producer.send(List(fullRecord, tombstone, keyless))
+        history <- IO(mock.history().asScala.toList)
+        _ <- IO { mock.sendException = new TopicAuthorizationException("write denied") }
+        failed <- producer.send(List(tombstone))
+      } yield {
+        assertEquals(history.size, 3)
+
+        val first = history(0)
+        assertEquals(first.topic(), "orders")
+        assertEquals(first.partition(), Integer.valueOf(2))
+        assertEquals(new String(first.key(), UTF_8), "order-1")
+        assertEquals(new String(first.value(), UTF_8), """{"id":1}""")
+        assertEquals(first.timestamp(), java.lang.Long.valueOf(ts.toEpochMilli))
+        val headers = first.headers().asScala.toList
+        assertEquals(headers.map(_.key()), List("trace", "empty-val", "null-val"))
+        assertEquals(new String(headers(0).value(), UTF_8), "t-1")
+        assertEquals(headers(1).value().toList, Nil)
+        assertEquals(headers(2).value(), null)
+
+        val second = history(1)
+        assertEquals(second.partition(), null)
+        assertEquals(new String(second.key(), UTF_8), "order-1")
+        assertEquals(second.value(), null, "tombstone value must be null, not an empty byte array")
+        assertEquals(second.timestamp(), null)
+
+        val third = history(2)
+        assertEquals(third.key(), null)
+        assertEquals(third.value().toList, Nil, "present empty byte array must remain non-null")
+
+        val outcomes = sent.getOrElse(fail(s"expected Right batch outcome, got $sent"))
+        assertEquals(outcomes.size, 3)
+        assertEquals(outcomes(0).map(_.partition), Right(PartitionId.unsafe(2)))
+        assertEquals(outcomes(0).map(_.offset), Right(Offset.unsafe(0L)))
+        assert(outcomes.forall(_.isRight), s"expected all records acknowledged, got $outcomes")
+
+        val failedBatch = failed.getOrElse(fail(s"expected per-record Left inside Right, got $failed"))
+        assertEquals(failedBatch.size, 1)
+        assertEquals(failedBatch.head.left.map(_.code), Left(ErrorCode.Forbidden))
+      }
     }
   }
 }

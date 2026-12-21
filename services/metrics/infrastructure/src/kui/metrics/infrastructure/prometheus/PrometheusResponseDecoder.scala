@@ -195,18 +195,40 @@ object PrometheusResponseDecoder {
       PrometheusDecodeProblem.NativeHistogramUnsupported
     )
 
+  private val InvalidSampleResult: Either[PrometheusDecodeProblem, QuerySample] =
+    Left(PrometheusDecodeProblem.InvalidSample)
+
   private def sampleOf(json: Json): Either[PrometheusDecodeProblem, QuerySample] =
-    json.asArray.filter(_.size == 2).toRight(PrometheusDecodeProblem.InvalidSample).flatMap { tuple =>
-      for {
-        number <- tuple.head.asNumber.toRight(PrometheusDecodeProblem.InvalidSample)
-        seconds <- number.toBigDecimal.toRight(PrometheusDecodeProblem.InvalidSample)
-        timestamp <- PrometheusTimestamp
-          .fromUnixSeconds(seconds)
-          .left
-          .map(_ => PrometheusDecodeProblem.InvalidSample)
-        rawValue <- tuple(1).asString.toRight(PrometheusDecodeProblem.InvalidSample)
-        value <- SampleValue.parse(rawValue).left.map(_ => PrometheusDecodeProblem.InvalidSample)
-      } yield QuerySample(timestamp, value)
+    json.asArray match {
+      case Some(tuple) if tuple.size == 2 =>
+        tuple(0).asNumber match {
+          case None => InvalidSampleResult
+          case Some(number) =>
+            val decodedTimestamp =
+              number.toLong match {
+                case Some(epochSec) =>
+                  PrometheusTimestamp.fromExactEpochSecond(epochSec)
+                case None =>
+                  number.toBigDecimal match {
+                    case None => Left(PrometheusProtocolProblem.TimestampOutOfRange)
+                    case Some(seconds) => PrometheusTimestamp.fromUnixSeconds(seconds)
+                  }
+              }
+
+            decodedTimestamp match {
+              case Left(_) => InvalidSampleResult
+              case Right(timestamp) =>
+                tuple(1).asString match {
+                  case None => InvalidSampleResult
+                  case Some(rawValue) =>
+                    SampleValue.parse(rawValue) match {
+                      case Right(value) => Right(QuerySample(timestamp, value))
+                      case Left(_) => InvalidSampleResult
+                    }
+                }
+            }
+        }
+      case _ => InvalidSampleResult
     }
 
   private def requireSeriesLimit(

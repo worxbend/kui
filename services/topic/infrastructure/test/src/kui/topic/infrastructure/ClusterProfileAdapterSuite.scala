@@ -277,4 +277,31 @@ final class ClusterProfileAdapterSuite extends KuiIOSuite {
       assertEquals(empty.connectionFor(alpha), None)
     }
   }
+
+  test("ConfiguredClusterProfiles deduplicates duplicate ClusterIds consistently with first-wins order") {
+    val firstAlpha = clusterConfig(alpha, "Alpha Primary", readOnly = true, "alpha-primary.local")
+    val secondAlpha = clusterConfig(alpha, "Alpha Duplicate", readOnly = false, "alpha-duplicate.local")
+    val firstZeta = clusterConfig(zeta, "Zeta Primary", readOnly = false, "zeta-primary.local")
+    val secondZeta = clusterConfig(zeta, "Zeta Duplicate", readOnly = true, "zeta-duplicate.local")
+
+    for {
+      configured <- ConfiguredClusterProfiles.of[IO](List(firstZeta, firstAlpha, secondAlpha, secondZeta))
+      allRefs <- configured.all
+      gotAlpha <- configured.get(alpha)
+      gotZeta <- configured.get(zeta)
+    } yield {
+      assertEquals(
+        allRefs,
+        List(
+          ClusterRef(alpha, "Alpha Primary", readOnly = true),
+          ClusterRef(zeta, "Zeta Primary", readOnly = false)
+        )
+      )
+      assertEquals(configured.ids, List(alpha, zeta))
+      assertEquals(gotAlpha, Some(ClusterRef(alpha, "Alpha Primary", readOnly = true)))
+      assertEquals(gotZeta, Some(ClusterRef(zeta, "Zeta Primary", readOnly = false)))
+      assertEquals(configured.connectionFor(alpha), Some(firstAlpha.connection))
+      assertEquals(configured.connectionFor(zeta), Some(firstZeta.connection))
+    }
+  }
 }

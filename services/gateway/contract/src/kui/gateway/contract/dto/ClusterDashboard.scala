@@ -215,10 +215,12 @@ object GroupTotalsDto {
       restStates = restStates.tail
     }
 
+    var lagCount = 0
     var missing = 0
     var lagSum = 0L
     var restLags = lags
     while restLags.nonEmpty do {
+      lagCount += 1
       restLags.head match {
         case Some(lag) => lagSum += lag
         case None => missing += 1
@@ -226,7 +228,16 @@ object GroupTotalsDto {
       restLags = restLags.tail
     }
 
-    build(allStates, counts, stateCount, missing, lagSum, groupCount)
+    val effectiveMissing = missing + math.max(0, stateCount - lagCount)
+    build(
+      allStates,
+      counts,
+      stateCount,
+      effectiveMissing,
+      lagSum,
+      groupCount,
+      aligned = lagCount == stateCount
+    )
   }
 
   /** Single-pass totals over an arbitrary consumer-group row list without allocating intermediate state or
@@ -253,7 +264,7 @@ object GroupTotalsDto {
       rest = rest.tail
     }
     val effectiveGroupCount = totalItems.getOrElse(counted.toLong)
-    build(allStates, counts, counted, missing, lagSum, effectiveGroupCount)
+    build(allStates, counts, counted, missing, lagSum, effectiveGroupCount, aligned = true)
   }
 
   private def build(
@@ -262,7 +273,8 @@ object GroupTotalsDto {
       counted: Int,
       missing: Int,
       lagSum: Long,
-      groupCount: Long
+      groupCount: Long,
+      aligned: Boolean
   ): GroupTotalsDto = {
     var byState: List[GroupStateCountDto] = Nil
     var idx = allStates.length - 1
@@ -276,7 +288,7 @@ object GroupTotalsDto {
       byState = byState,
       // Absent, not zero, and absent for two different reasons that a screen renders the same way: a group
       // whose lag Kafka would not report, and a list longer than the page this was summed over.
-      totalLag = Option.when(missing == 0 && counted.toLong == groupCount)(lagSum),
+      totalLag = Option.when(aligned && missing == 0 && counted.toLong == groupCount)(lagSum),
       groupsWithoutLag = missing
     )
   }

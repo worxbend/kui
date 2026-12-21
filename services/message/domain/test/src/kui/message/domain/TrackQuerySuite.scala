@@ -6,7 +6,7 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, TopicName}
 
 /** A track query is the one request in M3 that can ask a broker for a month of several topics at once, so
@@ -42,10 +42,30 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       maxLimit = maxLimit
     )
 
+  private def assertValidationField(
+      attempt: Either[KuiError, TrackQuery],
+      expectedField: String,
+      clue: String = ""
+  ): Unit =
+    attempt match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation, clue)
+        assertEquals(error.details.flatMap(_.field), List(expectedField), clue)
+      case Right(query) =>
+        fail(s"expected validation rejection on '$expectedField' ($clue), got $query")
+    }
+
   test("windowIsMandatoryAndOrdered") {
-    assert(build(until = t0.minusSeconds(1)).isLeft, "an end before the start")
-    assert(build(until = t0).isLeft, "a zero-width window scans nothing and is a caller mistake")
-    assert(build(until = t0.plusSeconds(1)).isRight)
+    assertValidationField(build(until = t0.minusSeconds(1)), "until", "an end before the start")
+    assertValidationField(
+      build(until = t0),
+      "until",
+      "a zero-width window scans nothing and is a caller mistake"
+    )
+    assertEquals(
+      build(until = t0.plusSeconds(1)).map(q => (q.from, q.until)),
+      Right((t0, t0.plusSeconds(1)))
+    )
   }
 
   test("windowEndpointsMustBeNonNegativeEpochMilliseconds") {
@@ -76,27 +96,42 @@ final class TrackQuerySuite extends ScalaCheckSuite {
     )
 
     // Epoch itself is valid as the inclusive lower bound.
-    assert(build(from = Instant.EPOCH, until = Instant.EPOCH.plusMillis(1)).isRight)
+    assertEquals(
+      build(from = Instant.EPOCH, until = Instant.EPOCH.plusMillis(1)).map(q => (q.from, q.until)),
+      Right((Instant.EPOCH, Instant.EPOCH.plusMillis(1)))
+    )
   }
 
   test("windowWidthIsBounded") {
-    assert(build(until = t0.plus(Duration.ofDays(8))).isLeft)
-    assert(build(until = t0.plus(Duration.ofDays(7))).isRight)
+    assertValidationField(build(until = t0.plus(Duration.ofDays(8))), "until")
+    assertEquals(
+      build(until = t0.plus(Duration.ofDays(7))).map(q => (q.from, q.until)),
+      Right((t0, t0.plus(Duration.ofDays(7))))
+    )
     // and the ceiling is configuration, not a constant
-    assert(build(until = t0.plusSeconds(120), maxWindow = Duration.ofSeconds(60)).isLeft)
+    assertValidationField(build(until = t0.plusSeconds(120), maxWindow = Duration.ofSeconds(60)), "until")
   }
 
   test("matchSourceIsExplicit") {
     // There is no constructor that defaults the source (DEVPLAN §10 D12). The reference product sends an
     // empty string for "the value", which turns a header search with a forgotten name into a value search
     // that returns plausible, wrong results instead of failing.
-    assert(build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Equals, "x")).isLeft)
-    assert(build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Regex, "order-\\d+")).isLeft)
-    assert(
-      build(matcher = TrackMatch(MatchSource.Header("orderId"), MatchOperator.Regex, "order-\\d+")).isRight
+    assertValidationField(
+      build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Equals, "x")),
+      "match.source"
     )
-    assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Contains, "x")).isRight)
-    assert(build(matcher = TrackMatch(MatchSource.Key, MatchOperator.Contains, "x")).isRight)
+    assertValidationField(
+      build(matcher = TrackMatch(MatchSource.Header(""), MatchOperator.Regex, "order-\\d+")),
+      "match.source"
+    )
+
+    val headerRegex = TrackMatch(MatchSource.Header("orderId"), MatchOperator.Regex, "order-\\d+")
+    val valueContains = TrackMatch(MatchSource.Value, MatchOperator.Contains, "x")
+    val keyContains = TrackMatch(MatchSource.Key, MatchOperator.Contains, "x")
+
+    assertEquals(build(matcher = headerRegex).map(_.matcher), Right(headerRegex))
+    assertEquals(build(matcher = valueContains).map(_.matcher), Right(valueContains))
+    assertEquals(build(matcher = keyContains).map(_.matcher), Right(keyContains))
   }
 
   test("emptyHeaderSourceWithRegexReportsSourceField") {
@@ -117,22 +152,35 @@ final class TrackQuerySuite extends ScalaCheckSuite {
     assertEquals(emptyPath.left.map(_.code), Left(ErrorCode.Validation))
     assertEquals(emptyPath.left.map(_.details.flatMap(_.field)), Left(List("correlationKey")))
 
-    assert(build(correlationKey = Some(CorrelationKey.Header("x-correlation-id"))).isRight)
-    assert(build(correlationKey = Some(CorrelationKey.JsonPath("$.orderId"))).isRight)
+    assertEquals(
+      build(correlationKey = Some(CorrelationKey.Header("x-correlation-id"))).map(_.correlationKey),
+      Right(Some(CorrelationKey.Header("x-correlation-id")))
+    )
+    assertEquals(
+      build(correlationKey = Some(CorrelationKey.JsonPath("$.orderId"))).map(_.correlationKey),
+      Right(Some(CorrelationKey.JsonPath("$.orderId")))
+    )
   }
 
   test("regexIsValidatedAtConstruction") {
     // An invalid pattern is a mistake in the request. Left to the scan it would fail on every one of a
     // million records and be reported as a search that found nothing.
-    assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "order-([0-9]+")).isLeft)
-    assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "order-([0-9]+)")).isRight)
+    assertValidationField(
+      build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, "order-([0-9]+")),
+      "match.value"
+    )
+    val validRegex = TrackMatch(MatchSource.Value, MatchOperator.Regex, "order-([0-9]+)")
+    assertEquals(build(matcher = validRegex).map(_.matcher), Right(validRegex))
   }
 
   test("regexLengthIsBoundedAndSyntaxErrorsDoNotEchoTheFullPattern") {
     val atLimit = "a" * TrackQuery.DefaultMaxRegexLength
     val tooLong = "a" * (TrackQuery.DefaultMaxRegexLength + 1)
 
-    assert(build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, atLimit)).isRight)
+    assertEquals(
+      build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, atLimit)).map(_.matcher.value),
+      Right(atLimit)
+    )
     build(matcher = TrackMatch(MatchSource.Value, MatchOperator.Regex, tooLong)) match {
       case Left(error) =>
         assertEquals(error.code, ErrorCode.Validation)
@@ -157,7 +205,7 @@ final class TrackQuerySuite extends ScalaCheckSuite {
   }
 
   test("atLeastOneTopicIsRequiredAndDistinctTopicCountIsBounded") {
-    assert(build(topics = Nil).isLeft)
+    assertValidationField(build(topics = Nil), "topics")
     assertEquals(build(topics = List(orders, orders)).map(_.topics.length), Right(1), "duplicates collapse")
 
     val atLimit = (1 to TrackQuery.DefaultMaxTopics).toList.map(i => TopicName.unsafe(s"topic-$i"))
@@ -246,7 +294,7 @@ final class TrackQuerySuite extends ScalaCheckSuite {
 
   property("aWellFormedQueryIsAcceptedWhateverTheMatcher") {
     forAll(MessageGenerators.plainMatch) { matcher =>
-      assert(build(matcher = matcher).isRight, s"refused $matcher")
+      assertEquals(build(matcher = matcher).map(_.matcher), Right(matcher), s"refused $matcher")
     }
   }
 
@@ -255,5 +303,25 @@ final class TrackQuerySuite extends ScalaCheckSuite {
       MatchOperator.All.map(_.wire).sorted,
       List("CONTAINS", "EQUALS", "NOT_CONTAINS", "NOT_EQUALS", "REGEX")
     )
+  }
+
+  test("matchOperatorFromParsesExactWireNamesAndRejectsUnknownValues") {
+    MatchOperator.All.foreach { operator =>
+      assertEquals(MatchOperator.from(operator.wire), Right(operator), s"wire=${operator.wire}")
+    }
+
+    List("", "contains", "equals", "STARTS_WITH", "CONTAINS ", "REGEX\n").foreach { bad =>
+      MatchOperator.from(bad) match {
+        case Left(error) =>
+          assertEquals(error.code, ErrorCode.Validation, s"for wire='$bad'")
+          assertEquals(error.details.flatMap(_.field), List("operator"), s"for wire='$bad'")
+          assert(
+            error.details.exists(_.restrictions.exists(_.contains("CONTAINS"))),
+            s"restrictions should list allowed operators for wire='$bad': ${error.details}"
+          )
+        case Right(operator) =>
+          fail(s"expected MatchOperator.from('$bad') to fail, got $operator")
+      }
+    }
   }
 }

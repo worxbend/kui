@@ -9,7 +9,7 @@ import scala.jdk.CollectionConverters.*
 import cats.effect.kernel.{Async, Resource}
 import cats.syntax.all.*
 import fs2.io.file.Files
-import org.apache.kafka.clients.consumer.{CloseOptions, ConsumerRecord, KafkaConsumer}
+import org.apache.kafka.clients.consumer.{CloseOptions, Consumer, ConsumerRecord, KafkaConsumer}
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.ByteArrayDeserializer
 import org.apache.kafka.common.utils.Utils
@@ -48,7 +48,7 @@ import kui.message.domain.TimestampType
   * releases the broker connection when a browser tab goes away.
   */
 final class KafkaBrowseConsumer[F[_]: Async] private (
-    consumer: KafkaConsumer[Array[Byte], Array[Byte]],
+    consumer: Consumer[Array[Byte], Array[Byte]],
     apiTimeoutMs: Long
 ) extends BrowseConsumer[F] {
 
@@ -225,7 +225,7 @@ object KafkaBrowseConsumer {
 
   /** The adapter over an already-constructed consumer, for suites that drive it without a broker. */
   private[infrastructure] def over[F[_]: Async](
-      consumer: KafkaConsumer[Array[Byte], Array[Byte]],
+      consumer: Consumer[Array[Byte], Array[Byte]],
       apiTimeoutMs: Long
   ): BrowseConsumer[F] =
     new KafkaBrowseConsumer[F](consumer, apiTimeoutMs)

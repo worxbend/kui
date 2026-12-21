@@ -1013,4 +1013,223 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       }
     }
   }
+
+  test("applyPartitions refuses concurrent intermediate partition growth with InvalidState") {
+    for {
+      planning <- fixture(topics = List(topicOf(3, 5L)))
+      planned <- planning.admin.planPartitions(cluster, orders, 6)
+      token = planned.getOrElse(fail("plan")).token
+      // Topic concurrently grew from 3 -> 5 (still < target 6, so PartitionPlan.of succeeds, but baseline drifted).
+      grown <- fixture(topics = List(topicOf(5, 5L)))
+      answer <- grown.admin.applyPartitions(Caller, cluster, orders, token)
+      calls <- grown.writer.calls.get
+      records <- grown.records.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(calls, Nil)
+      assertEquals(records, Nil)
+    }
+  }
+
+  test("applyPartitions refuses topic recreated with a different topicId with InvalidState") {
+    for {
+      planning <- fixture(topics = List(topicOf(3, 5L)))
+      planned <- planning.admin.planPartitions(cluster, orders, 6)
+      token = planned.getOrElse(fail("plan")).token
+      recreated <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some("AAAAAAAAAAAAAAAAAAAAAg"))))
+      answer <- recreated.admin.applyPartitions(Caller, cluster, orders, token)
+      calls <- recreated.writer.calls.get
+      records <- recreated.records.get
+    } yield {
+      assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(calls, Nil)
+      assertEquals(records, Nil)
+    }
+  }
+
+  test("applyPartitions supports absent topicId when unchanged and refuses when topicId appears") {
+    for {
+      planning <- fixture(topics = List(topicOf(3, 5L).copy(topicId = None)))
+      planned <- planning.admin.planPartitions(cluster, orders, 6)
+      token = planned.getOrElse(fail("plan")).token
+      sameWithoutId <- fixture(topics = List(topicOf(3, 5L).copy(topicId = None)))
+      succeeded <- sameWithoutId.admin.applyPartitions(Caller, cluster, orders, token)
+      callsWhenUnchanged <- sameWithoutId.writer.calls.get
+      recreatedWithId <- fixture(topics = List(topicOf(3, 5L)))
+      refused <- recreatedWithId.admin.applyPartitions(Caller, cluster, orders, token)
+      callsWhenChanged <- recreatedWithId.writer.calls.get
+    } yield {
+      assertEquals(succeeded.map(p => (p.current, p.target)), Right((3, 6)))
+      assertEquals(callsWhenUnchanged, List("increasePartitions:orders.v1:6"))
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.InvalidState))
+      assertEquals(callsWhenChanged, Nil)
+    }
+  }
+
+  test("applyPartitions refuses legacy plain-integer and malformed partitions-v2 tokens with InvalidState") {
+    val tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+    val expiresAt = at.plus(java.time.Duration.ofDays(3650L))
+    val malformedPayloads = List(
+      "legacy integer" -> "6",
+      "wrong version" -> "partitions-v1;AAAAAAAAAAAAAAAAAAAAAQ;3;6",
+      "invalid topicId" -> "partitions-v2;not-a-uuid;3;6",
+      "zero UUID topicId" -> "partitions-v2;AAAAAAAAAAAAAAAAAAAAAA;3;6",
+      "negative current" -> "partitions-v2;AAAAAAAAAAAAAAAAAAAAAQ;-1;6",
+      "non-increasing target" -> "partitions-v2;AAAAAAAAAAAAAAAAAAAAAQ;6;6",
+      "target above ceiling" -> s"partitions-v2;AAAAAAAAAAAAAAAAAAAAAQ;3;${NewTopicSpec.MaxPartitions + 1}"
+    )
+
+    malformedPayloads.traverse_ { case (label, payload) =>
+      for {
+        f <- fixture()
+        signed <- tokens.mint(cluster, orders, TopicMutation.IncreasePartitions, payload, expiresAt)
+        answer <- f.admin.applyPartitions(Caller, cluster, orders, signed)
+        calls <- f.writer.calls.get
+        audited <- f.records.get
+      } yield {
+        assertEquals(answer.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(calls, Nil, label)
+        assertEquals(audited, Nil, label)
+      }
+    }
+  }
+
+  test("planDelete and applyDelete enforce canonical 22-char Base64URL 16-byte non-zero Kafka UUIDs") {
+    val tokens = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+    val expiresAt = at.plus(java.time.Duration.ofDays(3650L))
+    val invalidUuids = List(
+      "short string" -> "not-a-uuid",
+      "padded base64url" -> "AAAAAAAAAAAAAAAAAAAAAQ==",
+      "23-char string" -> "AAAAAAAAAAAAAAAAAAAAAQ1",
+      "non-canonical all-zero trailing bits" -> "AAAAAAAAAAAAAAAAAAAAAB",
+      "non-canonical non-zero trailing bits" -> "AAAAAAAAAAAAAAAAAAAAAR",
+      "standard base64 plus" -> "AAAAAAAAAAAAAAAAAAAA+Q",
+      "standard base64 slash" -> "AAAAAAAAAAAAAAAAAAAA/Q",
+      "whitespace in id" -> "AAAAAAAAAAAAAAAAAAAA Q"
+    )
+
+    val invalidChecks = invalidUuids.traverse_ { case (label, badId) =>
+      for {
+        f <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some(badId))))
+        planned <- f.admin.planDelete(cluster, orders)
+        signed <- tokens.mint(
+          cluster,
+          orders,
+          TopicMutation.Delete,
+          s"delete-v3;$badId;3;false;15",
+          expiresAt
+        )
+        applied <- f.admin.applyDelete(Caller, cluster, orders, signed)
+        calls <- f.writer.calls.get
+        audited <- f.records.get
+      } yield {
+        assert(!TopicAdminUseCase.isValidTopicId(badId), label)
+        assertEquals(planned.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(applied.left.map(_.code), Left(ErrorCode.InvalidState), label)
+        assertEquals(calls, Nil, label)
+        assertEquals(audited, Nil, label)
+      }
+    }
+
+    val validUrlSafeId = "_-AAAAAAAAAAAAAAAAAAAQ"
+    val validCheck = for {
+      f <- fixture(topics = List(topicOf(3, 5L).copy(topicId = Some(validUrlSafeId))))
+      planned <- f.admin.planDelete(cluster, orders)
+    } yield {
+      assert(TopicAdminUseCase.isValidTopicId(validUrlSafeId))
+      assertEquals(planned.map(_.plan.partitions), Right(3))
+    }
+
+    invalidChecks *> validCheck
+  }
+
+  test("alterConfigResult normalizes read-back sorting and distinguishes ReadBackUnavailable from Left") {
+    def entry(name: String, value: String): TopicConfigEntry =
+      TopicConfigEntry(
+        name = name,
+        value = Some(value),
+        source = ConfigSource.DynamicTopic,
+        isSensitive = false,
+        isReadOnly = false,
+        documentation = None,
+        synonyms = Nil
+      )
+
+    val unsortedEntries = List(
+      entry("segment.bytes", "1048576"),
+      entry("cleanup.policy", "compact"),
+      entry("retention.ms", "604800000")
+    )
+    val unsortedAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+        IO.pure(Left(TopicError.NotFound(orders)))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(TopicError.NotFound(orders)))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Right(TopicConfigView.Entries(unsortedEntries)))
+    }
+    val notPermittedAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+        IO.pure(Left(TopicError.NotFound(orders)))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(TopicError.NotFound(orders)))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Right(TopicConfigView.NotPermitted("describeConfigs denied")))
+    }
+    val readBackErr = TopicError.Unreachable("Timeout", retryable = true)
+    val failingReadBackAdmin = new TopicAdmin[IO] {
+      def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] = IO.pure(Left(readBackErr))
+      def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+        IO.pure(Left(readBackErr))
+      def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+        IO.pure(Left(readBackErr))
+    }
+
+    val change = TopicConfigChange.of(Map("retention.ms" -> "604800000"), Set.empty).getOrElse(fail("change"))
+
+    for {
+      sortedFixture <- fixture(adminOverride = Some(unsortedAdmin))
+      res <- sortedFixture.admin.alterConfigResult(Caller, cluster, orders, change)
+      legacy <- sortedFixture.admin.alterConfigWithReadBack(Caller, cluster, orders, change)
+      plain <- sortedFixture.admin.alterConfig(Caller, cluster, orders, change)
+
+      deniedFixture <- fixture(adminOverride = Some(notPermittedAdmin))
+      denied <- deniedFixture.admin.alterConfigResult(Caller, cluster, orders, change)
+
+      unavailableFixture <- fixture(adminOverride = Some(failingReadBackAdmin))
+      unavailable <- unavailableFixture.admin.alterConfigResult(Caller, cluster, orders, change)
+
+      readOnlyFixture <- fixture(readOnly = true)
+      refused <- readOnlyFixture.admin.alterConfigResult(Caller, cluster, orders, change)
+    } yield {
+      val expectedNames = List("cleanup.policy", "retention.ms", "segment.bytes")
+      res match {
+        case Right(ConfigAlterResult.ReadBack(TopicConfigView.Entries(entries))) =>
+          assertEquals(entries.map(_.name), expectedNames)
+        case other =>
+          fail(s"expected sorted ReadBack, got $other")
+      }
+      legacy match {
+        case Right(Right(TopicConfigView.Entries(entries))) =>
+          assertEquals(entries.map(_.name), expectedNames)
+        case other =>
+          fail(s"expected sorted legacy read-back, got $other")
+      }
+      plain match {
+        case Right(TopicConfigView.Entries(entries)) =>
+          assertEquals(entries.map(_.name), expectedNames)
+        case other =>
+          fail(s"expected sorted alterConfig view, got $other")
+      }
+      assertEquals(
+        denied,
+        Right(ConfigAlterResult.ReadBack(TopicConfigView.NotPermitted("describeConfigs denied")))
+      )
+      assertEquals(
+        unavailable,
+        Right(ConfigAlterResult.ReadBackUnavailable(InfrastructureError.Timeout("kafka: Timeout", 0L)))
+      )
+      assertEquals(refused.left.map(_.code), Left(ErrorCode.ReadOnly))
+    }
+  }
 }

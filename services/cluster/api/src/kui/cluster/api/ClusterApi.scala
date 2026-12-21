@@ -3,6 +3,7 @@ package kui.cluster.api
 import java.time.Instant
 
 import scala.annotation.unused
+import scala.util.control.NonFatal
 
 import cats.Parallel
 import cats.effect.kernel.{Async, Sync}
@@ -346,13 +347,20 @@ object ClusterApi {
       capabilities: CapabilityReportUseCase[F],
       logger: StructuredLogger[F]
   ): F[ServiceCapabilities] =
-    capabilities.report
+    Sync[F]
+      .defer(capabilities.report)
       .map(CapabilityMapping.toWire)
-      .handleErrorWith(error =>
-        logger
-          .error(error)("the capability report failed; answering that nothing is available")
-          .as(ServiceCapabilities(Id, Map.empty))
-      )
+      .handleErrorWith {
+        case NonFatal(error) =>
+          Sync[F]
+            .defer(
+              logger.error(error)("the capability report failed; answering that nothing is available")
+            )
+            .recover { case NonFatal(_) => () }
+            .as(ServiceCapabilities(Id, Map.empty))
+        case fatal =>
+          Sync[F].raiseError(fatal)
+      }
 
   // -----------------------------------------------------------------------------------------------
   // OpenAPI

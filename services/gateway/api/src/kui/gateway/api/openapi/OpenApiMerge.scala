@@ -76,7 +76,7 @@ object OpenApiMerge {
       .toEither
 
   private def publicised(service: ServiceId, endpoint: AnyEndpoint): Either[String, AnyEndpoint] =
-    if ContractRouting.pathSegments(endpoint.input).take(2) == ContractRouting.PublicPrefix then
+    if ContractRouting.hasLeadingPrefix(endpoint.input, ContractRouting.PublicPrefix) then
       // Already public: the gateway's own endpoints are declared under `/api/v1` because that *is* their
       // path. Only another service's `/internal/v1` endpoints need rewriting.
       Right(tagged(service, endpoint))

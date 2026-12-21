@@ -9,7 +9,7 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
-import kui.connect.domain.ConnectorOperation
+import kui.connect.domain.{ConnectWorkerPort, ConnectorOperation}
 import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, ConnectName, ConnectorName}
 import kui.security.Principal
@@ -78,6 +78,33 @@ trait MutationGuard[F[_]] {
         case Right(profile) => op(profile)
       }
     )
+
+  /** Atomically-resolved variant of [[guardWithProfile]] that hands both the writable [[ConnectProfileView]]
+    * and its worker lookup from a single [[ClusterConnectSource.resolve]] call to `op` so concurrent cluster
+    * removal cannot split profile lookup from worker resolution.
+    *
+    * Defaults to resolving via `fallback` inside [[guard]] for source/binary compatibility with custom
+    * `MutationGuard` implementations; [[MutationGuard.make]] overrides this to reuse its atomic resolution.
+    */
+  private[application] def guardWithResolved[A](
+      principal: Principal,
+      cluster: ClusterId,
+      connect: ConnectName,
+      connector: ConnectorName,
+      operation: ConnectorOperation
+  )(
+      op: (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]]) => F[Either[KuiError, A]]
+  )(
+      fallback: => F[
+        Either[KuiError, (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]
+      ]
+  )(using Monad[F]): F[Either[KuiError, A]] =
+    guard(principal, cluster, connect, connector, operation)(
+      fallback.flatMap {
+        case Left(error) => error.asLeft[A].pure[F]
+        case Right((profile, workerOf)) => op(profile, workerOf)
+      }
+    )
 }
 
 object MutationGuard {
@@ -106,7 +133,9 @@ object MutationGuard {
           connector: ConnectorName,
           operation: ConnectorOperation
       )(op: F[Either[KuiError, A]]): F[Either[KuiError, A]] =
-        execute(principal, cluster, connect, connector, operation)(_ => op)
+        execute(principal, cluster, connect, connector, operation, profiles.profileOf(cluster), identity)(_ =>
+          op
+        )
 
       override private[application] def guardWithProfile[A](
           principal: Principal,
@@ -117,15 +146,34 @@ object MutationGuard {
       )(op: ConnectProfileView => F[Either[KuiError, A]])(
           @unused fallback: => F[Either[KuiError, ConnectProfileView]]
       )(using Monad[F]): F[Either[KuiError, A]] =
-        execute(principal, cluster, connect, connector, operation)(op)
+        execute(principal, cluster, connect, connector, operation, profiles.profileOf(cluster), identity)(op)
 
-      private def execute[A](
+      override private[application] def guardWithResolved[A](
           principal: Principal,
           cluster: ClusterId,
           connect: ConnectName,
           connector: ConnectorName,
           operation: ConnectorOperation
-      )(op: ConnectProfileView => F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
+      )(
+          op: (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]]) => F[Either[KuiError, A]]
+      )(
+          @unused fallback: => F[
+            Either[KuiError, (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]
+          ]
+      )(using Monad[F]): F[Either[KuiError, A]] =
+        execute(principal, cluster, connect, connector, operation, profiles.resolve(cluster), _._1) {
+          case (profile, workerOf) => op(profile, workerOf)
+        }
+
+      private def execute[R, A](
+          principal: Principal,
+          cluster: ClusterId,
+          connect: ConnectName,
+          connector: ConnectorName,
+          operation: ConnectorOperation,
+          lookup: F[Either[KuiError, R]],
+          profileOf: R => ConnectProfileView
+      )(op: R => F[Either[KuiError, A]]): F[Either[KuiError, A]] = {
         val resource = ConnectorOperationRecord.resourceOf(connect, connector)
 
         val context = Map(
@@ -165,23 +213,24 @@ object MutationGuard {
               )
           }
 
-        profiles.profileOf(cluster).flatMap {
+        lookup.flatMap {
           case Left(error) =>
             write(MutationOutcome.Failed, Some(s"${error.code.wire}: ${error.message}")).as(error.asLeft[A])
 
-          case Right(profile) if profile.readOnly =>
+          case Right(resolved) if profileOf(resolved).readOnly =>
+            val profile = profileOf(resolved)
             val refusal = MutationAuditPolicy.readOnlyRefusal(profile.displayName, operation.operation)
 
             safeLog(logger.info(context)("refused: the cluster is read-only")) >>
               write(MutationOutcome.Refused, Some(s"${refusal.code.wire}: ${refusal.message}"))
                 .as(refusal.asLeft[A])
 
-          case Right(profile) =>
+          case Right(resolved) =>
             Temporal[F].uncancelable { poll =>
               // Only `poll(op)` is cancelable; once the worker may have accepted the request, the audit
-              // write runs uncancelably and exactly once per outcome. `op(profile)` is built inside the
+              // write runs uncancelably and exactly once per outcome. `op(resolved)` is built inside the
               // effect, so an `op` that throws while being built is audited as `Failed` like any other.
-              poll(Temporal[F].unit.flatMap(_ => op(profile)))
+              poll(Temporal[F].unit.flatMap(_ => op(resolved)))
                 .onCancel(
                   write(
                     MutationOutcome.Unknown,

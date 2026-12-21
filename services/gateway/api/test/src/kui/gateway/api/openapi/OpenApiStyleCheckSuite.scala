@@ -17,7 +17,8 @@ import sttp.apispec.openapi.{
   Responses,
   ResponsesCodeKey,
   ResponsesDefaultKey,
-  ResponsesKey
+  ResponsesKey,
+  ResponsesRangeKey
 }
 import sttp.apispec.{Schema as ApiSchema, SchemaType}
 import sttp.tapir.*
@@ -288,5 +289,77 @@ final class OpenApiStyleCheckSuite extends FunSuite {
         StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 500)
       )
     )
+  }
+
+  test("rejectsNonEnvelope4XXAnd5XXRangeResponses") {
+    val plainText = Response(
+      description = "error",
+      content = ListMap("text/plain" -> MediaType(schema = Some(ApiSchema(SchemaType.String))))
+    )
+    val envelopeResponse = Response(
+      description = "Standard error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "ErrorEnvelope"))
+        )
+      )
+    )
+
+    val rangeOnlyDoc = docWithResponses(
+      ListMap(
+        ResponsesRangeKey(4) -> Right(plainText),
+        ResponsesRangeKey(5) -> Right(plainText)
+      )
+    )
+    assertEquals(
+      OpenApiStyleCheck.check(rangeOnlyDoc),
+      List(
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 400),
+        StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 500)
+      )
+    )
+
+    val rangeAlongsideValidDefault = docWithResponses(
+      ListMap(
+        ResponsesDefaultKey -> Right(envelopeResponse),
+        ResponsesRangeKey(4) -> Right(plainText)
+      )
+    )
+    assertEquals(
+      OpenApiStyleCheck.check(rangeAlongsideValidDefault),
+      List(StyleViolation.ErrorResponseIsNotTheEnvelope("cluster.probe", 400))
+    )
+  }
+
+  test("acceptsOperationsDocumentedSolelyWithEnvelopeBacked4XXAnd5XXRangeResponses") {
+    val envelopeResponse = Response(
+      description = "Standard error",
+      content = ListMap(
+        "application/json" -> MediaType(schema =
+          Some(ApiSchema.referenceTo("#/components/schemas/", "ErrorEnvelope"))
+        )
+      )
+    )
+    val okResponse = Response(
+      description = "ok",
+      content = ListMap("text/plain" -> MediaType(schema = Some(ApiSchema(SchemaType.String))))
+    )
+
+    val directRanges = docWithResponses(
+      ListMap(
+        ResponsesRangeKey(2) -> Right(okResponse),
+        ResponsesRangeKey(4) -> Right(envelopeResponse),
+        ResponsesRangeKey(5) -> Right(envelopeResponse)
+      )
+    )
+    assertEquals(OpenApiStyleCheck.check(directRanges), Nil)
+
+    val componentRangeRef = docWithResponses(
+      responses = ListMap(
+        ResponsesRangeKey(4) -> Left(Reference("#/components/responses/StandardError"))
+      ),
+      componentResponses = ListMap("StandardError" -> Right(envelopeResponse))
+    )
+    assertEquals(OpenApiStyleCheck.check(componentRangeRef), Nil)
   }
 }

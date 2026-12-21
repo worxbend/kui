@@ -9,8 +9,9 @@ import cats.effect.{Fiber, IO, Outcome, Poll, Ref, Unique}
 import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import munit.CatsEffectSuite
-import org.typelevel.otel4s.metrics.KuiTestFailingMeter
+import org.typelevel.otel4s.metrics.{KuiTestFailingMeter, Meter}
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.Tracer
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.BackendStub
@@ -544,6 +545,94 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
         }
       }
     }
+  }
+
+  test(
+    "serverInterceptors isolates failing or throwing Telemetry.tracer, Telemetry.meter, and histogram.create"
+  ) {
+    val failingTracerCases: List[OtelJavaTestkit[IO] => Telemetry[IO]] = List(
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+          def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+        },
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = throw new IllegalStateException("tracer threw")
+          def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+        }
+    )
+
+    val failingMeterCases: List[OtelJavaTestkit[IO] => Telemetry[IO]] = List(
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] = IO.raiseError(new IllegalStateException("meter failed"))
+        },
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] = throw new IllegalStateException("meter threw")
+        },
+      testkit =>
+        Telemetry.fromProviders(
+          testkit.tracerProvider,
+          KuiTestFailingMeter.failingHistogramCreateProvider(
+            IO.raiseError(new IllegalStateException("create failed"))
+          )
+        ),
+      testkit =>
+        Telemetry.fromProviders(
+          testkit.tracerProvider,
+          KuiTestFailingMeter.failingHistogramCreateProvider(
+            throw new IllegalStateException("create threw")
+          )
+        )
+    )
+
+    val checkTracers = failingTracerCases.traverse_ { mkTelemetry =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        for {
+          interceptors <- KuiInterceptors.serverInterceptors[IO](mkTelemetry(testkit), serviceName)
+          backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+            .whenServerEndpointsRunLogic(endpoints)
+            .backend()
+          resp <- basicRequest
+            .get(uri"http://x/clusters/prod-eu/topics")
+            .response(asStringAlways)
+            .send(backend)
+          metrics <- testkit.collectMetrics
+        } yield {
+          assertEquals(interceptors.size, 3)
+          assertEquals(resp.code.code, 200)
+          assertEquals(resp.body, "[]")
+          assert(metrics.exists(_.getName == MetricNames.HttpServerDuration), metrics.map(_.getName).toString)
+        }
+      }
+    }
+
+    val checkMeters = failingMeterCases.traverse_ { mkTelemetry =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        for {
+          interceptors <- KuiInterceptors.serverInterceptors[IO](mkTelemetry(testkit), serviceName)
+          backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+            .whenServerEndpointsRunLogic(endpoints)
+            .backend()
+          resp <- basicRequest
+            .get(uri"http://x/clusters/prod-eu/topics")
+            .response(asStringAlways)
+            .send(backend)
+          spans <- testkit.finishedSpans
+        } yield {
+          assertEquals(interceptors.size, 3)
+          assertEquals(resp.code.code, 200)
+          assertEquals(resp.body, "[]")
+          assertEquals(spans.map(_.getName), List("kui.topic.list"))
+        }
+      }
+    }
+
+    checkTracers *> checkMeters
   }
 
   private def scriptedClockAsync(

@@ -4,6 +4,7 @@ import scala.jdk.CollectionConverters.*
 
 import cats.effect.{IO, Ref}
 import cats.mtl.LiftKind
+import cats.syntax.all.*
 import cats.~>
 import ch.qos.logback.classic.Logger as LogbackLogger
 import ch.qos.logback.classic.spi.ILoggingEvent
@@ -11,9 +12,9 @@ import ch.qos.logback.core.read.ListAppender
 import munit.CatsEffectSuite
 import org.slf4j.LoggerFactory
 import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
-import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
-import org.typelevel.otel4s.trace.Tracer
+import org.typelevel.otel4s.trace.{KuiTestFailingTracer, Tracer}
 
 import kui.kernel.{ClusterId, CorrelationId}
 
@@ -430,4 +431,75 @@ final class KuiLoggerSuite extends CatsEffectSuite {
       def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg, Some(t))
       def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg, Some(t))
     }
+
+  test("spanAware isolates failing or throwing Tracer on both plain and SelfAwareStructuredLogger") {
+    val failingTracers: List[(String, Tracer[IO])] = List(
+      "currentSpanOrNoop async error" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.raiseError(new IllegalStateException("currentSpanOrNoop failed"))
+      ),
+      "currentSpanOrNoop sync throw" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        throw new IllegalStateException("currentSpanOrNoop threw")
+      ),
+      "span.context sync throw" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.pure(
+          KuiTestFailingTracer.failingSpan(onContext =
+            () => throw new IllegalStateException("span.context threw")
+          )
+        )
+      )
+    )
+
+    failingTracers.traverse_ { case (label, badTracer) =>
+      given Tracer[IO] = badTracer
+      for {
+        plainRecorded <- Ref.of[IO, List[(String, Map[String, String], String, Option[Throwable])]](Nil)
+        selfAwareRecorded <- Ref.of[IO, List[(String, Map[String, String], String)]](Nil)
+        plainWrapped = KuiLogger.spanAware[IO](plainStructuredLogger(plainRecorded))
+        selfAwareWrapped = KuiLogger.spanAware[IO](
+          toggleLogger(selfAwareRecorded, traceEnabled = true, debugEnabled = true)
+        )
+        _ <- plainWrapped.info(Map("k" -> "v"))("plain-msg")
+        _ <- selfAwareWrapped.warn(Map("k" -> "v"))("self-aware-msg")
+        plainEntries <- plainRecorded.get
+        selfAwareEntries <- selfAwareRecorded.get
+      } yield {
+        assertEquals(plainEntries.size, 1, clue = label)
+        assertEquals(plainEntries.head._2, Map("k" -> "v"), clue = label)
+        assertEquals(plainEntries.head._3, "plain-msg", clue = label)
+
+        assertEquals(selfAwareEntries.size, 1, clue = label)
+        assertEquals(selfAwareEntries.head._2, Map("k" -> "v"), clue = label)
+        assertEquals(selfAwareEntries.head._3, "self-aware-msg", clue = label)
+      }
+    }
+  }
+
+  test("KuiLogger.traced falls back to unwrapped logger when Telemetry.tracer fails or throws") {
+    val failingTelemetries: List[(String, Telemetry[IO])] = List(
+      "async error" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+        def meter(name: String): IO[Meter[IO]] = IO.pure(Meter.noop[IO])
+      },
+      "sync throw" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = throw new IllegalStateException("tracer threw")
+        def meter(name: String): IO[Meter[IO]] = IO.pure(Meter.noop[IO])
+      }
+    )
+
+    failingTelemetries.traverse_ { case (label, telemetry) =>
+      for {
+        logger <- KuiLogger.traced[IO](serviceName, telemetry, "kui.test")
+        events <- IO
+          .blocking(attach())
+          .bracket { appender =>
+            logger.info("fallback-logged") *> IO.blocking(appender.list.asScala.toList)
+          }(appender => IO.blocking(detach(appender)))
+      } yield {
+        assert(logger.isInstanceOf[SelfAwareStructuredLogger[?]], label)
+        val event = events.find(_.getMessage == "fallback-logged").getOrElse(fail(s"missing log: $label"))
+        assertEquals(context(event).get(ContextKeys.ServiceName), Some(serviceName), clue = label)
+        assert(!context(event).contains(ContextKeys.TraceId), clue = label)
+      }
+    }
+  }
 }

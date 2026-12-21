@@ -548,4 +548,122 @@ final class MessageDtosSuite extends FunSuite {
       ".partitions[0].highWatermark"
     )
   }
+
+  test("filterDtosRoundTripThroughCirceAndHandleOptionalFields") {
+    val named = FilterRegistrationDto("value.amount > 10", Some("high-value"))
+    val unnamed = FilterRegistrationDto("value.amount > 10", None)
+    assertEquals(named.asJson.as[FilterRegistrationDto], Right(named))
+    assertEquals(unnamed.asJson.as[FilterRegistrationDto], Right(unnamed))
+    assertEquals(
+      parse("""{"source":"value.amount > 10"}""").flatMap(_.as[FilterRegistrationDto]),
+      Right(unnamed)
+    )
+
+    val idDto = FilterIdDto("0123456789abcdef")
+    assertEquals(idDto.asJson.as[FilterIdDto], Right(idDto))
+
+    val filterTest = FilterTestDto("record.partition == 3", cleanRecord)
+    assertEquals(filterTest.asJson.as[FilterTestDto], Right(filterTest))
+
+    val matchedResult = FilterTestResultDto(matched = true, error = None)
+    assertEquals(matchedResult.asJson.as[FilterTestResultDto], Right(matchedResult))
+    assertEquals(filterResult.asJson.as[FilterTestResultDto], Right(filterResult))
+    assertEquals(
+      parse("""{"matched":true}""").flatMap(_.as[FilterTestResultDto]),
+      Right(matchedResult)
+    )
+  }
+
+  test("produceDtosRoundTripThroughCirceAndApplyWireDefaults") {
+    val fullProduce = ProduceRequestDto(
+      partition = Some(PartitionId.unsafe(2)),
+      key = Some("order-1"),
+      value = Some("""{"total":10}"""),
+      headers = List(HeaderDto("trace", Some("1")), HeaderDto("empty", None)),
+      keySerde = Some("String"),
+      valueSerde = Some("Json"),
+      count = 5
+    )
+    assertEquals(fullProduce.asJson.as[ProduceRequestDto], Right(fullProduce))
+
+    // Omitted headers and count default to Nil and 1 respectively.
+    val minimalProduce = ProduceRequestDto(
+      partition = None,
+      key = None,
+      value = Some("payload"),
+      headers = Nil,
+      keySerde = None,
+      valueSerde = None,
+      count = 1
+    )
+    assertEquals(
+      parse("""{"value":"payload"}""").flatMap(_.as[ProduceRequestDto]),
+      Right(minimalProduce)
+    )
+
+    val singleRecord = ProducedRecordDto(PartitionId.unsafe(1), Offset.unsafe(99L), at)
+    assertEquals(singleRecord.asJson.as[ProducedRecordDto], Right(singleRecord))
+    assertEquals(ProduceResultDto(Nil).asJson.as[ProduceResultDto], Right(ProduceResultDto(Nil)))
+
+    val range = OffsetRangeDto(PartitionId.unsafe(0), Offset.unsafe(5L), Offset.unsafe(15L))
+    assertEquals(range.asJson.as[OffsetRangeDto], Right(range))
+
+    val resendReq = ResendRequestDto(TopicName.unsafe("orders-replay"), List(range))
+    assertEquals(resendReq.asJson.as[ResendRequestDto], Right(resendReq))
+
+    val resendFailure =
+      ResendFailureDto(PartitionId.unsafe(0), Offset.unsafe(7L), "KUI-TIMEOUT", "timed out")
+    val rangeFailure = ResendRangeFailureDto(range, "KUI-UPSTREAM-UNAVAILABLE", "broker down")
+    assertEquals(resendFailure.asJson.as[ResendFailureDto], Right(resendFailure))
+    assertEquals(rangeFailure.asJson.as[ResendRangeFailureDto], Right(rangeFailure))
+
+    val fullResendResult = ResendResultDto(
+      toTopic = TopicName.unsafe("orders-replay"),
+      read = 10L,
+      written = 8L,
+      failures = List(resendFailure),
+      rangeFailures = List(rangeFailure)
+    )
+    assertEquals(fullResendResult.asJson.as[ResendResultDto], Right(fullResendResult))
+    // Omitted failures and rangeFailures default to Nil.
+    assertEquals(
+      parse("""{"toTopic":"orders-replay","read":10,"written":10}""").flatMap(_.as[ResendResultDto]),
+      Right(ResendResultDto(TopicName.unsafe("orders-replay"), read = 10L, written = 10L))
+    )
+
+    val purgedPartition = PurgedPartitionDto(PartitionId.unsafe(0), Offset.unsafe(100L))
+    val purgeFailure = PurgeFailureDto(PartitionId.unsafe(1), "not leader")
+    assertEquals(purgedPartition.asJson.as[PurgedPartitionDto], Right(purgedPartition))
+    assertEquals(purgeFailure.asJson.as[PurgeFailureDto], Right(purgeFailure))
+  }
+
+  test("purgeDtosRoundTripThroughCirceAndApplyWireDefaults") {
+    assertEquals(purgePartitionPlan.asJson.as[PurgePartitionPlanDto], Right(purgePartitionPlan))
+    assertEquals(purgePartitionPlan.asJson.hcursor.get[Long]("records"), Right(1024L))
+
+    val warning = PurgeWarningDto("COMPACTED_TOPIC", "compacted topic warning")
+    assertEquals(warning.asJson.as[PurgeWarningDto], Right(warning))
+
+    // Omitted partitions and warnings default to Nil and produce a no-op plan.
+    val minimalPlan = PurgePlanDto(
+      topic = TopicName.unsafe("orders"),
+      partitions = Nil,
+      warnings = Nil,
+      token = None,
+      expiresAt = None,
+      computedAt = at
+    )
+    assertEquals(
+      parse(s"""{"topic":"orders","computedAt":"2026-09-03T10:11:12.000Z"}""").flatMap(_.as[PurgePlanDto]),
+      Right(minimalPlan)
+    )
+    assertEquals(minimalPlan.records, 0L)
+    assert(minimalPlan.isNoOp)
+
+    val confirm = PurgeConfirmRequest("plan-token-abc")
+    assertEquals(confirm.asJson.as[PurgeConfirmRequest], Right(confirm))
+
+    val receipt = PurgeReceiptDto(purgePlan.copy(token = None, expiresAt = None), purged)
+    assertEquals(receipt.asJson.as[PurgeReceiptDto], Right(receipt))
+  }
 }

@@ -3,7 +3,7 @@ package kui.kafka.auth
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.{CodingErrorAction, StandardCharsets}
-import java.util.Locale
+import java.util.{Arrays, Locale}
 
 import scala.util.Try
 import scala.util.matching.Regex
@@ -319,10 +319,10 @@ object ClientPropertyRenderer {
       base64: Secret[String],
       field: String
   ): Either[NonEmptyList[ValidationError], String] =
-    for {
-      bytes <- Base64Decoding.decodeBytes(base64, field).left.map(NonEmptyList.one)
-      text <- decodeUtf8(bytes, field)
-    } yield text
+    Base64Decoding.decodeBytes(base64, field).left.map(NonEmptyList.one).flatMap { bytes =>
+      try decodeUtf8(bytes, field)
+      finally Arrays.fill(bytes, 0.toByte)
+    }
 
   private def decodeUtf8(
       bytes: Array[Byte],

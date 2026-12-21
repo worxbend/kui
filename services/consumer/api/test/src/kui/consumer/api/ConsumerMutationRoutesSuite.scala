@@ -391,4 +391,23 @@ final class ConsumerMutationRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("deleteOffsets blames 'topic' when the topic query parameter is invalid") {
+    val deletePath = path(s"/consumer-groups/${Group.value}/offsets")
+    resource().use { (server, _) =>
+      for {
+        principal <- token(deletePath, method = "DELETE")
+        response <- basicRequest
+          .delete(uri"${uri(s"$deletePath?topic=..")}")
+          .header(kui.contracts.KuiEndpoint.PrincipalHeader, principal.value)
+          .header(kui.contracts.HttpHeaders.Csrf, Csrf)
+          .send(server.backend)
+      } yield {
+        val raw = response.body.swap.getOrElse(fail(s"expected 400, got ${response.body}"))
+        assertEquals(response.code, StatusCode.BadRequest)
+        assert(raw.contains("KUI-VALIDATION"), clue = raw)
+        assertEquals(detailFieldsOf(raw), List("topic"), clue = raw)
+      }
+    }
+  }
 }

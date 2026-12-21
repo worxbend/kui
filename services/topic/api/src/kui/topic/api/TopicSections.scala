@@ -8,6 +8,7 @@ import kui.contracts.Section
 import kui.contracts.capability.ReasonCode
 import kui.kernel.error.KuiError
 import kui.topic.application.Fresh
+import kui.topic.domain.TopicError
 
 /** The staleness contract: how "how fresh is this?" becomes a section of a response.
   *
@@ -88,11 +89,18 @@ object TopicSections {
 
   /** Classifies a snapshot fallback's failure, preferring the typed retryability classification over text
     * matching so retryable Kafka failures such as `Disconnect` or `Network` are reported as
-    * [[ReasonCode.UpstreamTimeout]] rather than collapsed to [[ReasonCode.UpstreamUnavailable]].
+    * [[ReasonCode.UpstreamTimeout]] while typed permanent (`retryable = false`) failures are never
+    * misclassified as timeouts via substring matching.
     */
   def fallbackReason(snapshot: Fresh.FromSnapshot[?]): ReasonCode =
-    if snapshot.retryable.contains(true) then ReasonCode.UpstreamTimeout
-    else reasonFor(snapshot.reason)
+    snapshot.cause match {
+      case Some(TopicError.Unreachable(_, true)) =>
+        ReasonCode.UpstreamTimeout
+      case Some(TopicError.Unreachable(detail, false)) =>
+        permanentReasonFor(detail.toLowerCase(Locale.ROOT))
+      case None =>
+        reasonFor(snapshot.reason)
+    }
 
   /** Why a section is not `Ok`, from the error that made it so.
     *
@@ -112,8 +120,11 @@ object TopicSections {
   def reasonFor(reason: String): ReasonCode = {
     val lowered = reason.toLowerCase(Locale.ROOT)
     if lowered.contains("timeout") || lowered.contains("timed out") then ReasonCode.UpstreamTimeout
-    else if lowered.contains("breaker") || lowered.contains("circuit") then ReasonCode.CircuitOpen
+    else permanentReasonFor(lowered)
+  }
+
+  private def permanentReasonFor(lowered: String): ReasonCode =
+    if lowered.contains("breaker") || lowered.contains("circuit") then ReasonCode.CircuitOpen
     else if lowered.contains("authoriz") || lowered.contains("authentic") then ReasonCode.UpstreamAuth
     else ReasonCode.UpstreamUnavailable
-  }
 }

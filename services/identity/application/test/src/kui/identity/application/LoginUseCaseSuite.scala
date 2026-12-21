@@ -773,6 +773,189 @@ final class ChangePasswordUseCaseSuite extends KuiIOSuite {
       assertEquals(missing, Left(ChangePasswordUseCase.Refusal))
     }
   }
+
+  test("cancellation during challenge redemption, user lookup, or password hashing records Failed") {
+    TestControl.executeEmbed {
+      for {
+        // 1. Cancellation during users.find after challenge redemption
+        findStarted <- Deferred[IO, Unit]
+        blockingFindUsers = new UserDirectory[IO] {
+          def find(username: String): IO[Option[UserRecord]] = findStarted.complete(()) >> IO.never
+          def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] = IO.pure(Right(()))
+        }
+        hasher1 <- FakeHasher.make
+        challenges1 <- SingleUseTokens.make[IO, UserName]()
+        audit1 <- RecordingAudit.make
+        now1 <- IO.realTimeInstant
+        c1 <- challenges1.issue(Ada, now1)
+        change1 = new ChangePasswordUseCase[IO](formConfig(), blockingFindUsers, hasher1, challenges1, audit1)
+        f1 <- change1(c1, Secret("a much longer new password")).start
+        _ <- findStarted.get
+        _ <- f1.cancel
+        out1 <- f1.join
+        entries1 <- audit1.entries.get
+
+        // 2. Cancellation during blocking PBKDF2 hasher.hash (before updateOutcome)
+        hashStarted <- Deferred[IO, Unit]
+        users2 <- FakeDirectory.make(List(account(mustChangePassword = true)))
+        blockingHasher = new kui.identity.domain.PasswordHasher[IO] {
+          def hash(password: Secret[String]): IO[kui.identity.domain.PasswordHash] =
+            hashStarted.complete(()) >> IO.never
+          def verify(password: Secret[String], expected: kui.identity.domain.PasswordHash): IO[Boolean] =
+            IO.pure(true)
+        }
+        challenges2 <- SingleUseTokens.make[IO, UserName]()
+        audit2 <- RecordingAudit.make
+        now2 <- IO.realTimeInstant
+        c2 <- challenges2.issue(Ada, now2)
+        change2 = new ChangePasswordUseCase[IO](formConfig(), users2, blockingHasher, challenges2, audit2)
+        f2 <- change2(c2, Secret("a much longer new password")).start
+        _ <- hashStarted.get
+        _ <- f2.cancel
+        out2 <- f2.join
+        entries2 <- audit2.entries.get
+
+        // 3. Cancellation arriving while challenges.redeem is in progress
+        redeemStarted <- Deferred[IO, Unit]
+        releaseRedeem <- Deferred[IO, Unit]
+        findCalls <- Ref.of[IO, Int](0)
+        backingChallenges <- SingleUseTokens.make[IO, UserName]()
+        gatedChallenges = new SingleUseTokens[IO, UserName] {
+          def issue(payload: UserName, now: java.time.Instant): IO[Secret[String]] =
+            backingChallenges.issue(payload, now)
+          def mint: IO[Secret[String]] = backingChallenges.mint
+          def remember(token: Secret[String], payload: UserName, now: java.time.Instant): IO[Unit] =
+            backingChallenges.remember(token, payload, now)
+          def redeem(token: Secret[String], now: java.time.Instant): IO[Option[UserName]] =
+            redeemStarted.complete(()) >> releaseRedeem.get >> backingChallenges.redeem(token, now)
+        }
+        countingUsers = new UserDirectory[IO] {
+          def find(username: String): IO[Option[UserRecord]] =
+            findCalls.update(_ + 1).as(Some(account(mustChangePassword = true)))
+          def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] = IO.pure(Right(()))
+        }
+        audit3 <- RecordingAudit.make
+        now3 <- IO.realTimeInstant
+        c3 <- gatedChallenges.issue(Ada, now3)
+        change3 = new ChangePasswordUseCase[IO](
+          formConfig(),
+          countingUsers,
+          hasher1,
+          gatedChallenges,
+          audit3
+        )
+        f3 <- change3(c3, Secret("a much longer new password")).start
+        _ <- redeemStarted.get
+        cancelling3 <- f3.cancel.start
+        _ <- IO.sleep(1.milli)
+        _ <- releaseRedeem.complete(())
+        _ <- cancelling3.joinWithNever
+        out3 <- f3.join
+        finds3 <- findCalls.get
+        entries3 <- audit3.entries.get
+      } yield {
+        assert(out1.isCanceled, s"expected find fiber canceled, got $out1")
+        assertEquals(
+          entries1.map(e => (e.event, e.subject, e.principal, e.outcome)),
+          List(
+            (
+              AuthenticationEvent.PasswordChange,
+              Ada.value,
+              SecurityPrincipal.Anonymous,
+              MutationOutcome.Failed
+            )
+          )
+        )
+
+        assert(out2.isCanceled, s"expected hash fiber canceled, got $out2")
+        assertEquals(
+          entries2.map(e => (e.event, e.subject, e.principal, e.outcome)),
+          List(
+            (
+              AuthenticationEvent.PasswordChange,
+              Ada.value,
+              SecurityPrincipal(Ada, Set.empty, PrincipalKind.Session),
+              MutationOutcome.Failed
+            )
+          )
+        )
+
+        assert(out3.isCanceled, s"expected redeem fiber canceled, got $out3")
+        assertEquals(finds3, 0, "users.find must not run when canceled during challenge redemption")
+        assertEquals(
+          entries3.map(e => (e.event, e.subject, e.principal, e.outcome)),
+          List(
+            (
+              AuthenticationEvent.PasswordChange,
+              Ada.value,
+              SecurityPrincipal.Anonymous,
+              MutationOutcome.Failed
+            )
+          )
+        )
+      }
+    }
+  }
+
+  test(
+    "async errors and synchronous throws during find, hash, or updateOutcome record Failed and preserve throwable identity"
+  ) {
+    val findSyncBoom = new IllegalStateException("sync find boom")
+    val hashAsyncBoom = new IllegalStateException("async hash boom")
+    val hashSyncBoom = new IllegalArgumentException("sync hash boom")
+    val updateSyncBoom = new IllegalStateException("sync updateOutcome boom")
+
+    def runWith(
+        users: UserDirectory[IO],
+        hasher: kui.identity.domain.PasswordHasher[IO]
+    ): IO[(Either[Throwable, Either[kui.kernel.error.KuiError, Unit]], List[AuthenticationRecord])] =
+      for {
+        challenges <- SingleUseTokens.make[IO, UserName]()
+        audit <- RecordingAudit.make
+        now <- IO.realTimeInstant
+        c <- challenges.issue(Ada, now)
+        change = new ChangePasswordUseCase[IO](formConfig(), users, hasher, challenges, audit)
+        raised <- change(c, Secret("a much longer new password")).attempt
+        entries <- audit.entries.get
+      } yield (raised, entries)
+
+    val syncFindUsers = new UserDirectory[IO] {
+      def find(username: String): IO[Option[UserRecord]] = throw findSyncBoom
+      def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] = IO.pure(Right(()))
+    }
+    val syncUpdateUsers = new UserDirectory[IO] {
+      def find(username: String): IO[Option[UserRecord]] =
+        IO.pure(Some(account(mustChangePassword = true)))
+      def update(record: UserRecord): IO[Either[UpdateRefused, Unit]] = IO.pure(Right(()))
+      override def updateOutcome(record: UserRecord)(using Functor[IO]): IO[Either[UpdateFailure, Unit]] =
+        throw updateSyncBoom
+    }
+    def explodingHasher(boom: Throwable, sync: Boolean): kui.identity.domain.PasswordHasher[IO] =
+      new kui.identity.domain.PasswordHasher[IO] {
+        def hash(password: Secret[String]): IO[kui.identity.domain.PasswordHash] =
+          if sync then throw boom else IO.raiseError(boom)
+        def verify(password: Secret[String], expected: kui.identity.domain.PasswordHash): IO[Boolean] =
+          IO.pure(true)
+      }
+
+    for {
+      okHasher <- FakeHasher.make
+      okUsers <- FakeDirectory.make(List(account(mustChangePassword = true)))
+      r1 <- runWith(syncFindUsers, okHasher)
+      r2 <- runWith(okUsers, explodingHasher(hashAsyncBoom, sync = false))
+      r3 <- runWith(okUsers, explodingHasher(hashSyncBoom, sync = true))
+      r4 <- runWith(syncUpdateUsers, okHasher)
+    } yield {
+      assert(r1._1.left.exists(_ eq findSyncBoom), r1._1.toString)
+      assertEquals(r1._2.map(_.outcome), List(MutationOutcome.Failed))
+      assert(r2._1.left.exists(_ eq hashAsyncBoom), r2._1.toString)
+      assertEquals(r2._2.map(_.outcome), List(MutationOutcome.Failed))
+      assert(r3._1.left.exists(_ eq hashSyncBoom), r3._1.toString)
+      assertEquals(r3._2.map(_.outcome), List(MutationOutcome.Failed))
+      assert(r4._1.left.exists(_ eq updateSyncBoom), r4._1.toString)
+      assertEquals(r4._2.map(_.outcome), List(MutationOutcome.Failed))
+    }
+  }
 }
 
 /** The permission answer, which is the one thing four microfrontends all read. */

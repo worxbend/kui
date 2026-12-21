@@ -267,22 +267,27 @@ object PrometheusQueryClient {
                   .pure[F]
               else
                 authenticated.readTimeout(remaining).send(backend).flatMap { response =>
-                  if response.code.isSuccess &&
-                    UpstreamClient.exceedsUtf8ByteLimit(response.body, settings.maxResponseBytes.toLong)
-                  then
-                    // Defence in depth: a backend that does not stream (a stub, or one that ignores
-                    // `maxResponseBodyLength`) must still never hand an oversized body to the decoder.
-                    recordResponseLimit(context).as(Left(upstreamContractFailure))
-                  else if response.code.isSuccess then
-                    Clock[F].realTimeInstant.flatMap { retrievedAt =>
-                      decode(response.body, retrievedAt) match {
-                        case Left(problem) =>
-                          recordLimit(context, problem).as(Left(decodeFailure(problem)))
-                        case Right(value) =>
-                          recordAccepted(context, response.body, accepted(value)).as(Right(value))
+                  if response.code.isSuccess then {
+                    val maxBytes = settings.maxResponseBytes.toLong
+                    val body = response.body
+                    val bodyUtf8Bytes =
+                      if body.length.toLong > maxBytes then maxBytes + 1L
+                      else PrometheusResponseDecoder.utf8ByteLength(body)
+
+                    if bodyUtf8Bytes > maxBytes then
+                      // Defence in depth: a backend that does not stream (a stub, or one that ignores
+                      // `maxResponseBodyLength`) must still never hand an oversized body to the decoder.
+                      recordResponseLimit(context).as(Left(upstreamContractFailure))
+                    else
+                      Clock[F].realTimeInstant.flatMap { retrievedAt =>
+                        decode(body, retrievedAt) match {
+                          case Left(problem) =>
+                            recordLimit(context, problem).as(Left(decodeFailure(problem)))
+                          case Right(value) =>
+                            recordAccepted(context, bodyUtf8Bytes, accepted(value)).as(Right(value))
+                        }
                       }
-                    }
-                  else statusFailure(response.code).asLeft[A].pure[F]
+                  } else statusFailure(response.code).asLeft[A].pure[F]
                 }
             }
         }
@@ -310,13 +315,13 @@ object PrometheusQueryClient {
 
     private def recordAccepted(
         context: Option[PrometheusQueryContext],
-        body: String,
+        bodyUtf8Bytes: Long,
         accepted: AcceptedResponse
     ): F[Unit] =
       context.fold(Async[F].unit)(value =>
         metrics.response(
           value,
-          PrometheusResponseDecoder.utf8ByteLength(body),
+          bodyUtf8Bytes,
           accepted.series,
           accepted.samples
         ) *> metrics.diagnostics(value, accepted.diagnostics)
@@ -357,7 +362,7 @@ object PrometheusQueryClient {
     private def context(query: CompiledPromQuery, operation: QueryOperation): PrometheusQueryContext =
       PrometheusQueryContext(source, query.id, operation)
 
-    private def timeoutParameter: String = {
+    private val timeoutParameter: String = {
       val seconds = BigDecimal(settings.queryTimeout.toNanos) / BigDecimal(1000000000)
       s"${seconds.bigDecimal.stripTrailingZeros.toPlainString}s"
     }

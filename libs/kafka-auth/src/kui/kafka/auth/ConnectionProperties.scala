@@ -44,7 +44,7 @@ object ConnectionProperties {
                         releaseMaterialized(Resource.ExitCase.Succeeded)
                           .as((Left(error), (_: Resource.ExitCase) => Async[F].unit))
                       case Right(properties) =>
-                        poll(report(connection, materialized, log))
+                        poll(report(connection, materialized, properties, log))
                           .guaranteeCase {
                             case Outcome.Succeeded(_) => Async[F].unit
                             case Outcome.Errored(error) =>
@@ -90,6 +90,7 @@ object ConnectionProperties {
   private def report[F[_]: Async](
       connection: ClusterConnection,
       materialized: Map[ClientPropertyRenderer.StoreRole, String],
+      properties: ClientProperties,
       log: Option[Logger[F]]
   ): F[Unit] =
     log.fold(Async[F].unit) { logger =>
@@ -100,8 +101,12 @@ object ConnectionProperties {
         )
       }
 
+      val hostnameVerificationDisabled =
+        connection.security.tlsConfig.exists(!_.verifyHostname) ||
+          properties.get("ssl.endpoint.identification.algorithm").exists(_.unsafeValue.trim.isEmpty)
+
       val hostnameWarning =
-        if connection.security.tlsConfig.exists(!_.verifyHostname) then
+        if hostnameVerificationDisabled then
           logger.warn(s"hostname verification is disabled for cluster ${connection.id.value}")
         else Async[F].unit
 

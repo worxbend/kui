@@ -1,7 +1,5 @@
 package kui.config.store
 
-import java.time.Instant
-
 import cats.effect.Async
 import fs2.Stream
 import io.circe.Json
@@ -127,9 +125,4 @@ object ConfigStore {
 
       def health: F[StoreHealth] = Async[F].pure(fixedHealth)
     }
-
-  /** The timestamp a store with no log reports. Kept here so the two read-only stores agree. */
-  private[store] def noLogOffset: Long = -1L
-
-  private[store] def epoch: Instant = Instant.EPOCH
 }

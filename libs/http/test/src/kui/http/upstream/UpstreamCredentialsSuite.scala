@@ -1179,6 +1179,162 @@ final class UpstreamCredentialsSuite extends KuiIOSuite {
     }
   }
 
+  test("OAuth token POST honors default maxRetries = 1 on transient transport failures") {
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      logger <- FakeStructuredLogger[IO]
+      flaky: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { _ =>
+          calls.updateAndGet(_ + 1).flatMap { attempt =>
+            if attempt == 1 then IO.raiseError(new java.net.ConnectException("transient issuer reset"))
+            else IO.pure(tokenResponse("retried-token", 3600L))
+          }
+        }
+      observed <- UpstreamCredentials
+        .resilientOAuthWithClient[IO](
+          oauth = oauthConfig,
+          upstreamName = "oauth-retry-test",
+          transport = Resource.pure(flaky),
+          telemetry = Telemetry.noop[IO],
+          serviceName = ServiceId.unsafe("schema"),
+          logger = logger,
+          policy = UrlPolicy.Strict
+        )
+        .use { case (credential, _) =>
+          credential.authenticate(request).flatMap(res => calls.get.map(res -> _))
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (result, attempts) =>
+      assertEquals(attempts, 2, "OAuth POST with default maxRetries = 1 must retry once on transport failure")
+      assertEquals(result.map(authorizationHeaders), Right(List("Bearer retried-token")))
+    }
+  }
+
+  test(
+    "resilientOAuthWithConfig retries OAuth POST on configured retryableStatuses and pins tokenEndpoint URL"
+  ) {
+    val wrongHost = SafeUrl.unsafe("https://primary-replica.example/subjects")
+    val customConfig = UpstreamCredentials
+      .tokenUpstreamConfig(
+        upstreamName = "oauth-custom-config",
+        endpoint = wrongHost,
+        policy = UrlPolicy.Strict,
+        maxRetries = 1
+      )
+      .copy(
+        urls = NonEmptyList.of(wrongHost, SafeUrl.unsafe("https://other-replica.example/subjects")),
+        retryableStatuses = Set(503)
+      )
+
+    val program = for {
+      calls <- Ref.of[IO, Int](0)
+      seenUris <- Ref.of[IO, List[String]](Nil)
+      logger <- FakeStructuredLogger[IO]
+      flaky: Backend[IO] = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+        .thenRespondF { sent =>
+          seenUris.update(_ :+ sent.uri.toString) *>
+            calls.updateAndGet(_ + 1).map { attempt =>
+              if attempt == 1 then tokenResponse("""{"error":"busy"}""", StatusCode.ServiceUnavailable)
+              else tokenResponse("config-retried-token", 3600L)
+            }
+        }
+      observed <- UpstreamCredentials
+        .resilientOAuthWithConfig[IO](
+          oauth = oauthConfig,
+          upstreamConfig = customConfig,
+          transport = Resource.pure(flaky),
+          telemetry = Telemetry.noop[IO],
+          serviceName = ServiceId.unsafe("schema"),
+          logger = logger
+        )
+        .use { case (credential, _) =>
+          for {
+            res <- credential.authenticate(request)
+            attempts <- calls.get
+            uris <- seenUris.get
+          } yield (res, attempts, uris)
+        }
+    } yield observed
+
+    TestControl.executeEmbed(program).map { case (result, attempts, uris) =>
+      assertEquals(attempts, 2)
+      assertEquals(result.map(authorizationHeaders), Right(List("Bearer config-retried-token")))
+      assertEquals(uris, List.fill(2)(oauthConfig.tokenEndpoint.value))
+    }
+  }
+
+  test("resilientResource overload accepting UpstreamConfig supports static auth and OAuth") {
+    val seenPath = new AtomicReference[String]("")
+    val loopbackIssuer: Resource[IO, SafeUrl] =
+      for {
+        pool <- Resource.make(IO.delay(Executors.newCachedThreadPool()))(pool =>
+          IO.blocking(pool.shutdownNow()).void
+        )
+        server <- Resource.make(
+          IO.blocking {
+            val running = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+            running.setExecutor(pool)
+            running.createContext(
+              "/",
+              (exchange: HttpExchange) => {
+                val _ = exchange.getRequestBody.readAllBytes()
+                val path = exchange.getRequestURI.getPath
+                seenPath.set(path)
+                val body = """{"access_token":"overload-token","expires_in":3600}"""
+                  .getBytes(StandardCharsets.UTF_8)
+                exchange.getResponseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.length.toLong)
+                exchange.getResponseBody.write(body)
+                exchange.close()
+              }
+            )
+            running.start()
+            running
+          }
+        )(running => IO.blocking(running.stop(0)))
+      } yield SafeUrl.unsafe(s"http://127.0.0.1:${server.getAddress.getPort}/oauth2/token")
+
+    loopbackIssuer.use { endpointUrl =>
+      val oauth = UpstreamAuthConfig.OAuth(
+        tokenEndpoint = endpointUrl,
+        clientId = "kui",
+        clientSecret = Secret("s3cr3t"),
+        scope = None
+      )
+      val tokenConfig = UpstreamCredentials.tokenUpstreamConfig(
+        upstreamName = "oauth-overload-test",
+        endpoint = endpointUrl,
+        policy = UrlPolicy.Dev
+      )
+      for {
+        logger <- FakeStructuredLogger[IO]
+        staticAuth <- UpstreamCredentials
+          .resilientResource[IO](
+            config = UpstreamAuthConfig.Bearer(Secret("static-tok")),
+            upstreamConfig = tokenConfig,
+            telemetry = Telemetry.noop[IO],
+            serviceName = ServiceId.unsafe("schema"),
+            logger = logger
+          )
+          .use(_.authenticate(request))
+        oauthAuth <- UpstreamCredentials
+          .resilientResource[IO](
+            config = oauth,
+            upstreamConfig = tokenConfig,
+            telemetry = Telemetry.noop[IO],
+            serviceName = ServiceId.unsafe("schema"),
+            logger = logger
+          )
+          .use(_.authenticate(request))
+      } yield {
+        assertEquals(staticAuth.map(authorizationHeaders), Right(List("Bearer static-tok")))
+        assertEquals(seenPath.get(), "/oauth2/token")
+        assertEquals(oauthAuth.map(authorizationHeaders), Right(List("Bearer overload-token")))
+      }
+    }
+  }
+
   private val request = basicRequest.get(uri"https://upstream.invalid/resource")
 
   private val oauthConfig: UpstreamAuthConfig.OAuth = UpstreamAuthConfig.OAuth(

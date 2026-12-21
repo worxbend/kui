@@ -5,6 +5,7 @@ import java.util.Locale
 import java.util.concurrent.CancellationException
 
 import scala.concurrent.duration.{DurationInt, DurationLong, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Clock, Outcome, Poll, Ref, Resource}
 import cats.effect.std.Semaphore
@@ -12,7 +13,7 @@ import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
-import org.typelevel.otel4s.metrics.{Counter, UpDownCounter}
+import org.typelevel.otel4s.metrics.{Counter, Meter, UpDownCounter}
 import org.typelevel.otel4s.{Attribute, Attributes}
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
@@ -129,19 +130,31 @@ object HttpClusterProfiles {
   )
 
   private object ProfileMetrics {
-    def of[F[_]: cats.Monad](telemetry: Telemetry[F]): F[ProfileMetrics[F]] =
-      telemetry.meter("kui.cluster.client").flatMap { meter =>
-        for {
-          fetches <- meter
-            .counter[Long](MetricNames.ClusterProfileFetch)
-            .withDescription("Cluster profile fetches, by outcome")
-            .create
-          subscribed <- meter
-            .upDownCounter[Long](MetricNames.ClusterProfileSubscribed)
-            .withDescription("Whether the cluster change subscription is open")
-            .create
-        } yield new ProfileMetrics[F](fetches, subscribed)
-      }
+    private def noop[F[_]: Async]: F[ProfileMetrics[F]] = {
+      val meter = Meter.noop[F]
+      for {
+        fetches <- meter.counter[Long](MetricNames.ClusterProfileFetch).create
+        subscribed <- meter.upDownCounter[Long](MetricNames.ClusterProfileSubscribed).create
+      } yield new ProfileMetrics[F](fetches, subscribed)
+    }
+
+    def of[F[_]: Async](telemetry: Telemetry[F]): F[ProfileMetrics[F]] =
+      Async[F]
+        .defer(
+          telemetry.meter("kui.cluster.client").flatMap { meter =>
+            for {
+              fetches <- meter
+                .counter[Long](MetricNames.ClusterProfileFetch)
+                .withDescription("Cluster profile fetches, by outcome")
+                .create
+              subscribed <- meter
+                .upDownCounter[Long](MetricNames.ClusterProfileSubscribed)
+                .withDescription("Whether the cluster change subscription is open")
+                .create
+            } yield new ProfileMetrics[F](fetches, subscribed)
+          }
+        )
+        .recoverWith { case NonFatal(_) => noop[F] }
   }
 
   /** Everything the client knows, in one `Ref`.
@@ -225,6 +238,12 @@ object HttpClusterProfiles {
     def refreshAll: F[Unit] =
       refreshGate.permit.use(_ => refreshAllLocked)
 
+    private def safeLog(effect: => F[Unit]): F[Unit] =
+      Async[F].defer(effect).recover { case NonFatal(_) => () }
+
+    private def safeMetric(effect: => F[Unit]): F[Unit] =
+      Async[F].defer(effect).recover { case NonFatal(_) => () }
+
     /** Runs [[refreshAll]] without allowing an unexpected raised failure to abort startup or the poll loop,
       * recording a list failure and logging a sanitized warning if one escapes.
       */
@@ -232,12 +251,11 @@ object HttpClusterProfiles {
       refreshAll.handleErrorWith { failure =>
         val error = unreachable(failure)
         recordListFailure(error) *>
-          logger
-            .warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
+          safeLog(
+            logger.warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
               "cluster profile refresh raised an unexpected error; keeping the last known set"
             )
-            .attempt
-            .void
+          )
       }
 
     private def refreshAllLocked: F[Unit] =
@@ -245,9 +263,11 @@ object HttpClusterProfiles {
         case Left(error) =>
           // No removals on a failed listing. This is behaviour 5, and it is the assertion that stops a
           // network blip from tearing down every Kafka client in the process.
-          recordListFailure(error) *> logger.debug(
-            Map("error" -> error.message)
-          )("the cluster list could not be read; keeping the last known set")
+          recordListFailure(error) *> safeLog(
+            logger.debug(
+              Map("error" -> error.message)
+            )("the cluster list could not be read; keeping the last known set")
+          )
         case Right(ids) =>
           for {
             _ <- ids.toList.sortBy(_.value).traverse_(refreshOne)
@@ -269,9 +289,11 @@ object HttpClusterProfiles {
           countFetch("not_found") *> recordClusterSuccess(id) *> forget(id)
 
         case Left(error) =>
-          countFetch("failed") *> recordClusterFailure(id, error) *> logger.debug(
-            Map("cluster" -> id.value, "error" -> error.message)
-          )("a cluster profile could not be read; keeping the last known one")
+          countFetch("failed") *> recordClusterFailure(id, error) *> safeLog(
+            logger.debug(
+              Map("cluster" -> id.value, "error" -> error.message)
+            )("a cluster profile could not be read; keeping the last known one")
+          )
 
         case Right(ProfileResult.NotModified(_)) =>
           countFetch("not_modified") *> recordClusterSuccess(id)
@@ -306,13 +328,15 @@ object HttpClusterProfiles {
         .flatMap {
           case Some(previous) if previous == profile => Async[F].unit
           case previous =>
-            logger.info(
-              Map(
-                "cluster" -> profile.id.value,
-                "from" -> previous.fold("none")(_.version.toString),
-                "to" -> profile.version.toString
-              )
-            )("a cluster profile changed; dependent clients will be rebuilt") *>
+            safeLog(
+              logger.info(
+                Map(
+                  "cluster" -> profile.id.value,
+                  "from" -> previous.fold("none")(_.version.toString),
+                  "to" -> profile.version.toString
+                )
+              )("a cluster profile changed; dependent clients will be rebuilt")
+            ) *>
               // Never the profile itself. Its credentials are `Secret` and would redact themselves, but
               // a wall of redacted text is not a log line anybody reads.
               fire(ProfileChange.Updated(profile.id, previous.map(_.version), profile.version))
@@ -339,9 +363,11 @@ object HttpClusterProfiles {
     private def revalidateRemoval(id: ClusterId): F[Unit] =
       listClusters.flatMap {
         case Left(error) =>
-          recordListFailure(error) *> logger.debug(
-            Map("cluster" -> id.value, "error" -> error.message)
-          )("a cluster removal could not be verified; keeping the last known profile")
+          recordListFailure(error) *> safeLog(
+            logger.debug(
+              Map("cluster" -> id.value, "error" -> error.message)
+            )("a cluster removal could not be verified; keeping the last known profile")
+          )
         // A version-only ETag may belong to an earlier incarnation. An unconditional fetch is necessary
         // even when the version in the delayed event is older than our cache.
         case Right(ids) if ids.contains(id) =>
@@ -414,12 +440,11 @@ object HttpClusterProfiles {
         .modify(current => (current.copy(disconnectLogged = true), current.disconnectLogged))
         .flatMap(alreadyLogged =>
           Async[F].unlessA(alreadyLogged)(
-            logger
-              .warn(Map("reason" -> reason))(
+            safeLog(
+              logger.warn(Map("reason" -> reason))(
                 "the cluster change stream closed; falling back to polling until it reconnects"
               )
-              .attempt
-              .void
+            )
           )
         )
     }
@@ -431,7 +456,7 @@ object HttpClusterProfiles {
             health = current.health.copy(subscribed = open),
             disconnectLogged = if open then false else current.disconnectLogged
           )
-        ) *> metrics.subscribed.add(if open then 1L else -1L).attempt.void
+        ) *> safeMetric(metrics.subscribed.add(if open then 1L else -1L))
       }
 
     private def handle(event: kui.http.sse.SseEvent): F[Unit] =
@@ -442,7 +467,7 @@ object HttpClusterProfiles {
         case ProfileSubscription.Instruction.Refetch(change) => refreshOne(change.id)
         case ProfileSubscription.Instruction.Forget(change) => revalidateRemoval(change.id)
         case ProfileSubscription.Instruction.Ignored(reason) =>
-          logger.debug(Map("reason" -> reason))("ignoring a cluster stream event")
+          safeLog(logger.debug(Map("reason" -> reason))("ignoring a cluster stream event"))
       }
 
     // -------------------------------------------------------------------------------------------
@@ -507,23 +532,26 @@ object HttpClusterProfiles {
         decode: Response[String] => Either[KuiError, A]
     ): F[Either[KuiError, A]] = {
       val sent =
-        sign(method.method, pathOf(uri)).attempt.flatMap {
+        Async[F].defer(sign(method.method, pathOf(uri))).attempt.flatMap {
           case Left(failure) =>
-            logger
-              .warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
+            safeLog(
+              logger.warn(Map("reason" -> UpstreamClient.safeFailureCause(failure)))(
                 "could not sign cluster profile request"
               )
-              .as(Left(unreachable(failure)))
+            ).as(Left(unreachable(failure)))
           case Right(token) =>
-            basicRequest
-              .method(method, uri)
-              .header(KuiEndpoint.PrincipalHeader, token.value)
-              .headers(extraHeaders*)
-              .followRedirects(false)
-              .maxResponseBodyLength(MaxResponseBytes)
-              .response(asStringAlways)
-              .readTimeout(config.requestTimeout)
-              .send(backend)
+            Async[F]
+              .defer(
+                basicRequest
+                  .method(method, uri)
+                  .header(KuiEndpoint.PrincipalHeader, token.value)
+                  .headers(extraHeaders*)
+                  .followRedirects(false)
+                  .maxResponseBodyLength(MaxResponseBytes)
+                  .response(asStringAlways)
+                  .readTimeout(config.requestTimeout)
+                  .send(backend)
+              )
               .attempt
               .map {
                 case Left(failure) => Left(unreachable(failure))
@@ -835,9 +863,17 @@ object HttpClusterProfiles {
       state.get
         .map(_.handlers.values.toList)
         .flatMap(_.traverse_ { handler =>
-          handler(change).handleErrorWith(failure =>
-            logger.warn(failure)("a cluster profile change handler failed; the subscription is unaffected")
-          )
+          Async[F]
+            .defer(handler(change))
+            .handleErrorWith {
+              case NonFatal(failure) =>
+                safeLog(
+                  logger.warn(failure)(
+                    "a cluster profile change handler failed; the subscription is unaffected"
+                  )
+                )
+              case fatal => Async[F].raiseError(fatal)
+            }
         })
 
     /** Up to a fifth of the delay, added, derived from the monotonic clock.
@@ -854,7 +890,7 @@ object HttpClusterProfiles {
       }
 
     private def countFetch(outcome: String): F[Unit] =
-      metrics.fetches.inc(Attributes(Attribute(MetricNames.Attr.Outcome, outcome)))
+      safeMetric(metrics.fetches.inc(Attributes(Attribute(MetricNames.Attr.Outcome, outcome))))
 
     private def unreachable(failure: Throwable): KuiError =
       if UpstreamClient.isResponseLimitCause(failure) || UpstreamClient.isResponseLimitFailure(failure) then

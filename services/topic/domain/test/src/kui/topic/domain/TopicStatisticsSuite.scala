@@ -242,6 +242,128 @@ final class TopicStatisticsSuite extends KuiSuite {
     }
   }
 
+  test("duplicateTopicNamesUseLastWinsSemanticsAndMatchSnapshotNames") {
+    val sortedDuplicates = TopicSnapshot.of(
+      Vector(
+        row("a", 2, None),
+        row("a", 5, Some(10L)),
+        row("b", 3, Some(20L))
+      ),
+      at
+    )
+
+    val sortedStats = TopicStatistics.of(sortedDuplicates)
+    assertEquals(sortedStats.topicCount, sortedDuplicates.names.size)
+    assertEquals(
+      sortedStats,
+      TopicStatistics(
+        topicCount = 2,
+        partitionCount = Some(8L),
+        sizeBytes = Some(110L),
+        incompleteTopics = 0
+      )
+    )
+
+    val unsortedDuplicates = TopicSnapshot.of(
+      Vector(
+        row("b", 1, Some(5L)),
+        row("a", 4, Some(10L)),
+        row("a", 2, None)
+      ),
+      at
+    )
+
+    val unsortedStats = TopicStatistics.of(unsortedDuplicates)
+    assertEquals(unsortedStats.topicCount, unsortedDuplicates.names.size)
+    assertEquals(
+      unsortedStats,
+      TopicStatistics(
+        topicCount = 2,
+        partitionCount = Some(3L),
+        sizeBytes = None,
+        incompleteTopics = 0
+      )
+    )
+
+    val overlappingWithVisibility = TopicSnapshot.of(
+      Vector(
+        row("payments.a", 2, Some(10L)),
+        row("payments.a", 4, Some(25L)),
+        row("secrets.a", 3, Some(100L)),
+        row("secrets.a", 1, None)
+      ),
+      at,
+      Map(
+        TopicName.unsafe("payments.a") -> "unreadable",
+        TopicName.unsafe("secrets.b") -> "unreadable"
+      )
+    )
+
+    assertEquals(
+      TopicStatistics.of(overlappingWithVisibility, payments),
+      TopicStatistics(
+        topicCount = 1,
+        partitionCount = None,
+        sizeBytes = None,
+        incompleteTopics = 1
+      )
+    )
+    assertEquals(
+      TopicStatistics.of(overlappingWithVisibility),
+      TopicStatistics(
+        topicCount = 3,
+        partitionCount = None,
+        sizeBytes = None,
+        incompleteTopics = 2
+      )
+    )
+    assertEquals(
+      TopicStatistics.of(overlappingWithVisibility).topicCount,
+      overlappingWithVisibility.names.size
+    )
+  }
+
+  property("duplicateAndUnsortedSnapshotsMatchByNameLastWinsReference") {
+    val snapshotWithDuplicates: Gen[TopicSnapshot] =
+      for {
+        base <- TopicGenerators.snapshot
+        dupCount <- Gen.choose(0, math.min(4, base.topics.size))
+        dupIndices <- Gen.listOfN(dupCount, Gen.choose(0, math.max(0, base.topics.size - 1)))
+        dupSizes <- Gen.listOfN(dupCount, Gen.option(Gen.choose(0L, 1000L)))
+        dupParts <- Gen.listOfN(dupCount, Gen.choose(1, 5))
+        extraIncomplete <- Gen.listOfN(2, TopicGenerators.topicName)
+        overlapCount <- Gen.choose(0, math.min(2, base.topics.size))
+      } yield {
+        val duplicates =
+          if base.topics.isEmpty then Vector.empty
+          else
+            dupIndices.zip(dupParts.zip(dupSizes)).toVector.map { case (idx, (parts, size)) =>
+              row(base.topics(idx).name.value, parts, size)
+            }
+        val combined = base.topics ++ duplicates
+        val overlapping = base.topics.take(overlapCount).map(_.name)
+        val incomplete = (extraIncomplete ++ overlapping).map(_ -> "unreadable").toMap
+        TopicSnapshot.of(combined, base.scrapedAt, incomplete)
+      }
+
+    forAll(snapshotWithDuplicates, Gen.choose(1, 4)) { (snapshot, modulus) =>
+      val visible: TopicName => Boolean = name => math.floorMod(name.value.hashCode, modulus) == 0
+      val statistics = TopicStatistics.of(snapshot, visible)
+
+      val expectedRows = snapshot.byName.values.filter(row => visible(row.name)).toVector
+      val expectedIncomplete = snapshot.incomplete.keys.count(visible)
+      val described = expectedIncomplete == 0
+      val expected = TopicStatistics(
+        topicCount = snapshot.names.count(visible),
+        partitionCount = Option.when(described)(expectedRows.map(_.partitionCount.toLong).sum),
+        sizeBytes = if described then Aggregate.sumOrRefuse(expectedRows.map(_.sizeBytes)) else None,
+        incompleteTopics = expectedIncomplete
+      )
+
+      assertEquals(statistics, expected)
+    }
+  }
+
   private def partition(id: Int, size: Option[Long]): PartitionView =
     PartitionView
       .from(

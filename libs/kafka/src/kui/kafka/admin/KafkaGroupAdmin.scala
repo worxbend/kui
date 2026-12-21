@@ -32,7 +32,7 @@ import kui.kafka.{
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.group.GroupState
-import kui.kernel.{GroupId, Offset, TopicPartition}
+import kui.kernel.{GroupId, Offset, TopicPartition, ValidationError}
 
 /** `GroupAdmin` over the raw `Admin` client, through `AdminClientPool`.
   *
@@ -246,7 +246,7 @@ object KafkaGroupAdmin {
                 AdminLogging
                   .bestEffort(log)(
                     _.debug(
-                      s"cluster ${conn.id.value} does not know group ${id.value}; " +
+                      s"cluster ${conn.id.value} does not know group ${ValidationError.preview(id.value)}; " +
                         "describing it as a dead group with no members"
                     )
                   )
@@ -434,9 +434,11 @@ object KafkaGroupAdmin {
 
     private def deleteOne(result: DeleteConsumerGroupsResult, id: GroupId): F[Either[SkipReason, Unit]] =
       Option(result.deletedGroups.get(id.value))
-        .fold(Async[F].raiseError[Unit](new IllegalStateException(s"no result for ${id.value}")))(future =>
-          KafkaFutures.fromFuture(Async[F].delay(future)).void
-        )
+        .fold(
+          Async[F].raiseError[Unit](
+            new IllegalStateException(s"no result for ${ValidationError.preview(id.value)}")
+          )
+        )(future => KafkaFutures.fromFuture(Async[F].delay(future)).void)
         .map(_.asRight[SkipReason])
         .handleErrorWith(failure => AdminBatch.skipOrRaise(failure, deleteSkipReason(id, failure)))
 
@@ -445,7 +447,8 @@ object KafkaGroupAdmin {
         failure: Throwable
     ): Option[SkipReason] =
       KafkaErrorMapper.mapGroupError(failure) match {
-        case Some(ApplicationError.NotFound(_, _, _)) => Some(SkipReason.NotFound(id.value))
+        case Some(ApplicationError.NotFound(_, _, _)) =>
+          Some(SkipReason.NotFound(ValidationError.preview(id.value)))
         case Some(ApplicationError.Forbidden(message)) => Some(SkipReason.NotAuthorized(message))
         case Some(error) => Some(SkipReason.Failed(error.code, error.message))
         case None => KafkaErrorMapper.suppressible(failure)
@@ -462,16 +465,17 @@ object KafkaGroupAdmin {
         group: GroupId,
         operation: String,
         partitions: Int
-    )(call: F[Unit]): F[Either[KuiError, Unit]] =
+    )(call: F[Unit]): F[Either[KuiError, Unit]] = {
+      val renderedGroup = ValidationError.preview(group.value)
       AdminLogging.bestEffort(log)(
         _.info(
-          s"cluster ${conn.id.value}: $operation on group ${group.value} over $partitions partition(s)"
+          s"cluster ${conn.id.value}: $operation on group $renderedGroup over $partitions partition(s)"
         )
       ) >> call.attempt.flatMap {
         case Right(()) =>
           AdminLogging
             .bestEffort(log)(
-              _.info(s"cluster ${conn.id.value}: $operation on group ${group.value} succeeded")
+              _.info(s"cluster ${conn.id.value}: $operation on group $renderedGroup succeeded")
             )
             .as(Right(()))
         case Left(failure) =>
@@ -479,12 +483,13 @@ object KafkaGroupAdmin {
           AdminLogging
             .bestEffort(log)(
               _.info(
-                s"cluster ${conn.id.value}: $operation on group ${group.value} was refused " +
+                s"cluster ${conn.id.value}: $operation on group $renderedGroup was refused " +
                   s"(${error.code.wire})"
               )
             )
             .as(Left(error))
       }
+    }
 
     /** The group-specific refusals first, the general mapping second. */
     private def mutationError(operation: String, failure: Throwable, conn: ClusterConnection): KuiError =

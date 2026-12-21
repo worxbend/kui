@@ -7,24 +7,28 @@ import scala.io.Source
 import scala.util.Using
 
 import cats.effect.IO
+import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
 import io.circe.parser.parse
 import munit.CatsEffectSuite
+import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
 import sttp.client4.*
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 
-import kui.cluster.application.{RegistrySnapshot, RegistryVersion}
+import kui.cluster.application.{CapabilityReportUseCase, RegistrySnapshot, RegistryVersion}
 import kui.cluster.contract.ClusterEndpoints
 import kui.cluster.domain.StoreHealth
 import kui.config.ServerConfig
+import kui.contracts.capability.ServiceCapabilities
 import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.http.KuiServer
 import kui.http.sse.SseWire
 import kui.kernel.{Host, Port}
 import kui.observability.KuiInterceptors
 import kui.security.RequestDigests
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** That the routes this service serves are the routes its contract publishes, and that they behave.
   *
@@ -446,4 +450,54 @@ final class ClusterApiSuite extends CatsEffectSuite {
       .resource(Option(getClass.getResourceAsStream(s"/golden/$name")).getOrElse {
         fail(s"golden/$name is missing from the test resources")
       })(stream => Source.fromInputStream(stream, "UTF-8").mkString)
+
+  test("capabilityDocumentDegradesToEmptyCapabilitiesEvenWhenLoggerFailsOrThrows") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val failingUseCases: List[(String, CapabilityReportUseCase[IO])] = List(
+      "raising-report" -> new CapabilityReportUseCase[IO] {
+        def report = IO.raiseError(new RuntimeException("capability report boom"))
+      },
+      "throwing-report" -> new CapabilityReportUseCase[IO] {
+        def report = throw new IllegalStateException("sync capability report boom")
+      }
+    )
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    failingUseCases.traverse_ { case (ucLabel, useCase) =>
+      loggers.traverse_ { case (logLabel, badLogger) =>
+        ClusterApi
+          .capabilityDocument[IO](useCase, badLogger)
+          .map(doc =>
+            assertEquals(doc, ServiceCapabilities(ClusterApi.Id, Map.empty), s"$ucLabel / $logLabel")
+          )
+      }
+    }
+  }
 }

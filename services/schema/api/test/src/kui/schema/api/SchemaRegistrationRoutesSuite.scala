@@ -681,6 +681,19 @@ final class SchemaRegistrationRoutesSuite extends KuiIOSuite {
         assertEquals(subjectWrites, Nil)
       }
     } *>
+      server(policy = policyGranting(Action.SchemaModifyGlobalCompatibility)).use { (backend, registry, _) =>
+        for {
+          globalAllowed <- putCompat(backend, globalPath, "FULL", roles = Set(registrar))
+          subjectDenied <- putCompat(backend, subjectPath, "FULL", roles = Set(registrar))
+          globalWrites <- registry.globalWrites.get
+          subjectWrites <- registry.subjectWrites.get
+        } yield {
+          assertEquals(globalAllowed.code.code, 200, globalAllowed.body)
+          assertEquals(subjectDenied.code.code, 403, subjectDenied.body)
+          assertEquals(globalWrites, List(CompatibilityLevel.Full))
+          assertEquals(subjectWrites, Nil)
+        }
+      } *>
       server(policy = unnamedPolicyGranting(Action.SchemaModifyGlobalCompatibility)).use {
         (backend, registry, _) =>
           for {

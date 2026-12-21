@@ -2,7 +2,9 @@ package kui.message.domain
 
 import java.time.Instant
 
-import munit.FunSuite
+import munit.ScalaCheckSuite
+import org.scalacheck.Gen
+import org.scalacheck.Prop.forAll
 
 import kui.kernel.serde.{PayloadKind, SerdeName}
 import kui.kernel.{Offset, PartitionId}
@@ -16,7 +18,7 @@ import kui.kernel.{Offset, PartitionId}
   * rewriting `!subject.exists(_.contains(value))` as `subject.exists(!_.contains(value))` left
   * `./mill libs.__.test + services.*` at 2633/2633 and made every record without the header a miss.
   */
-final class TrackMatchingSuite extends FunSuite {
+final class TrackMatchingSuite extends ScalaCheckSuite {
 
   private def decoded(text: String): Decoded =
     Decoded(text, PayloadKind.Text, SerdeName.unsafe("string"), Map.empty)
@@ -202,11 +204,74 @@ final class TrackMatchingSuite extends FunSuite {
   }
 
   test("matchesWithin aborts immediately for non-positive regex budgets and handles huge budgets safely") {
-    val prepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "total"))
+    val valuePrepared = PreparedMatch.of(TrackMatch(MatchSource.Value, MatchOperator.Regex, "total"))
+    val headerPrepared =
+      PreparedMatch.of(TrackMatch(MatchSource.Header("correlation-id"), MatchOperator.Regex, "abc-\\d+"))
 
-    assert(!prepared.matchesWithin(carries, 0L))
-    assert(!prepared.matchesWithin(carries, -100L))
-    assert(prepared.matchesWithin(carries, Long.MaxValue))
+    List(0L, -1L, -100L, Long.MinValue).foreach { nonPositive =>
+      assert(!valuePrepared.matchesWithin(carries, nonPositive), s"value budget=$nonPositive")
+      assert(!headerPrepared.matchesWithin(carries, nonPositive), s"header budget=$nonPositive")
+    }
+    assert(valuePrepared.matchesWithin(carries, Long.MaxValue))
+    assert(headerPrepared.matchesWithin(carries, Long.MaxValue))
+    assert(!headerPrepared.matchesWithin(record(Nil), Long.MaxValue))
+  }
+
+  private val decodedGen: Gen[Decoded] =
+    Gen.frequency(
+      1 -> Gen.const(Decoded.absent(SerdeName.String)),
+      1 -> Gen.const(decoded("")),
+      4 -> Gen.oneOf("order-1", "abc", "abc-123", "xyz").map(decoded),
+      4 -> Gen.alphaNumStr.map(decoded)
+    )
+
+  private val headerNameGen: Gen[String] =
+    Gen.oneOf("correlation-id", "trace-id", "x-tag")
+
+  private val recordGen: Gen[DecodedRecord] =
+    for {
+      key <- decodedGen
+      value <- decodedGen
+      headerCount <- Gen.chooseNum(0, 4)
+      headers <- Gen.listOfN(
+        headerCount,
+        Gen.zip(headerNameGen, Gen.oneOf("", "abc", "abc-123", "xyz", "other")).map(RenderedHeader.apply)
+      )
+    } yield carries.copy(
+      key = key,
+      value = value,
+      headers = headers,
+      keySize = key.text.length,
+      valueSize = value.text.length,
+      headersSize = headers.map(h => h.key.length + h.value.length).sum
+    )
+
+  private val sourceGen: Gen[MatchSource] =
+    Gen.oneOf(
+      Gen.const(MatchSource.Key),
+      Gen.const(MatchSource.Value),
+      headerNameGen.map(MatchSource.Header.apply)
+    )
+
+  private val needleGen: Gen[String] =
+    Gen.oneOf("", "abc", "abc-123", "order-1", "xyz", "missing")
+
+  property("NotEquals is the exact logical complement of Equals across key, value, and headers") {
+    forAll(recordGen, sourceGen, needleGen) { (rec, source, needle) =>
+      assertEquals(
+        matches(MatchOperator.NotEquals, source, needle)(rec),
+        !matches(MatchOperator.Equals, source, needle)(rec)
+      )
+    }
+  }
+
+  property("NotContains is the exact logical complement of Contains across key, value, and headers") {
+    forAll(recordGen, sourceGen, needleGen) { (rec, source, needle) =>
+      assertEquals(
+        matches(MatchOperator.NotContains, source, needle)(rec),
+        !matches(MatchOperator.Contains, source, needle)(rec)
+      )
+    }
   }
 
   test("DeadlineGuardedInput slices without copying and preserves CharSequence bounds and toString") {

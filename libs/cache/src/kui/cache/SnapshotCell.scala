@@ -130,15 +130,21 @@ object SnapshotCell {
       // later. Supervised, so the fiber dies with the resource; errors in auxiliary hooks never
       // kill the periodic loop.
       _ <- Resource.eval(
-        supervisor.supervise(
-          (cell.refresh.void.handleErrorWith(error =>
-            logBestEffort(log)(
-              _.warn(error)(s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}")
-            )
-          ) >> Temporal[F].sleep(interval)).foreverM
-        )
+        supervisor.supervise(runPeriodicRefresh(name, cluster, interval, log)(cell.refresh.void))
       )
     } yield cell
+
+  private[cache] def runPeriodicRefresh[F[_]: Temporal](
+      name: String,
+      cluster: ClusterId,
+      interval: FiniteDuration,
+      log: Option[Logger[F]]
+  )(step: F[Unit]): F[Unit] =
+    (step.handleErrorWith(error =>
+      logBestEffort(log)(
+        _.warn(error)(s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}")
+      )
+    ) >> Temporal[F].sleep(interval)).foreverM
 
   /** A cell that never refreshes, for a value that is genuinely constant and for a test that needs a
     * `SnapshotCell` without a background loop.

@@ -65,14 +65,36 @@ object ContractRouting {
 
   private def rewrittenSegments(endpoint: AnyEndpoint): Either[String, List[String]] = {
     val segments = pathSegments(endpoint.input)
-    if segments.take(InternalPrefix.length) == InternalPrefix then
+    if hasLeadingPrefix(endpoint.input, InternalPrefix) then
       Right(PublicPrefix ++ segments.drop(InternalPrefix.length))
     else
       Left(
         s"${endpoint.info.name.getOrElse(endpoint.showShort)} is not under /internal/v1 " +
-          s"(its path is ${segments.mkString("/", "/", "")}); the public prefix belongs to the gateway, " +
-          "so a service's own endpoints must all sit under /internal/v1"
+          s"(its path is ${endpoint.showPathTemplate(showQueryParam = None)}); the public prefix belongs to " +
+          "the gateway, so a service's own endpoints must all sit under /internal/v1"
       )
+  }
+
+  /** Whether the ordered path leaves of `input` start with `prefix` as consecutive fixed path segments, with
+    * no preceding or intervening path captures (`PathCapture` / `PathsCapture`).
+    */
+  private[api] def hasLeadingPrefix(input: EndpointInput[?], prefix: List[String]): Boolean = {
+    val pathLeaves = leaves(input).collect {
+      case EndpointInput.FixedPath(segment, _, _) => Some(segment)
+      case _: EndpointInput.PathCapture[?] => None
+      case _: EndpointInput.PathsCapture[?] => None
+    }
+
+    @scala.annotation.tailrec
+    def loop(leavesLeft: List[Option[String]], prefixLeft: List[String]): Boolean =
+      (leavesLeft, prefixLeft) match {
+        case (_, Nil) => true
+        case (Some(segment) :: restLeaves, expected :: restPrefix) if segment == expected =>
+          loop(restLeaves, restPrefix)
+        case _ => false
+      }
+
+    loop(pathLeaves, prefix)
   }
 
   /** The fixed path segments of an input, in order. Path *parameters* are not segments here: they are not
@@ -184,7 +206,7 @@ object ContractRouting {
       from: List[String],
       to: List[String]
   ): EndpointInput[T] =
-    if from.length != to.length || !pathSegments(input).startsWith(from) then input
+    if from.length != to.length || !hasLeadingPrefix(input, from) then input
     else {
       def go[A](in: EndpointInput[A], remaining: List[(String, String)]): RewriteState[A] =
         if remaining.isEmpty then RewriteState(in, Nil)
@@ -214,6 +236,8 @@ object ContractRouting {
                 case _ =>
                   RewriteState(fixed, Nil)
               }
+            case _: EndpointInput.PathCapture[?] | _: EndpointInput.PathsCapture[?] =>
+              RewriteState(in, Nil)
             case other => RewriteState(other, remaining)
           }
 

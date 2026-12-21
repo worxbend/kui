@@ -120,4 +120,45 @@ final class ClusterProfileSourceAdapterSuite extends KuiIOSuite {
       assertEquals(remainingHandlers, 0)
     }
   }
+
+  test("changes stream signals clean EOF on Resource release after delivering buffered events") {
+    val alpha = ClusterId.unsafe("alpha")
+    val beta = ClusterId.unsafe("beta")
+
+    for {
+      profiles <- fakeProfiles(Nil)
+      allocated <- ClusterProfileSourceAdapter.resource[IO](profiles).allocated
+      source = allocated._1
+      release = allocated._2
+      // Buffer one event before subscribing to verify pre-subscription buffering is preserved.
+      _ <- profiles.emit(ProfileChange.Updated(alpha, None, 1L))
+      subscriber <- source.changes.compile.toList.start
+      _ <- profiles.emit(ProfileChange.Removed(beta))
+      _ <- release
+      // Events emitted after release must not be delivered because deregister runs before EOF.
+      _ <- profiles.emit(ProfileChange.Updated(ClusterId.unsafe("gamma"), None, 2L))
+      emitted <- subscriber.joinWithNever
+      remainingHandlers <- profiles.handlers.get.map(_.size)
+    } yield {
+      assertEquals(emitted, List(alpha, beta))
+      assertEquals(remainingHandlers, 0)
+    }
+  }
+
+  test("Resource release signals EOF without blocking even when the circular buffer is full") {
+    for {
+      profiles <- fakeProfiles(Nil)
+      allocated <- ClusterProfileSourceAdapter.resource[IO](profiles).allocated
+      source = allocated._1
+      release = allocated._2
+      _ <- (1 to 100).toList.traverse_(i =>
+        profiles.emit(ProfileChange.Updated(ClusterId.unsafe(s"cluster-$i"), None, i.toLong))
+      )
+      _ <- release
+      emitted <- source.changes.compile.toList
+    } yield {
+      assertEquals(emitted.size, 63)
+      assertEquals(emitted.last, ClusterId.unsafe("cluster-100"))
+    }
+  }
 }

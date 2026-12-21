@@ -7,7 +7,7 @@ import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
-import cats.effect.kernel.{Ref, Resource, Temporal}
+import cats.effect.kernel.{Deferred, Fiber, Ref, Resource, Temporal}
 import cats.effect.std.{Semaphore, Supervisor}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -257,7 +257,7 @@ object GroupSnapshots {
         gate.permit.use(_ =>
           cells.getAndSet(Map.empty).flatMap { drained =>
             drained.toList.traverse_ { (cluster, entry) =>
-              releaseQuietly(cluster, entry.release, logger)
+              closeEntry(cluster, entry, logger)
             }
           }
         )
@@ -461,11 +461,51 @@ object GroupSnapshots {
     }
   }
 
+  private enum ActiveRefresh[F[_]] {
+    case Starting(token: Long, ready: Deferred[F, Option[Fiber[F, Throwable, Unit]]])
+    case Running(token: Long, fiber: Fiber[F, Throwable, Unit])
+  }
+
+  final private case class RefreshState[F[_]](
+      closed: Boolean,
+      active: Option[ActiveRefresh[F]],
+      nextToken: Long
+  )
+
+  private object RefreshState {
+    def empty[F[_]]: RefreshState[F] = RefreshState(closed = false, active = None, nextToken = 1L)
+  }
+
+  private enum RefreshDecision {
+    case Closed
+    case AlreadyActive
+    case Spawn(token: Long)
+  }
+
+  private def closeEntry[F[_]: Temporal](
+      cluster: ClusterId,
+      entry: Entry[F],
+      logger: StructuredLogger[F]
+  ): F[Unit] =
+    Temporal[F].uncancelable { _ =>
+      entry.refreshState
+        .modify(state => (state.copy(closed = true, active = None), state.active))
+        .flatMap {
+          case None => Temporal[F].unit
+          case Some(ActiveRefresh.Running(_, fiber)) =>
+            fiber.cancel.handleError(_ => ())
+          case Some(ActiveRefresh.Starting(_, ready)) =>
+            ready.get.flatMap(_.traverse_(fiber => fiber.cancel.handleError(_ => ())))
+        } >>
+        releaseQuietly(cluster, entry.release, logger)
+    }
+
   final private case class Entry[F[_]](
       cell: SnapshotCell[F, GroupSnapshot],
       previous: F[Option[GroupSnapshot]],
       resetHistory: F[Unit],
-      release: F[Unit]
+      release: F[Unit],
+      refreshState: Ref[F, RefreshState[F]]
   )
 
   final private class Impl[F[_]: Temporal](
@@ -486,27 +526,93 @@ object GroupSnapshots {
       cells.get.flatMap(_.get(cluster).fold(Option.empty[GroupSnapshot].pure[F])(_.previous))
 
     def requestRefresh(cluster: ClusterId): F[Boolean] =
-      of(cluster).flatMap {
+      cells.get.map(_.get(cluster)).flatMap {
         case None => false.pure[F]
-        case Some(cell) =>
-          supervisor
-            .supervise(
-              cell.refresh.void.handleErrorWith(err =>
-                safeLog(
-                  logger.warn(Map("cluster.id" -> cluster.value), err)(
-                    s"consumer-group snapshot refresh failed for ${cluster.value}"
-                  )
-                )
-              )
-            )
-            .as(true)
-            .handleErrorWith(err =>
-              safeLog(
-                logger.warn(Map("cluster.id" -> cluster.value), err)(
-                  s"failed to schedule consumer-group snapshot refresh for ${cluster.value}"
-                )
-              ).as(false)
-            )
+        case Some(entry) =>
+          Temporal[F].uncancelable { poll =>
+            Deferred[F, Option[Fiber[F, Throwable, Unit]]].flatMap { freshReady =>
+              entry.refreshState
+                .modify { state =>
+                  if state.closed then (state, RefreshDecision.Closed)
+                  else if state.active.isDefined then (state, RefreshDecision.AlreadyActive)
+                  else {
+                    val token = state.nextToken
+                    (
+                      RefreshState(
+                        closed = false,
+                        active = Some(ActiveRefresh.Starting(token, freshReady)),
+                        nextToken = token + 1L
+                      ),
+                      RefreshDecision.Spawn(token)
+                    )
+                  }
+                }
+                .flatMap {
+                  case RefreshDecision.Closed => false.pure[F]
+                  case RefreshDecision.AlreadyActive => true.pure[F]
+                  case RefreshDecision.Spawn(token) =>
+                    val clearSlot: F[Unit] =
+                      entry.refreshState.update { state =>
+                        state.active match {
+                          case Some(ActiveRefresh.Running(t, _)) if t == token => state.copy(active = None)
+                          case Some(ActiveRefresh.Starting(t, _)) if t == token => state.copy(active = None)
+                          case _ => state
+                        }
+                      }
+
+                    val task: F[Unit] =
+                      entry.cell.refresh.void
+                        .handleErrorWith(err =>
+                          safeLog(
+                            logger.warn(Map("cluster.id" -> cluster.value), err)(
+                              s"consumer-group snapshot refresh failed for ${cluster.value}"
+                            )
+                          )
+                        )
+                        .guarantee(clearSlot)
+
+                    val spawn: F[Either[Throwable, Fiber[F, Throwable, Unit]]] =
+                      Temporal[F].unit.flatMap { _ =>
+                        try supervisor.supervise(task)
+                        catch {
+                          case NonFatal(err) =>
+                            Temporal[F].raiseError[Fiber[F, Throwable, Unit]](err)
+                        }
+                      }.attempt
+
+                    spawn.flatMap {
+                      case Left(err) =>
+                        clearSlot >>
+                          freshReady.complete(None).void >>
+                          safeLog(
+                            logger.warn(Map("cluster.id" -> cluster.value), err)(
+                              s"failed to schedule consumer-group snapshot refresh for ${cluster.value}"
+                            )
+                          ).as(false)
+
+                      case Right(fiber) =>
+                        entry.refreshState
+                          .modify { state =>
+                            if state.closed then (state.copy(active = None), false)
+                            else
+                              state.active match {
+                                case Some(ActiveRefresh.Starting(t, _)) if t == token =>
+                                  (state.copy(active = Some(ActiveRefresh.Running(token, fiber))), true)
+                                case _ =>
+                                  // The fiber already completed and cleared its slot in `guarantee`.
+                                  (state, true)
+                              }
+                          }
+                          .flatMap { kept =>
+                            freshReady.complete(Some(fiber)).void >> {
+                              if kept then true.pure[F]
+                              else poll(fiber.cancel).handleError(_ => ()).as(false)
+                            }
+                          }
+                    }
+                }
+            }
+          }
       }
 
     def invalidate(cluster: ClusterId, reason: String): F[Unit] =
@@ -535,7 +641,7 @@ object GroupSnapshots {
           _ <- Temporal[F].uncancelable(_ =>
             cells.update(_ -- obsolete.keySet) >>
               obsolete.toList.traverse_ { (cluster, entry) =>
-                releaseQuietly(cluster, entry.release, logger)
+                closeEntry(cluster, entry, logger)
               }
           )
           _ <- uniqueWanted
@@ -548,16 +654,18 @@ object GroupSnapshots {
       // No cancellation gap may exist between allocation and the owning map receiving the finalizer.
       Temporal[F].uncancelable { _ =>
         makeCell(cluster).allocated.flatMap { case (handle, release) =>
-          val entry = Entry(handle.cell, handle.previous, handle.resetHistory, release)
-          cells
-            .modify { current =>
-              current.get(cluster) match {
-                case Some(_) => (current, Some(release))
-                case None => (current.updated(cluster, entry), None)
+          Ref.of[F, RefreshState[F]](RefreshState.empty[F]).flatMap { refreshState =>
+            val entry = Entry(handle.cell, handle.previous, handle.resetHistory, release, refreshState)
+            cells
+              .modify { current =>
+                current.get(cluster) match {
+                  case Some(_) => (current, Some(release))
+                  case None => (current.updated(cluster, entry), None)
+                }
               }
-            }
-            .flatMap(_.traverse_(redundant => releaseQuietly(cluster, redundant, logger)))
-            .onError { case _ => releaseQuietly(cluster, release, logger) }
+              .flatMap(_.traverse_(redundant => releaseQuietly(cluster, redundant, logger)))
+              .onError { case _ => releaseQuietly(cluster, release, logger) }
+          }
         }
       }
   }

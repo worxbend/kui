@@ -139,19 +139,106 @@ final class JsonSchemaPayloadSuite extends KuiSuite {
       "resource:META-INF/MANIFEST.MF",
       "RESOURCE:META-INF/MANIFEST.MF",
       "classpath:draft/2020-12/schema",
-      "resource:draft/2020-12/schema"
+      "resource:draft/2020-12/schema",
+      "https://json-schema.org/META-INF/MANIFEST.MF",
+      "http://json-schema.org/META-INF/MANIFEST.MF",
+      "https://json-schema.org/jsv-messages.properties",
+      "https://json-schema.org/ucd/RFC5892-appendix-B.txt",
+      "https://json-schema.org/draft/2020-12/../../META-INF/MANIFEST.MF",
+      "https://json-schema.org/draft/2020-12/schema?foo=bar",
+      "https://user@json-schema.org/draft/2020-12/schema",
+      "https://json-schema.org/draft/2020-12/schema/extra",
+      "file:///etc/passwd"
     )
 
     blockedRefs.foreach { ref =>
-      val malicious = s"""{"$$ref":"$ref"}"""
-      val outcome = JsonSchemaPayload.parse(malicious).flatMap(JsonSchemaPayload.encode(_, """{"a":1}"""))
+      val maliciousRef = s"""{"$$ref":"$ref"}"""
+      val outcome = JsonSchemaPayload.parse(maliciousRef).flatMap(JsonSchemaPayload.encode(_, """{"a":1}"""))
       outcome match {
         case Right(_) => fail(s"expected $ref to be blocked, but validation succeeded")
         case Left(error) =>
           assert(error.contains("not allowed to be loaded"), s"ref=$ref, error=$error")
           assert(!error.contains("Manifest-Version"), s"classpath content leaked for $ref: $error")
+          assert(!error.contains("Unrecognized token"), s"Jackson excerpt leaked for $ref: $error")
       }
     }
+
+    // Attempting to bypass via `$schema` pointing at a non-meta-schema classpath resource also fails closed.
+    val maliciousDialect = """{"$schema":"https://json-schema.org/META-INF/MANIFEST.MF","type":"object"}"""
+    val dialectOutcome =
+      JsonSchemaPayload.parse(maliciousDialect).flatMap(JsonSchemaPayload.encode(_, """{"a":1}"""))
+    dialectOutcome match {
+      case Right(_) => fail("expected non-allowlisted $schema to be rejected")
+      case Left(error) =>
+        assert(!error.contains("Manifest-Version"), s"classpath content leaked via $$schema: $error")
+        assert(!error.contains("Unrecognized token"), s"Jackson excerpt leaked via $$schema: $error")
+    }
+  }
+
+  test("allowlist permits only the 19 bundled JSON Schema meta-schema IRIs and all 5 drafts validate") {
+    val allowedSamples = List(
+      "http://json-schema.org/draft-04/schema",
+      "http://json-schema.org/draft-04/schema#",
+      "https://json-schema.org/draft-06/schema",
+      "http://json-schema.org/draft-07/schema#",
+      "https://json-schema.org/draft/2019-09/schema",
+      "https://json-schema.org/draft/2019-09/meta/core",
+      "https://json-schema.org/draft/2020-12/schema",
+      "https://json-schema.org/draft/2020-12/meta/unevaluated"
+    )
+    allowedSamples.foreach { iri =>
+      assert(JsonSchemaPayload.isAllowedBuiltInMetaSchema(iri), s"expected $iri to be allowed")
+    }
+
+    val disallowedSamples = List(
+      "classpath:draft/2020-12/schema",
+      "resource:draft/2020-12/schema",
+      "https://json-schema.org/META-INF/MANIFEST.MF",
+      "https://json-schema.org/draft/2020-12/../../META-INF/MANIFEST.MF",
+      "https://json-schema.org/draft/2020-12/schema?x=1",
+      "https://user:pass@json-schema.org/draft/2020-12/schema",
+      "https://json-schema.org:443/draft/2020-12/schema",
+      "https://example.com/draft/2020-12/schema",
+      "https://json-schema.org/draft/2020-12/schema#foo"
+    )
+    disallowedSamples.foreach { iri =>
+      assert(!JsonSchemaPayload.isAllowedBuiltInMetaSchema(iri), s"expected $iri to be disallowed")
+    }
+
+    val draftSchemas = List(
+      "http://json-schema.org/draft-04/schema#",
+      "http://json-schema.org/draft-06/schema#",
+      "http://json-schema.org/draft-07/schema#",
+      "https://json-schema.org/draft/2019-09/schema",
+      "https://json-schema.org/draft/2020-12/schema"
+    )
+    draftSchemas.foreach { dialect =>
+      val defn =
+        s"""{"$$schema":"$dialect","type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"""
+      val parsed = JsonSchemaPayload.parse(defn).fold(why => fail(s"$dialect failed parse: $why"), identity)
+      assertEquals(
+        JsonSchemaPayload.encode(parsed, """{"n":1}""").map(new String(_, StandardCharsets.UTF_8)),
+        Right("""{"n":1}""")
+      )
+      assert(JsonSchemaPayload.encode(parsed, """{"n":"bad"}""").isLeft, s"$dialect accepted invalid value")
+    }
+  }
+
+  test("unresolvable local $ref and invalid schema definitions do not echo raw Jackson excerpts") {
+    val canary = "kUiS3cr3tSchemaCanary"
+    val unparseable = JsonSchemaPayload.parse(s"""{ "$canary": """)
+    assert(unparseable.isLeft, unparseable)
+    assert(!unparseable.left.getOrElse("").contains(canary), s"canary leaked in parse error: $unparseable")
+
+    val badRefSchema = JsonSchemaPayload
+      .parse(s"""{"$$ref":"#/$$defs/$canary"}""")
+      .fold(why => fail(why), identity)
+    val badRefOutcome = JsonSchemaPayload.encode(badRefSchema, """{"a":1}""")
+    assert(badRefOutcome.isLeft, badRefOutcome)
+    assert(
+      !badRefOutcome.left.getOrElse("").contains(canary),
+      s"canary leaked in encode error: $badRefOutcome"
+    )
   }
 
   test("untrusted schemas do not fetch remote HTTP/HTTPS $refs") {

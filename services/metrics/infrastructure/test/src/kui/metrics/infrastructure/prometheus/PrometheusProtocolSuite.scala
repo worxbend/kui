@@ -75,10 +75,62 @@ final class PrometheusProtocolSuite extends FunSuite {
       PrometheusTimestamp.fromUnixSeconds(BigDecimal("1e-100000")),
       Left(PrometheusProtocolProblem.TimestampPrecision)
     )
+    // Exact Instant.MIN / Instant.MAX boundaries and trailing zeros past 9 decimal places
+    assertEquals(
+      PrometheusTimestamp.fromUnixSeconds(BigDecimal(Instant.MIN.getEpochSecond)).map(_.instant),
+      Right(Instant.MIN)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromUnixSeconds(BigDecimal(Instant.MIN.getEpochSecond) - BigDecimal("0.000000001")),
+      Left(PrometheusProtocolProblem.TimestampOutOfRange)
+    )
+    assertEquals(
+      PrometheusTimestamp
+        .fromUnixSeconds(BigDecimal(Instant.MAX.getEpochSecond) + BigDecimal("0.999999999"))
+        .map(_.instant),
+      Right(Instant.MAX)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromUnixSeconds(BigDecimal(Instant.MAX.getEpochSecond) + 1),
+      Left(PrometheusProtocolProblem.TimestampOutOfRange)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromUnixSeconds(BigDecimal("0.000000000000")).map(_.instant),
+      Right(Instant.EPOCH)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromUnixSeconds(BigDecimal("1e5")).map(_.instant),
+      Right(Instant.ofEpochSecond(100000L))
+    )
+    assertEquals(
+      PrometheusTimestamp.fromExactEpochSecond(Instant.MIN.getEpochSecond).map(_.instant),
+      Right(Instant.MIN)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromExactEpochSecond(Instant.MAX.getEpochSecond).map(_.instant),
+      Right(Instant.ofEpochSecond(Instant.MAX.getEpochSecond))
+    )
+    assertEquals(
+      PrometheusTimestamp.fromExactEpochSecond(Instant.MIN.getEpochSecond - 1L),
+      Left(PrometheusProtocolProblem.TimestampOutOfRange)
+    )
+    assertEquals(
+      PrometheusTimestamp.fromExactEpochSecond(Instant.MAX.getEpochSecond + 1L),
+      Left(PrometheusProtocolProblem.TimestampOutOfRange)
+    )
   }
 
   test("sample values preserve finite zero and each Prometheus non-finite spelling") {
     assertEquals(SampleValue.parse("0"), Right(finite(0.0)))
+    assertEquals(SampleValue.parse("+0"), Right(finite(0.0)))
+    assertEquals(SampleValue.parse("-0"), Right(finite(-0.0)))
+    assertEquals(SampleValue.parse(".0"), Right(finite(0.0)))
+    assertEquals(SampleValue.parse("0."), Right(finite(0.0)))
+    assertEquals(SampleValue.parse("-0.0e-500"), Right(finite(-0.0)))
+    assertEquals(SampleValue.parse("0.000e400"), Right(finite(0.0)))
+    assertEquals(SampleValue.parse(".5"), Right(finite(0.5)))
+    assertEquals(SampleValue.parse("5."), Right(finite(5.0)))
+    assertEquals(SampleValue.parse("+1.25E+2"), Right(finite(125.0)))
     assertEquals(SampleValue.parse("-1.25e3"), Right(finite(-1250.0)))
     assertEquals(SampleValue.parse("NaN"), Right(SampleValue.NonFinite(NonFiniteKind.NaN)))
     assertEquals(SampleValue.parse("Inf"), Right(SampleValue.NonFinite(NonFiniteKind.PositiveInfinity)))
@@ -91,6 +143,22 @@ final class PrometheusProtocolSuite extends FunSuite {
       "",
       " 1",
       "1 ",
+      ".",
+      "+",
+      "-",
+      "+.",
+      "-.",
+      "1..2",
+      "1e",
+      "1e+",
+      "1e-",
+      "e1",
+      ".e1",
+      "1e2.3",
+      "1e2e3",
+      "1e400",
+      "-1e400",
+      "0.0000000001e-400",
       "Infinity",
       "-Infinity",
       "nan",

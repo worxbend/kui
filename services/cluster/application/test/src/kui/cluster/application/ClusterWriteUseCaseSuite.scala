@@ -4,6 +4,8 @@ import java.time.Instant
 
 import cats.effect.IO
 import cats.effect.kernel.Resource
+import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.application.fakes.FakeClusterConfigStore
 import kui.cluster.domain.*
@@ -11,7 +13,7 @@ import kui.kernel.ClusterId
 import kui.kernel.cluster.{BootstrapServers, ClusterSecurity}
 import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, InfrastructureError}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** Writing and removing clusters through `ClusterWriteUseCase`: create, update, delete, optimistic
   * concurrency conflicts, store outages, and the static-configuration delete guard.
@@ -360,6 +362,86 @@ final class ClusterWriteUseCaseSuite extends KuiIOSuite {
         assertEquals(warnings.head.context.get("outcome"), Some("rejected"))
         assertEquals(warnings.head.context.get("user.id"), Some("0123456789abcdef"))
         assertEquals(warnings.head.context.get("cluster.id"), Some("prod"))
+      }
+    }
+  }
+
+  test("put and delete preserve committed results and typed errors when logger fails or throws") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val refusedError = ApplicationError.Invalid(
+      "the cluster is not valid",
+      List(FieldError.of("bootstrapServers", "bootstrap address is not allowed by the deployment URL policy"))
+    )
+    val denyingPolicy = new BootstrapPolicy[IO] {
+      def check(bootstrap: BootstrapServers) = IO.pure(Left(refusedError))
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      val candidate = profile("prod", ProfileVersion.Static, ProfileOrigin.Stored, name = Some("Prod EU"))
+      val staticCluster = profile("fixed", ProfileVersion.Static, ProfileOrigin.Static, name = Some("Fixed"))
+
+      rig(static = List(staticCluster), stored = Nil).use { env =>
+        val writes = ClusterWriteUseCase.make[IO](env.registry, env.store, badLogger)
+        val deniedWrites =
+          ClusterWriteUseCase.make[IO](env.registry, env.store, badLogger, denyingPolicy)
+
+        for {
+          rejectedPut <- deniedWrites.put(candidate, ProfileVersion.Static, "actor-1", "session")
+          created <- writes.put(candidate, ProfileVersion.Static, "actor-1", "session")
+          conflictPut <- writes.put(candidate, ProfileVersion.Static, "actor-1", "session")
+          notFoundDelete <- writes.delete(
+            ClusterId.unsafe("missing"),
+            ProfileVersion.unsafe(1L),
+            "actor-1",
+            "session"
+          )
+          staticDelete <- writes.delete(
+            staticCluster.id,
+            ProfileVersion.Static,
+            "actor-1",
+            "session"
+          )
+          conflictDelete <- writes.delete(Prod, ProfileVersion.unsafe(99L), "actor-1", "session")
+          deleted <- writes.delete(Prod, ProfileVersion.unsafe(1L), "actor-1", "session")
+          resolvedAfterDelete <- env.registry.resolve(Prod)
+        } yield {
+          assertEquals(rejectedPut, Left(refusedError), label)
+          assertEquals(created.map(_.version), Right(ProfileVersion.unsafe(1L)), label)
+          assertEquals(conflictPut.left.map(_.code), Left(ErrorCode.ConfigVersionConflict), label)
+          assertEquals(notFoundDelete.left.map(_.code), Left(ErrorCode.ClusterNotFound), label)
+          assertEquals(staticDelete.left.map(_.code), Left(ErrorCode.InvalidState), label)
+          assertEquals(conflictDelete.left.map(_.code), Left(ErrorCode.ConfigVersionConflict), label)
+          assertEquals(deleted, Right(()), label)
+          assertEquals(resolvedAfterDelete.left.map(_.code), Left(ErrorCode.ClusterNotFound), label)
+        }
       }
     }
   }

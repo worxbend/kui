@@ -3,10 +3,11 @@ package kui.message.api
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{Duration, DurationInt, FiniteDuration}
 import scala.jdk.CollectionConverters.*
 
 import cats.data.NonEmptyList
+import cats.effect.testkit.TestControl
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import fs2.Stream
@@ -699,14 +700,89 @@ final class MessageRoutesSuite extends KuiIOSuite {
       "invalid",
       List(
         FieldError.of("seek", "beginning or latest"),
-        FieldError.of("partitions", "at least one")
+        FieldError.of("partitions", "at least one"),
+        FieldError.of("limit", "positive")
       )
     )
     val normalized = MessageRoutes.normalizeWireFields(domainErr)
     assertEquals(
       normalized.details.flatMap(_.field),
-      List(MessageEndpoints.SeekParam, MessageEndpoints.PartitionParam)
+      List(MessageEndpoints.SeekParam, MessageEndpoints.PartitionParam, "limit")
     )
+
+    val nonInvariant = ApplicationError.NotFound("topic", topic.value, ErrorCode.TopicNotFound)
+    assertEquals(MessageRoutes.normalizeWireFields(nonInvariant), nonInvariant)
+  }
+
+  test("cursor cannot be combined with seekTo or live=true and rejects pre-stream without calling resume") {
+    List("cursor=tok&seekTo=latest", "cursor=tok&live=true").traverse_ { query =>
+      requestStream(query).map { response =>
+        assertEquals(response.code.code, 400, s"query '$query': ${response.body}")
+        val envelope = decode[ErrorEnvelope](response.body).fold(
+          err => fail(s"expected ErrorEnvelope JSON for '$query', got ${response.body}: $err"),
+          identity
+        )
+        assertEquals(envelope.code, ErrorCode.Validation.wire, s"query '$query'")
+        assertEquals(
+          envelope.details.flatMap(_.field),
+          List(MessageEndpoints.CursorParam),
+          s"query '$query'"
+        )
+      }
+    }
+  }
+
+  test(
+    "pre-stream browse.resume CursorExpired and CursorInvalid failures return 400 before opening a stream"
+  ) {
+    val cases = List(
+      (
+        ApplicationError.Refused(ErrorCode.CursorExpired, "cursor has expired"),
+        ErrorCode.CursorExpired
+      ),
+      (
+        ApplicationError.Refused(ErrorCode.CursorInvalid, "cursor signature mismatch"),
+        ErrorCode.CursorInvalid
+      )
+    )
+
+    cases.traverse_ { case (resumeError, expectedCode) =>
+      for {
+        browseCalls <- Ref.of[IO, Int](0)
+        useCase = new BrowseUseCase[IO] {
+          def browse(request: BrowseRequest, budget: PollBudget): Stream[IO, BrowseEvent] =
+            Stream.eval(browseCalls.update(_ + 1)) >>
+              Stream.emit(BrowseEvent.Finished(BrowseEnd.Exhausted, None))
+
+          def resume(
+              cluster: ClusterId,
+              topic: TopicName,
+              cursor: String,
+              stringFilter: Option[String],
+              limits: BrowseLimits,
+              filterSource: Option[String]
+          ): IO[Either[KuiError, BrowseRequest]] =
+            IO.pure(Left(resumeError))
+        }
+        logger <- FakeStructuredLogger[IO]
+        backend <- backendFor(useCase, logger)
+        principal <- principalFor(basePath)
+        response <- basicRequest
+          .get(uri"${s"http://message$basePath?cursor=tok"}")
+          .header(KuiEndpoint.PrincipalHeader, principal)
+          .response(asStringAlways)
+          .send(backend)
+        browses <- browseCalls.get
+      } yield {
+        assertEquals(response.code.code, expectedCode.httpStatus, response.body)
+        assertEquals(browses, 0, "browse must never be invoked when cursor resume fails")
+        val envelope = decode[ErrorEnvelope](response.body).fold(
+          err => fail(s"expected ErrorEnvelope JSON, got ${response.body}: $err"),
+          identity
+        )
+        assertEquals(envelope.code, expectedCode.wire)
+      }
+    }
   }
 
   test("contradictory per-partition seekTo and partition subset returns 400 naming partition") {
@@ -764,7 +840,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
         phaseEvents: Int,
         query: String,
         sse: SseConfig = SseConfig.default
-    ): IO[(scala.concurrent.duration.FiniteDuration, String)] =
+    ): IO[(FiniteDuration, String)] =
       for {
         logger <- FakeStructuredLogger[IO]
         backend <- backendFor(burstBrowse(phaseEvents), logger, sse)
@@ -780,7 +856,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
         finished <- IO.monotonic
       } yield (finished - started, wire)
 
-    for {
+    val program = for {
       nonLive <- runElapsed(phaseEvents = 25, query = "")
       liveDefault <- runElapsed(phaseEvents = 25, query = "live=true&seekTo=latest")
       liveCustom <- runElapsed(
@@ -788,22 +864,22 @@ final class MessageRoutesSuite extends KuiIOSuite {
         query = "live=true&seekTo=latest",
         sse = SseConfig.default.copy(rateLimit = Some(10))
       )
-    } yield {
-      // 26 events metered at 100/sec (10ms per event) takes ~250ms; unthrottled finishes much faster.
-      assert(
-        liveDefault._1 >= 150.millis,
-        s"live-tail stream must be metered at DefaultLiveRateLimit (100/s), got ${liveDefault._1}"
-      )
-      assert(
-        nonLive._1 < liveDefault._1,
-        s"non-live browse (${nonLive._1}) should not be throttled like live tail (${liveDefault._1})"
-      )
-      // 5 events metered at 10/sec (100ms per event) takes ~400ms, proving explicit override is preserved.
-      assert(
-        liveCustom._1 >= 250.millis,
-        s"explicit sse.rateLimit override must be preserved on live tails, got ${liveCustom._1}"
-      )
+    } yield (nonLive, liveDefault, liveCustom)
+
+    TestControl.executeEmbed(program).map { case (nonLive, liveDefault, liveCustom) =>
+      // Unthrottled non-live browse completes in zero virtual time.
+      assertEquals(nonLive._1, Duration.Zero)
+      // 26 events metered at DefaultLiveRateLimit (100/sec => 10ms per event = 260ms).
+      assertEquals(liveDefault._1, 260.millis)
+      // 5 events metered at explicit 10/sec (100ms per event = 500ms).
+      assertEquals(liveCustom._1, 500.millis)
+
+      assertEquals(nonLive._2.linesIterator.count(_ == s"event: ${SseEventName.Phase}"), 25)
+      assert(nonLive._2.contains(s"event: ${SseEventName.Done}\n"))
+      assertEquals(liveDefault._2.linesIterator.count(_ == s"event: ${SseEventName.Phase}"), 25)
       assert(liveDefault._2.contains(s"event: ${SseEventName.Done}\n"))
+      assertEquals(liveCustom._2.linesIterator.count(_ == s"event: ${SseEventName.Phase}"), 4)
+      assert(liveCustom._2.contains(s"event: ${SseEventName.Done}\n"))
     }
   }
 }

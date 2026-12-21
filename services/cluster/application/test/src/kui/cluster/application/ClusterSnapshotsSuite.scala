@@ -4,13 +4,15 @@ import scala.concurrent.duration.*
 
 import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
-import kui.cache.Snapshot
-import kui.cluster.application.fakes.FakeClusterAdmin
+import kui.cache.{CacheMetrics, Snapshot}
+import kui.cluster.application.fakes.{FakeClusterAdmin, FakeClusterConfigStore}
 import kui.cluster.domain.*
 import kui.kernel.error.{ApplicationError, InfrastructureError, KuiError}
 import kui.kernel.{BrokerId, TopicName}
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeClock, FakeStructuredLogger}
 
 /** The refresh: what it needs, what it skips, and what happens to the fibers when a cluster goes away.
   *
@@ -506,5 +508,95 @@ final class ClusterSnapshotsSuite extends munit.CatsEffectSuite {
       windowSmallerThanStep.left.toOption.map(_.details.flatMap(_.field)),
       Some(List("uptimeWindow"))
     )
+  }
+
+  private def throwingLogger(failure: => Throwable): StructuredLogger[IO] =
+    new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw failure
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+  test("refreshOneDegradesOptionalCallsWhenLoggerFailsOrThrows") {
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger(new IllegalStateException("logger threw"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        admin <- FakeClusterAdmin.make[IO](TopologyFixtures.defaultDescription)
+        _ <- admin.set(
+          _.copy(
+            version = Left(unreachable),
+            quorum = Left(unreachable),
+            logDirs = Left(unreachable)
+          )
+        )
+        result <- ClusterSnapshots.refreshOne[IO](admin, prod, TopologyFixtures.allFeatures, None, badLogger)
+      } yield result match {
+        case Right(topology) =>
+          assertEquals(topology.version, None, label)
+          assertEquals(topology.quorum, None, label)
+          assertEquals(topology.load, Map.empty[BrokerId, BrokerLoad], label)
+        case Left(error) => fail(s"$label: optional failure + logger failure must not fail refresh: $error")
+      }
+    }
+  }
+
+  test("incompleteSweepSurvivesFailingAndThrowingLogger") {
+    val partial = TopologyFixtures
+      .sweep(List(TopologyFixtures.placement(leader = 1)), topics = 2)
+      .copy(unreadable = Set(TopicName.unsafe("restricted")))
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger(new IllegalStateException("logger threw"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        clock <- FakeClock[IO]()
+        registryLogger <- FakeStructuredLogger[IO]
+        store <- FakeClusterConfigStore.make[IO](Nil)
+        admin <- FakeClusterAdmin.make[IO](TopologyFixtures.defaultDescription)
+        _ <- admin.set(_.copy(sweep = Right(partial)))
+        clockPort = new ClockPort[IO] { def now = clock.now }
+        snapshot <- (for {
+          registry <- ClusterRegistry.make[IO](List(prod), store, clockPort, registryLogger)
+          snapshots <- ClusterSnapshots.resource[IO](
+            registry,
+            admin,
+            CacheMetrics.noop[IO],
+            ClusterRig.Tuning,
+            badLogger
+          )
+        } yield snapshots).use { snapshots =>
+          snapshots
+            .partitionsOf(prod.id)
+            .flatMap(cell => cell.fold(IO.raiseError[Snapshot[TopicSweep]](missingCell))(_.refresh))
+        }
+      } yield {
+        assert(!snapshot.status.isOffline, s"$label: sweep cell must stay online, got ${snapshot.status}")
+        assertEquals(snapshot.value, Some(partial), label)
+      }
+    }
   }
 }

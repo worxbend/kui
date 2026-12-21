@@ -228,6 +228,68 @@ object UpstreamCredentials {
         ).map(_._1)
     }
 
+  /** Overload of [[resilientResource]] accepting a pre-built [[UpstreamConfig]] (for example from
+    * [[tokenUpstreamConfig]]) so callers do not have to unpack its fields by hand.
+    *
+    * Always pins `urls` to `oauth.tokenEndpoint` so a client secret can never fail over onto a primary
+    * upstream replica.
+    */
+  def resilientResource[F[_]: Async](
+      config: UpstreamAuthConfig,
+      upstreamConfig: UpstreamConfig,
+      telemetry: Telemetry[F],
+      serviceName: ServiceId,
+      logger: StructuredLogger[F]
+  ): Resource[F, UpstreamCredentials[F]] =
+    resilientResource[F](
+      config = config,
+      upstreamConfig = upstreamConfig,
+      telemetry = telemetry,
+      serviceName = serviceName,
+      logger = logger,
+      settings = Settings(requestTimeout = upstreamConfig.callTimeout),
+      tls = HttpTlsConfig.Default,
+      maxQueued = DefaultTokenTransportCapacity.queuedPerPool
+    )
+
+  /** Full-control overload of [[resilientResource]] accepting a pre-built [[UpstreamConfig]] alongside
+    * explicit token settings, TLS config, and transport queue depth.
+    *
+    * Always pins `urls` to `oauth.tokenEndpoint` so a client secret can never fail over onto a primary
+    * upstream replica.
+    */
+  def resilientResource[F[_]: Async](
+      config: UpstreamAuthConfig,
+      upstreamConfig: UpstreamConfig,
+      telemetry: Telemetry[F],
+      serviceName: ServiceId,
+      logger: StructuredLogger[F],
+      settings: Settings,
+      tls: HttpTlsConfig,
+      maxQueued: Int
+  ): Resource[F, UpstreamCredentials[F]] =
+    config match {
+      case UpstreamAuthConfig.Anonymous => Resource.pure(anonymous[F])
+      case UpstreamAuthConfig.Basic(username, password) => Resource.pure(basic[F](username, password))
+      case UpstreamAuthConfig.Bearer(token) => Resource.pure(bearer[F](token))
+      case oauth: UpstreamAuthConfig.OAuth =>
+        val tokenConfig = upstreamConfig.copy(urls = NonEmptyList.one(oauth.tokenEndpoint))
+        resilientOAuthWithConfig[F](
+          oauth = oauth,
+          upstreamConfig = tokenConfig,
+          transport = HttpTls.finiteResource[F](
+            tls,
+            tokenConfig.urlPolicy,
+            tokenConfig.maxConcurrent.value,
+            maxQueued
+          ),
+          telemetry = telemetry,
+          serviceName = serviceName,
+          logger = logger,
+          settings = settings
+        ).map(_._1)
+    }
+
   /** Internal seam shared by [[resilientResource]] and deterministic `TestControl` suites.
     *
     * Timeout enforcement is delegated solely to `upstream.backend` (`UpstreamClient` with
@@ -256,9 +318,30 @@ object UpstreamCredentials {
       maxConcurrent = PositiveInt.unsafe(math.max(1, maxConcurrent)),
       maxRetries = maxRetries
     )
+    resilientOAuthWithConfig[F](
+      oauth = oauth,
+      upstreamConfig = upstreamConfig,
+      transport = transport,
+      telemetry = telemetry,
+      serviceName = serviceName,
+      logger = logger,
+      settings = settings
+    )
+  }
+
+  private[upstream] def resilientOAuthWithConfig[F[_]: Async](
+      oauth: UpstreamAuthConfig.OAuth,
+      upstreamConfig: UpstreamConfig,
+      transport: Resource[F, Backend[F]],
+      telemetry: Telemetry[F],
+      serviceName: ServiceId,
+      logger: StructuredLogger[F],
+      settings: Settings = Settings()
+  ): Resource[F, (UpstreamCredentials[F], UpstreamClient[F])] = {
+    val pinnedConfig = upstreamConfig.copy(urls = NonEmptyList.one(oauth.tokenEndpoint))
     for {
       backend <- transport
-      upstream <- UpstreamClient.resource[F](upstreamConfig, backend, telemetry, serviceName, logger)
+      upstream <- UpstreamClient.resource[F](pinnedConfig, backend, telemetry, serviceName, logger)
       credentials <- withBackendInternal[F](
         oauth,
         upstream.backend,
@@ -659,19 +742,22 @@ object UpstreamCredentials {
 
     private def buildTokenRequest(tokenUri: Uri): Request[String] = {
       val form = Map("grant_type" -> "client_credentials") ++ config.scope.map("scope" -> _).toMap
-      basicRequest
-        .post(tokenUri)
-        .attribute(UpstreamClient.ExactEndpointPathTag, true)
-        .auth
-        .basic(config.clientId, config.clientSecret.value)
-        .body(form)
-        .followRedirects(false)
-        .readTimeout(settings.requestTimeout)
-        // Http4sBackend enforces this while receiving the stream. ResponseAsInputStream is not supported
-        // by Http4sBackend, so the shared OAuth transport must cap before `asStringAlways` instead of
-        // delegating to BoundedResponse's InputStream reader.
-        .maxResponseBodyLength(settings.maxResponseBytes)
-        .response(asStringAlways)
+      UpstreamClient.withRepeatableRequest(
+        UpstreamClient.withExactEndpointPath(
+          basicRequest
+            .post(tokenUri)
+            .auth
+            .basic(config.clientId, config.clientSecret.value)
+            .body(form)
+            .followRedirects(false)
+            .readTimeout(settings.requestTimeout)
+            // Http4sBackend enforces this while receiving the stream. ResponseAsInputStream is not supported
+            // by Http4sBackend, so the shared OAuth transport must cap before `asStringAlways` instead of
+            // delegating to BoundedResponse's InputStream reader.
+            .maxResponseBodyLength(settings.maxResponseBytes)
+            .response(asStringAlways)
+        )
+      )
     }
 
     private def classifyTokenResponse(

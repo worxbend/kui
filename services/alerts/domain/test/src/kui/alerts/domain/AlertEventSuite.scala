@@ -62,7 +62,64 @@ final class AlertEventSuite extends ScalaCheckSuite {
   test("an id with a character this service never issues is refused rather than looked up") {
     assertEquals(AlertEventId.from("disk-usage/../../etc/passwd"), None)
     assertEquals(AlertEventId.from(""), None)
+    assertEquals(AlertEventId.from("   "), None)
     assertEquals(AlertEventId.from("x" * (AlertEventId.MaxLength + 1)), None)
+    assertEquals(
+      AlertEventId.from("  " + "a" * AlertEventId.MaxLength + "  ").map(_.value),
+      Some("a" * AlertEventId.MaxLength)
+    )
+  }
+
+  test("AlertEventId.of switches from legacy to hashed at exact MaxLength and for reserved subjects") {
+    val rule = AlertRule.DiskUsage
+    val ts = now.toEpochMilli.toString
+    val overhead = rule.wire.length + 1 + 1 + ts.length
+    val maxLegacySubjectLen = AlertEventId.MaxLength - overhead
+
+    val exactLegacy = AlertKey(rule, "a" * maxLegacySubjectLen)
+    val oneOverLegacy = AlertKey(rule, "a" * (maxLegacySubjectLen + 1))
+
+    val exactId = AlertEventId.of(exactLegacy, now).value
+    val overId = AlertEventId.of(oneOverLegacy, now).value
+
+    assertEquals(exactId.length, AlertEventId.MaxLength)
+    assertEquals(exactId, s"${rule.wire}.${exactLegacy.subject}.$ts")
+    assert(overId.startsWith(s"${rule.wire}._h.${"a" * 80}."), clue = overId)
+    assert(overId.length <= AlertEventId.MaxLength, clue = overId)
+    assertEquals(AlertEventId.from(overId).map(_.value), Some(overId))
+
+    val clusterLiteral = AlertEventId.of(AlertKey(rule, "cluster"), now).value
+    val clusterEmpty = AlertEventId.of(AlertKey.cluster(rule), now).value
+    val hashPrefixLiteral = AlertEventId.of(AlertKey(rule, "_h.fake"), now).value
+
+    assertNotEquals(clusterLiteral, clusterEmpty)
+    assert(clusterLiteral.startsWith(s"${rule.wire}._h.cluster."), clue = clusterLiteral)
+    assert(hashPrefixLiteral.startsWith(s"${rule.wire}._h._h.fake."), clue = hashPrefixLiteral)
+
+    // Two 4,200-char subjects differing only at the last character must hash to distinct bounded ids.
+    val prefix4199 = "/var/lib/kafka/" + ("x" * (4199 - 15))
+    val idA = AlertEventId.of(AlertKey(rule, prefix4199 + "a"), now)
+    val idB = AlertEventId.of(AlertKey(rule, prefix4199 + "b"), now)
+    assertNotEquals(idA, idB)
+    assert(idA.value.length <= AlertEventId.MaxLength)
+    assertEquals(AlertEventId.from(idA.value), Some(idA))
+  }
+
+  property("AlertEventId.of always emits a valid bounded id accepted by AlertEventId.from") {
+    val genSubject = Gen.oneOf(
+      Gen.const(""),
+      Gen.const("cluster"),
+      Gen.const("_h.something"),
+      Gen.alphaNumStr,
+      Gen.asciiPrintableStr,
+      Gen.listOfN(300, Gen.oneOf('a', 'Z', '0', '/', ':', ' ', '_', '-', '.', '\u00e9')).map(_.mkString)
+    )
+    forAll(Gen.oneOf(AlertRule.All), genSubject, Gen.chooseNum(0L, 4_000_000_000_000L)) {
+      (rule, subject, epochMs) =>
+        val id = AlertEventId.of(AlertKey(rule, subject), Instant.ofEpochMilli(epochMs))
+        assert(id.value.length <= AlertEventId.MaxLength, clue = id.value)
+        assertEquals(AlertEventId.from(id.value), Some(id))
+    }
   }
 
   test("a resolved row is drawn in the success tone whatever severity it opened at") {

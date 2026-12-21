@@ -2,6 +2,7 @@ package kui.cluster.infrastructure
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.syntax.all.*
@@ -141,10 +142,14 @@ final class KafkaPartitionSweeper[F[_]: Async](
                   .flatMap(description => Async[F].delay(acc.record(TopicName.unsafe(raw), description)))
                   .handleErrorWith { failure =>
                     if KafkaErrorMapper.suppressible(failure).isDefined then
-                      logger.debug(
-                        s"topic '$raw' could not be described (${failure.getClass.getName}); " +
-                          "its partitions will not be counted"
-                      )
+                      Async[F]
+                        .defer(
+                          logger.debug(
+                            s"topic '$raw' could not be described (${failure.getClass.getName}); " +
+                              "its partitions will not be counted"
+                          )
+                        )
+                        .recover { case NonFatal(_) => () }
                     else Async[F].raiseError(failure)
                   }
               }

@@ -391,6 +391,99 @@ final class KernelCodecsSuite extends ScalaCheckSuite {
     }
   }
 
+  test("PageToken rejects blank, CRLF, control chars, and Unicode line separators in Tapir and Circe") {
+    val tokenCodec = summon[sttp.tapir.Codec[String, PageToken, sttp.tapir.CodecFormat.TextPlain]]
+    val rejected = List(
+      "   ",
+      "\t",
+      "tok\r\nX-Injected: 1",
+      "tok\u0000",
+      "tok\u001b[31m",
+      "tok\u2028",
+      "tok\u2029"
+    )
+
+    rejected.foreach { raw =>
+      tokenCodec.decode(raw) match {
+        case DecodeResult.Error(original, KernelDecodeFailure(error)) =>
+          assertEquals(original, raw)
+          assertEquals(error.fieldName, "pageToken")
+        case other =>
+          fail(s"expected Tapir KernelDecodeFailure(pageToken) for '$raw', got $other")
+      }
+
+      decode[PageToken](Json.fromString(raw).noSpaces) match {
+        case Left(failure: io.circe.DecodingFailure) =>
+          assert(failure.message.contains("pageToken"), s"unexpected Circe failure: ${failure.message}")
+        case other =>
+          fail(s"expected Circe DecodingFailure(pageToken) for '$raw', got $other")
+      }
+    }
+  }
+
+  test(
+    "KernelSchemas.forField and sortOrderCodec relabel KernelDecodeFailure across all ValidationError cases"
+  ) {
+    val directionCodec = KernelSchemas.sortOrderCodec("direction")
+    assertEquals(directionCodec.decode("asc"), DecodeResult.Value(SortOrder.Asc))
+    assertEquals(directionCodec.decode("desc"), DecodeResult.Value(SortOrder.Desc))
+    assertEquals(directionCodec.encode(SortOrder.Desc), "desc")
+    directionCodec.decode("UP") match {
+      case DecodeResult.Error("UP", KernelDecodeFailure(error)) =>
+        assertEquals(error, ValidationError.Format("direction", "'asc' or 'desc'", "UP"))
+        assertEquals(error.message, "direction must be 'asc' or 'desc', got 'UP'")
+      case other => fail(s"expected KernelDecodeFailure(direction), got $other")
+    }
+
+    // Default given SortOrder codec remains intact and still blames 'sort'.
+    val defaultSortCodec = summon[sttp.tapir.Codec[String, SortOrder, sttp.tapir.CodecFormat.TextPlain]]
+    defaultSortCodec.decode("UP") match {
+      case DecodeResult.Error("UP", KernelDecodeFailure(error)) =>
+        assertEquals(error.fieldName, "sort")
+      case other => fail(s"expected default SortOrder codec to blame 'sort', got $other")
+    }
+
+    // Format relabeling (GroupId -> group) preserves valid decode/encode and schema.
+    val baseGroupCodec = summon[sttp.tapir.Codec[String, GroupId, sttp.tapir.CodecFormat.TextPlain]]
+    val groupCodec = KernelSchemas.forField("group")(baseGroupCodec)
+    assertEquals(groupCodec.schema, baseGroupCodec.schema)
+    assertEquals(groupCodec.decode("orders-cg").map(_.value), DecodeResult.Value("orders-cg"))
+    assertEquals(groupCodec.encode(GroupId.unsafe("orders-cg")), "orders-cg")
+    groupCodec.decode("") match {
+      case DecodeResult.Error("", KernelDecodeFailure(error: ValidationError.Format)) =>
+        assertEquals(error.fieldName, "group")
+      case other => fail(s"expected relabeled Format error for 'group', got $other")
+    }
+
+    // Range relabeling (Port -> brokerPort) preserves non-KernelDecodeFailure decode errors.
+    val basePortCodec = summon[sttp.tapir.Codec[String, Port, sttp.tapir.CodecFormat.TextPlain]]
+    val portCodec = KernelSchemas.forField("brokerPort")(basePortCodec)
+    portCodec.decode("0") match {
+      case DecodeResult.Error("0", KernelDecodeFailure(error: ValidationError.Range)) =>
+        assertEquals(error.fieldName, "brokerPort")
+      case other => fail(s"expected relabeled Range error for 'brokerPort', got $other")
+    }
+    portCodec.decode("not-a-number") match {
+      case DecodeResult.Error("not-a-number", _: NumberFormatException) => ()
+      case other => fail(s"expected NumberFormatException passthrough, got $other")
+    }
+
+    // Invariant relabeling.
+    val baseInvariantCodec = KernelSchemas.stringCodec[String](
+      raw =>
+        if raw == "ok" then Right(raw)
+        else Left(ValidationError.Invariant("original", "must be ok")),
+      identity
+    )
+    val relabeledInvariant = KernelSchemas.forField("alias")(baseInvariantCodec)
+    assertEquals(relabeledInvariant.decode("ok"), DecodeResult.Value("ok"))
+    relabeledInvariant.decode("bad") match {
+      case DecodeResult.Error("bad", KernelDecodeFailure(error: ValidationError.Invariant)) =>
+        assertEquals(error, ValidationError.Invariant("alias", "must be ok"))
+      case other => fail(s"expected relabeled Invariant error for 'alias', got $other")
+    }
+  }
+
   test(
     "SerdeName, SearchMode, Direction, and IsolationLevel Circe codecs round-trip and reject invalid input"
   ) {

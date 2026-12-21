@@ -1101,4 +1101,37 @@ final class KafkaClusterAdminSuite extends KuiIOSuite {
       assertEquals(unprobed.unknown, ClusterFeature.all)
     }
   }
+
+  test("version announcement sanitizes and bounds untrusted broker-supplied raw version strings") {
+    val node1 = new Node(1, "b1", 9092)
+    val broker1Resource = new ConfigResource(ConfigResource.Type.BROKER, "1")
+    val maliciousRaw = "3.9\r\nFAKE LOG LINE\u001b[31m\u2028\u2029-" + ("v" * 200)
+    val broker1Config = new Config(JList.of(new JConfigEntry("inter.broker.protocol.version", maliciousRaw)))
+
+    val admin = adminWith {
+      case ("describeFeatures", _) =>
+        KuiTestAdminResults.describeFeaturesFailed(new UnsupportedVersionException("pre-3.0"))
+      case ("describeCluster", _) =>
+        KuiTestAdminResults.describeCluster(JList.of(node1), node1, "cluster-1", null)
+      case ("describeConfigs", _) =>
+        KuiTestAdminResults.describeConfigs(
+          JMap.of(broker1Resource, KafkaFuture.completedFuture(broker1Config))
+        )
+    }
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      result <- KafkaClusterAdmin[IO](StubAdmin.pool(admin), Some(logger)).version(connection())
+      logs <- logger.entries
+    } yield {
+      assertEquals(result.map(_.raw), Right(Some(maliciousRaw)))
+      val infoLogs = logs.filter(_.level == "info")
+      assertEquals(infoLogs.size, 1, logs.toString)
+      val msg = infoLogs.head.message
+      assert(!msg.contains('\r') && !msg.contains('\n') && !msg.contains('\u001b'), msg)
+      assert(!msg.contains('\u2028') && !msg.contains('\u2029'), msg)
+      assert(msg.contains("\\r\\n") && msg.contains("\\u001b") && msg.contains("\\u2028"), msg)
+      assert(msg.contains(s"(${maliciousRaw.length} chars)"), msg)
+    }
+  }
 }

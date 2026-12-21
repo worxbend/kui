@@ -8,6 +8,8 @@ import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import org.typelevel.log4cats.StructuredLogger
+import org.typelevel.otel4s.metrics.Meter
+import org.typelevel.otel4s.trace.Tracer
 import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.client4.*
 import sttp.client4.impl.cats.implicits.*
@@ -1078,6 +1080,125 @@ final class UpstreamClientSuite extends CatsEffectSuite {
       assert(whileOpen.isDefined, "expected Some(openedAt) while circuit is open")
       assertEquals(stillOpen, whileOpen)
       assertEquals(afterReset, None, "expected None once resetTimeout has elapsed")
+    }
+  }
+
+  test("withRepeatableRequest retries tagged POST on transport errors and retryable statuses only") {
+    val config = UpstreamFixture.single().copy(maxRetries = 2, retryableStatuses = Set(409))
+
+    val transportProgram = for {
+      calls <- Ref.of[IO, Int](0)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.updateAndGet(_ + 1).flatMap { attempt =>
+          if attempt < 3 then IO.raiseError(new java.net.ConnectException("transient"))
+          else IO.pure(ResponseStub.adjust("recovered", StatusCode.Ok): Response[StubBody])
+        }
+      }
+      result <- UpstreamFixture.client(config, backend).use { client =>
+        for {
+          resp <- UpstreamClient
+            .withRepeatableRequest(request(Method.POST))
+            .response(asStringAlways)
+            .send(client.backend)
+          attempts <- calls.get
+        } yield (resp.code, resp.body, attempts)
+      }
+    } yield result
+
+    val statusProgram = for {
+      calls <- Ref.of[IO, Int](0)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.updateAndGet(_ + 1).map { attempt =>
+          if attempt < 3 then ResponseStub.adjust("busy", StatusCode.Conflict): Response[StubBody]
+          else ResponseStub.adjust("ok", StatusCode.Ok): Response[StubBody]
+        }
+      }
+      result <- UpstreamFixture.client(config, backend).use { client =>
+        for {
+          resp <- UpstreamClient
+            .withRepeatableRequest(request(Method.POST))
+            .response(asStringAlways)
+            .send(client.backend)
+          attempts <- calls.get
+        } yield (resp.code, resp.body, attempts)
+      }
+    } yield result
+
+    val nonRetryableStatusProgram = UpstreamFixture.recording(ResponseKind.Status(500)).flatMap { stub =>
+      UpstreamFixture.client(config, stub.backend).use { client =>
+        UpstreamClient.withRepeatableRequest(request(Method.POST)).send(client.backend) *> stub.calls
+      }
+    }
+
+    val refusalProgram = for {
+      calls <- Ref.of[IO, Int](0)
+      backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest.thenRespondF { _ =>
+        calls.update(_ + 1) *> IO.raiseError[Response[StubBody]](HttpTls.CapacityExceeded())
+      }
+      result <- UpstreamFixture.client(config, backend).use { client =>
+        UpstreamClient.withRepeatableRequest(request(Method.POST)).send(client.backend).attempt *> calls.get
+      }
+    } yield result
+
+    for {
+      transport <- TestControl.executeEmbed(transportProgram)
+      status <- TestControl.executeEmbed(statusProgram)
+      nonRetryable <- TestControl.executeEmbed(nonRetryableStatusProgram)
+      refusal <- TestControl.executeEmbed(refusalProgram)
+    } yield {
+      assertEquals(transport, (StatusCode.Ok, "recovered", 3))
+      assertEquals(status, (StatusCode.Ok, "ok", 3))
+      assertEquals(nonRetryable, 1)
+      assertEquals(refusal, 1)
+    }
+  }
+
+  test("UpstreamClient.resource isolates failing or throwing Telemetry meter and tracer creation") {
+    val failingTelemetries: List[(String, Telemetry[IO])] = List(
+      "meter/tracer async errors" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+        def meter(name: String): IO[Meter[IO]] = IO.raiseError(new IllegalStateException("meter failed"))
+      },
+      "meter/tracer sync throws" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = throw new IllegalStateException("tracer threw")
+        def meter(name: String): IO[Meter[IO]] = throw new IllegalStateException("meter threw")
+      },
+      "instrument create async errors" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.pure(Tracer.noop[IO])
+        def meter(name: String): IO[Meter[IO]] = IO.pure(
+          org.typelevel.otel4s.metrics.KuiTestFailingCreateMeter(
+            IO.raiseError(new IllegalStateException("instrument create failed"))
+          )
+        )
+      },
+      "instrument create sync throws" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.pure(Tracer.noop[IO])
+        def meter(name: String): IO[Meter[IO]] = IO.pure(
+          org.typelevel.otel4s.metrics.KuiTestFailingCreateMeter(
+            throw new IllegalStateException("instrument create threw")
+          )
+        )
+      }
+    )
+
+    failingTelemetries.traverse_ { case (label, badTelemetry) =>
+      val program = for {
+        stub <- UpstreamFixture.recording(ResponseKind.Ok)
+        logger <- FakeStructuredLogger[IO]
+        resp <- UpstreamClient
+          .resource[IO](
+            UpstreamFixture.single(),
+            stub.backend,
+            badTelemetry,
+            ServiceId.unsafe("kui-schema"),
+            logger
+          )
+          .use(client => request(Method.GET).send(client.backend))
+      } yield resp
+
+      TestControl.executeEmbed(program).map { resp =>
+        assertEquals(resp.code, StatusCode.Ok, clue = label)
+      }
     }
   }
 }

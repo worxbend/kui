@@ -1,6 +1,7 @@
 package kui.cluster.application
 
 import scala.annotation.unused
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
@@ -61,6 +62,12 @@ object ClusterProbeUseCase {
       private val context: Map[String, String] =
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
 
+      private def safeLog(effect: => F[Unit]): F[Unit] =
+        Concurrent[F].unit.flatMap { _ =>
+          try effect.recover { case NonFatal(_) => () }
+          catch { case NonFatal(_) => Concurrent[F].unit }
+        }
+
       def probe(profile: ClusterProfile): F[Either[KuiError, Connectivity]] =
         doProbe(profile, actor = None)
 
@@ -86,14 +93,14 @@ object ClusterProbeUseCase {
                 "outcome" -> outcomeName
               )
             }
-            logger
-              .info(
+            safeLog(
+              logger.info(
                 context ++ Map(
                   "cluster.id" -> profile.id.value,
                   "probe.verdict" -> outcomeName
                 ) ++ actorFields
               )("a connection test was run")
-              .as(verdict.asRight[KuiError])
+            ).as(verdict.asRight[KuiError])
           }
 
       // The adapter already turns every failure into a verdict — that is its whole contract — so there is

@@ -372,6 +372,149 @@ final class AvroPayloadSuite extends KuiSuite {
     assert(wrongUnion.left.exists(_.contains("Expected start-union")), wrongUnion)
   }
 
+  private val recursiveNodeSchema: org.apache.avro.Schema =
+    AvroPayload
+      .parse(
+        """{
+          |  "type": "record",
+          |  "name": "Node",
+          |  "fields": [
+          |    {"name": "next", "type": ["null", "Node"], "default": null}
+          |  ]
+          |}""".stripMargin
+      )
+      .fold(why => fail(why), identity)
+
+  /** Encodes a recursive `Node` chain of `hops` non-null links (total `hops + 1` records).
+    *
+    * In Avro binary encoding, union branch 1 (`Node`) is zigzag-varint `0x02` and branch 0 (`null`) is
+    * `0x00`, so each nesting level takes just 1 byte.
+    */
+  private def recursiveNodeBinary(hops: Int): Array[Byte] = {
+    val bytes = new Array[Byte](hops + 1)
+    java.util.Arrays.fill(bytes, 0, hops, 0x02.toByte)
+    bytes(hops) = 0x00.toByte
+    bytes
+  }
+
+  private def recursiveNodeJson(hops: Int): String = {
+    val sb = new java.lang.StringBuilder(hops * 18 + 16)
+    (0 until hops).foreach { _ =>
+      val _ = sb.append("""{"next":{"Node":""")
+    }
+    val _ = sb.append("""{"next":null}""")
+    (0 until hops).foreach { _ =>
+      val _ = sb.append("}}")
+    }
+    sb.toString
+  }
+
+  test("deep recursive binary Avro bomb fails cleanly with nesting limit instead of StackOverflowError") {
+    // 20,000 nesting levels = ~20 KB binary payload; without a recursion limit this throws StackOverflowError.
+    val deepBomb = recursiveNodeBinary(20_000)
+
+    val direct = AvroPayload.decode(recursiveNodeSchema, deepBomb)
+    assertEquals(
+      direct,
+      Left(s"Avro payload exceeded the ${AvroPayload.MaxRecursionDepth}-level nesting limit")
+    )
+
+    val compiled = AvroPayload.compile(recursiveNodeSchema)
+    val pooled = compiled.decode(deepBomb, 0, deepBomb.length)
+    assertEquals(
+      pooled,
+      Left(s"Avro payload exceeded the ${AvroPayload.MaxRecursionDepth}-level nesting limit")
+    )
+
+    // Subsequent valid shallow recursive payloads still round-trip cleanly on the same Compiled instance.
+    val shallowJson = recursiveNodeJson(10)
+    val shallowBytes = AvroPayload.encode(recursiveNodeSchema, shallowJson).fold(fail(_), identity)
+    assertEquals(shallowBytes.toSeq, recursiveNodeBinary(10).toSeq)
+    assertEquals(AvroPayload.decode(recursiveNodeSchema, shallowBytes), Right(shallowJson))
+    assertEquals(compiled.decode(shallowBytes, 0, shallowBytes.length), Right(shallowJson))
+  }
+
+  test("deep recursive JSON in AvroPayload.encode fails cleanly with nesting limit") {
+    val deepJson = recursiveNodeJson(120)
+    val outcome = AvroPayload.encode(recursiveNodeSchema, deepJson)
+    assertEquals(
+      outcome,
+      Left(s"Avro payload exceeded the ${AvroPayload.MaxRecursionDepth}-level nesting limit")
+    )
+  }
+
+  test("decodeBounded, compileBounded, and encodeBounded enforce exact recursion depth boundaries") {
+    // Each `Node` hop adds 2 `read` levels (union + record); the root record + terminal union + null add 3:
+    // total `read` depth for `hops` links = 2 * hops + 3.
+    val hops = 4
+    val exactDepth = 2 * hops + 3
+    val json = recursiveNodeJson(hops)
+    val binary = recursiveNodeBinary(hops)
+
+    assertEquals(
+      AvroPayload.decodeBounded(
+        recursiveNodeSchema,
+        binary,
+        maxDecodedBytes = 4096,
+        maxCollectionElements = 100L,
+        maxDepth = exactDepth
+      ),
+      Right(json)
+    )
+    assertEquals(
+      AvroPayload.decodeBounded(
+        recursiveNodeSchema,
+        binary,
+        maxDecodedBytes = 4096,
+        maxCollectionElements = 100L,
+        maxDepth = exactDepth - 1
+      ),
+      Left(s"Avro payload exceeded the ${exactDepth - 1}-level nesting limit")
+    )
+
+    val compiledExact = AvroPayload.compileBounded(
+      recursiveNodeSchema,
+      maxDecodedBytes = 4096,
+      maxCollectionElements = 100L,
+      maxDepth = exactDepth
+    )
+    assertEquals(compiledExact.decode(binary, 0, binary.length), Right(json))
+
+    val compiledTooSmall = AvroPayload.compileBounded(
+      recursiveNodeSchema,
+      maxDecodedBytes = 4096,
+      maxCollectionElements = 100L,
+      maxDepth = exactDepth - 1
+    )
+    assertEquals(
+      compiledTooSmall.decode(binary, 0, binary.length),
+      Left(s"Avro payload exceeded the ${exactDepth - 1}-level nesting limit")
+    )
+
+    assertEquals(
+      AvroPayload
+        .encodeBounded(
+          recursiveNodeSchema,
+          json,
+          maxEncodedBytes = 4096,
+          maxCollectionElements = 100L,
+          maxDepth = exactDepth
+        )
+        .map(_.toSeq),
+      Right(binary.toSeq)
+    )
+    assertEquals(
+      AvroPayload.encodeBounded(
+        recursiveNodeSchema,
+        json,
+        maxEncodedBytes = 4096,
+        maxCollectionElements = 100L,
+        maxDepth = exactDepth - 1
+      ),
+      Left(s"Avro payload exceeded the ${exactDepth - 1}-level nesting limit")
+    )
+  }
+
   // ---------------------------------------------------------------- ScalaCheck properties
 
   private val validUtf8StringGen: Gen[String] =

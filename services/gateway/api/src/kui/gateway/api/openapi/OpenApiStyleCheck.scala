@@ -12,7 +12,8 @@ import sttp.apispec.openapi.{
   Reference,
   Response,
   ResponsesCodeKey,
-  ResponsesDefaultKey
+  ResponsesDefaultKey,
+  ResponsesRangeKey
 }
 import sttp.apispec.{Schema, SchemaLike}
 
@@ -143,6 +144,8 @@ object OpenApiStyleCheck {
     val explicit = operation.responses.responses.toList.collect {
       case (ResponsesCodeKey(code), response) if code >= 400 =>
         (code, usesEnvelope(response, componentResponses))
+      case (ResponsesRangeKey(range), response) if range >= 4 =>
+        (range * 100, usesEnvelope(response, componentResponses))
     }
 
     val default = operation.responses.responses.toList.collectFirst { case (ResponsesDefaultKey, response) =>

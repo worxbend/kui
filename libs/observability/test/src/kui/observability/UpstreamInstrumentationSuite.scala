@@ -7,13 +7,15 @@ import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.DurationInt
 import scala.jdk.CollectionConverters.*
 
-import cats.effect.{Deferred, IO, Ref}
+import cats.arrow.FunctionK
+import cats.effect.{Deferred, IO, Outcome, Ref, Resource}
 import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind as OtelSpanKind
 import munit.CatsEffectSuite
-import org.typelevel.otel4s.metrics.KuiTestFailingMeter
+import org.typelevel.otel4s.metrics.{KuiTestFailingMeter, Meter}
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.{KuiTestFailingTracer, Tracer}
 import sttp.capabilities.Effect
 import sttp.client4.impl.cats.implicits.*
 import sttp.client4.testing.{BackendStub, ResponseStub, StubBody}
@@ -501,5 +503,350 @@ final class UpstreamInstrumentationSuite extends CatsEffectSuite {
         }
       }
     }
+  }
+
+  test("withTraceparent formats sampled/unsampled contexts, preserves existing header, and absorbs throws") {
+    val req = basicRequest.get(target)
+    val sampledSpan = KuiTestFailingTracer.failingSpan(onContext =
+      () =>
+        KuiTestFailingTracer.customSpanContext(
+          "4bf92f3577b34da6a3ce929d0e0e4736",
+          "00f067aa0ba902b7",
+          sampled = true
+        )
+    )
+    val unsampledSpan = KuiTestFailingTracer.failingSpan(onContext =
+      () =>
+        KuiTestFailingTracer.customSpanContext(
+          "4bf92f3577b34da6a3ce929d0e0e4736",
+          "00f067aa0ba902b7",
+          sampled = false
+        )
+    )
+    val invalidSpan = KuiTestFailingTracer.failingSpan(onContext =
+      () =>
+        KuiTestFailingTracer.customSpanContext(
+          "4bf92f3577b34da6a3ce929d0e0e4736",
+          "00f067aa0ba902b7",
+          valid = false
+        )
+    )
+    val throwingSpan =
+      KuiTestFailingTracer.failingSpan(onContext = () => throw new IllegalStateException("context threw"))
+
+    assertEquals(
+      UpstreamInstrumentation
+        .withTraceparent(req, sampledSpan)
+        .header(UpstreamInstrumentation.TraceparentHeader),
+      Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    )
+    assertEquals(
+      UpstreamInstrumentation
+        .withTraceparent(req, unsampledSpan)
+        .header(UpstreamInstrumentation.TraceparentHeader),
+      Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+    )
+    assertEquals(
+      UpstreamInstrumentation
+        .withTraceparent(req, invalidSpan)
+        .header(UpstreamInstrumentation.TraceparentHeader),
+      None
+    )
+    assertEquals(
+      UpstreamInstrumentation
+        .withTraceparent(req, throwingSpan)
+        .header(UpstreamInstrumentation.TraceparentHeader),
+      None
+    )
+    val existing = "00-11111111111111111111111111111111-2222222222222222-01"
+    assertEquals(
+      UpstreamInstrumentation
+        .withTraceparent(req.header(UpstreamInstrumentation.TraceparentHeader, existing), sampledSpan)
+        .header(UpstreamInstrumentation.TraceparentHeader),
+      Some(existing)
+    )
+  }
+
+  test("wrap and traceClientCall isolate non-fatal sync/async failures across every Tracer lifecycle phase") {
+    val failingTraceBefore = new FunctionK[IO, IO] {
+      def apply[A](fa: IO[A]): IO[A] = IO.raiseError(new IllegalStateException("trace failed before body"))
+    }
+    val failingTraceAfter = new FunctionK[IO, IO] {
+      def apply[A](fa: IO[A]): IO[A] =
+        fa *> IO.raiseError(new IllegalStateException("trace failed after body"))
+    }
+    val throwingTrace = new FunctionK[IO, IO] {
+      def apply[A](fa: IO[A]): IO[A] = throw new IllegalStateException("trace threw synchronously")
+    }
+
+    val failingTracers: List[(String, Tracer[IO])] = List(
+      "spanBuilder sync throw" -> KuiTestFailingTracer.throwingSpanBuilder(() =>
+        throw new IllegalStateException("spanBuilder threw")
+      ),
+      "build sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        throw new IllegalStateException("build threw")
+      ),
+      "resource acquire async error" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.eval(IO.raiseError(new IllegalStateException("acq error")))
+        )
+      ),
+      "resource acquire sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() => throw new IllegalStateException("resource threw"))
+      ),
+      "span.context sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(
+            KuiTestFailingTracer.spanRes(
+              KuiTestFailingTracer.failingSpan(onContext = () => throw new IllegalStateException("ctx threw"))
+            )
+          )
+        )
+      ),
+      "spanRes.trace sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(KuiTestFailingTracer.spanRes(KuiTestFailingTracer.failingSpan(), throwingTrace))
+        )
+      ),
+      "spanRes.trace async error before body" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(KuiTestFailingTracer.spanRes(KuiTestFailingTracer.failingSpan(), failingTraceBefore))
+        )
+      ),
+      "spanRes.trace async error after body" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(KuiTestFailingTracer.spanRes(KuiTestFailingTracer.failingSpan(), failingTraceAfter))
+        )
+      ),
+      "span.addAttributes async error" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(
+            KuiTestFailingTracer.spanRes(
+              KuiTestFailingTracer.failingSpan(onAddAttributes =
+                () => IO.raiseError(new IllegalStateException("attr error"))
+              )
+            )
+          )
+        )
+      ),
+      "span.addAttributes sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.pure(
+            KuiTestFailingTracer.spanRes(
+              KuiTestFailingTracer.failingSpan(onAddAttributes =
+                () => throw new IllegalStateException("attr threw")
+              )
+            )
+          )
+        )
+      ),
+      "span release async error" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.make(IO.pure(KuiTestFailingTracer.spanRes(KuiTestFailingTracer.failingSpan())))(_ =>
+            IO.raiseError(new IllegalStateException("release error"))
+          )
+        )
+      ),
+      "span release sync throw" -> KuiTestFailingTracer.withSpanOps(() =>
+        KuiTestFailingTracer.spanOps(() =>
+          Resource.make(IO.pure(KuiTestFailingTracer.spanRes(KuiTestFailingTracer.failingSpan())))(_ =>
+            throw new IllegalStateException("release threw")
+          )
+        )
+      )
+    )
+
+    failingTracers.traverse_ { case (label, badTracer) =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        val telemetry = new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = IO.pure(badTracer)
+          def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+        }
+        val okDelegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenRespond(ResponseStub.adjust("ok-body", StatusCode.Ok))
+        val errDelegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+          .thenThrow(new ConnectException("upstream refused"))
+
+        for {
+          wrappedOk <- UpstreamInstrumentation.wrap[IO](okDelegate, telemetry, serviceName, upstream)
+          wrappedErr <- UpstreamInstrumentation.wrap[IO](errDelegate, telemetry, serviceName, upstream)
+          okResp <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(wrappedOk)
+          errRes <- basicRequest.get(target).send(wrappedErr).attempt
+          metrics <- testkit.collectMetrics
+        } yield {
+          assertEquals(okResp.code, StatusCode.Ok, clue = label)
+          assertEquals(okResp.body, "ok-body", clue = label)
+          assert(
+            errRes.left.exists(
+              UpstreamInstrumentation
+                .hasCause(_)(e => e.isInstanceOf[ConnectException] && e.getMessage == "upstream refused")
+            ),
+            s"$label: $errRes"
+          )
+
+          // Even when tracing fails, duration metrics are still recorded for both outcomes.
+          val counts = histogramCountsByOutcome(metrics, MetricNames.UpstreamDuration)
+          assertEquals(
+            counts,
+            Map(
+              (serviceName, upstream, UpstreamOutcome.Success.wire) -> 1L,
+              (serviceName, upstream, UpstreamOutcome.Unreachable.wire) -> 1L
+            ),
+            clue = label
+          )
+        }
+      }
+    }
+  }
+
+  test(
+    "traceClientCallWithPoll respects outer poll cancellation, isolates AssertionError, and preserves fatal withTraceparent errors"
+  ) {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        tracer <- testkit.tracerProvider.get("kui.schema.upstream")
+        entered <- Deferred[IO, Unit]
+        exitObserved <- Ref.of[IO, Option[String]](None)
+        fiber <- IO.uncancelable { poll =>
+          UpstreamInstrumentation.traceClientCallWithPoll[IO, String](
+            tracer = tracer,
+            spanName = "GET poll-cancel",
+            poll = poll,
+            onExit = (_, exit) =>
+              exit match {
+                case Outcome.Canceled() => exitObserved.set(Some("canceled"))
+                case Outcome.Succeeded(_) => exitObserved.set(Some("succeeded"))
+                case Outcome.Errored(_) => exitObserved.set(Some("errored"))
+              }
+          )((_, p) => entered.complete(()).void *> p(IO.never[String]))
+        }.start
+        _ <- entered.get *> fiber.cancel
+        observed <- exitObserved.get
+        spans <- testkit.finishedSpans
+        assertionErrorTracer = KuiTestFailingTracer.withSpanOps(() =>
+          KuiTestFailingTracer
+            .spanOps(() => Resource.eval(IO.raiseError(new AssertionError("non-fatal assertion error"))))
+        )
+        recoveredBody <- UpstreamInstrumentation.traceClientCall[IO, String](
+          assertionErrorTracer,
+          "GET non-fatal-error"
+        )(maybeSpan => IO.pure(if maybeSpan.isEmpty then "fallback-ok" else "unexpected"))
+        fatalSpan = KuiTestFailingTracer
+          .failingSpan(onContext = () => throw new LinkageError("fatal context"))
+      } yield {
+        assertEquals(observed, Some("canceled"))
+        assertEquals(spans.map(_.getName), List("GET poll-cancel"))
+        assertEquals(spans.map(_.getKind), List(OtelSpanKind.CLIENT))
+        assertEquals(recoveredBody, "fallback-ok")
+        val caughtFatal =
+          try {
+            val _ = UpstreamInstrumentation.withTraceparent(basicRequest.get(target), fatalSpan)
+            None
+          } catch {
+            case err: LinkageError => Some(err)
+          }
+        assert(caughtFatal.isDefined, "withTraceparent must not swallow fatal errors")
+      }
+    }
+  }
+
+  test("wrap and measureAttempts degrade cleanly when Telemetry.tracer, Telemetry.meter, or create fail") {
+    val okDelegate = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespond(ResponseStub.adjust("ok-body", StatusCode.Ok))
+
+    val failingTracerTelemetry: List[OtelJavaTestkit[IO] => Telemetry[IO]] = List(
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+          def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+        },
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = throw new IllegalStateException("tracer threw")
+          def meter(name: String): IO[Meter[IO]] = testkit.meterProvider.get(name)
+        }
+    )
+
+    val failingMeterTelemetry: List[OtelJavaTestkit[IO] => Telemetry[IO]] = List(
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] = IO.raiseError(new IllegalStateException("meter failed"))
+        },
+      testkit =>
+        new Telemetry[IO] {
+          def tracer(name: String): IO[Tracer[IO]] = testkit.tracerProvider.get(name)
+          def meter(name: String): IO[Meter[IO]] = throw new IllegalStateException("meter threw")
+        },
+      testkit =>
+        Telemetry.fromProviders(
+          testkit.tracerProvider,
+          KuiTestFailingMeter.failingHistogramCreateProvider(
+            IO.raiseError(new IllegalStateException("create failed"))
+          )
+        ),
+      testkit =>
+        Telemetry.fromProviders(
+          testkit.tracerProvider,
+          KuiTestFailingMeter.failingHistogramCreateProvider(
+            throw new IllegalStateException("create threw")
+          )
+        )
+    )
+
+    val checkFailingTracers = failingTracerTelemetry.traverse_ { mkTelemetry =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        val telemetry = mkTelemetry(testkit)
+        for {
+          wrapped <- UpstreamInstrumentation.wrap[IO](okDelegate, telemetry, serviceName, upstream)
+          resp <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(wrapped)
+          metrics <- testkit.collectMetrics
+        } yield {
+          assertEquals(resp.code, StatusCode.Ok)
+          assertEquals(resp.body, "ok-body")
+          assertEquals(
+            histogramCountsByOutcome(metrics, MetricNames.UpstreamDuration),
+            Map((serviceName, upstream, UpstreamOutcome.Success.wire) -> 1L)
+          )
+        }
+      }
+    }
+
+    val checkFailingMeters = failingMeterTelemetry.traverse_ { mkTelemetry =>
+      OtelJavaTestkit.inMemory[IO]().use { testkit =>
+        val telemetry = mkTelemetry(testkit)
+        for {
+          attempts <- UpstreamInstrumentation
+            .measureAttempts[IO](okDelegate, telemetry, serviceName, upstream)
+          wrapped <- UpstreamInstrumentation.wrap[IO](okDelegate, telemetry, serviceName, upstream)
+          respAttempts <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(attempts)
+          respWrapped <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(wrapped)
+          spans <- testkit.finishedSpans
+        } yield {
+          assertEquals(respAttempts.code, StatusCode.Ok)
+          assertEquals(respWrapped.code, StatusCode.Ok)
+          assertEquals(spans.map(_.getName), List("GET schema-registry"))
+        }
+      }
+    }
+
+    val checkBothFailing = {
+      val badTelemetry = new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+        def meter(name: String): IO[Meter[IO]] = IO.raiseError(new IllegalStateException("meter failed"))
+      }
+      for {
+        attempts <- UpstreamInstrumentation
+          .measureAttempts[IO](okDelegate, badTelemetry, serviceName, upstream)
+        wrapped <- UpstreamInstrumentation.wrap[IO](okDelegate, badTelemetry, serviceName, upstream)
+        r1 <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(attempts)
+        r2 <- basicRequest.get(target).response(sttp.client4.asStringAlways).send(wrapped)
+      } yield {
+        assertEquals(r1.code, StatusCode.Ok)
+        assertEquals(r2.code, StatusCode.Ok)
+      }
+    }
+
+    checkFailingTracers *> checkFailingMeters *> checkBothFailing
   }
 }

@@ -1,7 +1,7 @@
 package kui.connect.infrastructure
 
-import cats.Applicative
 import cats.syntax.all.*
+import cats.{Applicative, Monad}
 
 import kui.config.ClusterConfig
 import kui.connect.application.{ClusterConnectSource, ConnectProfileView}
@@ -47,9 +47,12 @@ final class ConfiguredConnectSource[F[_]: Applicative](
       )
       .sortBy(_.cluster.value)
 
+  private val byId: Map[ClusterId, ConnectProfileView] =
+    views.reverseIterator.map(view => view.cluster -> view).toMap
+
   def profileOf(cluster: ClusterId): F[Either[KuiError, ConnectProfileView]] =
-    views
-      .find(_.cluster == cluster)
+    byId
+      .get(cluster)
       .toRight(ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError)
       .pure[F]
 
@@ -57,6 +60,25 @@ final class ConfiguredConnectSource[F[_]: Applicative](
 
   def worker(cluster: ClusterId, connect: ConnectName): F[Option[ConnectWorkerPort[F]]] =
     workers.get((cluster, connect)).pure[F]
+
+  override def resolve(
+      cluster: ClusterId
+  )(using
+      monad: Monad[F]
+  ): F[Either[KuiError, (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+    monad.pure(
+      byId
+        .get(cluster)
+        .toRight(ApplicationError.NotFound("cluster", cluster.value, ErrorCode.ClusterNotFound): KuiError)
+        .map(view => (view, (connect: ConnectName) => monad.pure(workers.get((view.cluster, connect)))))
+    )
+
+  override def resolveAll(using
+      monad: Monad[F]
+  ): F[List[(ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+    monad.pure(
+      views.map(view => (view, (connect: ConnectName) => monad.pure(workers.get((view.cluster, connect)))))
+    )
 }
 
 object ConfiguredConnectSource {

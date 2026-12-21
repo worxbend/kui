@@ -21,9 +21,9 @@ import org.apache.kafka.common.errors.{
 import org.typelevel.log4cats.Logger
 
 import kui.kafka.*
-import kui.kernel.BrokerId
 import kui.kernel.cluster.ClusterConnection
 import kui.kernel.error.{InfrastructureError, KuiError}
+import kui.kernel.{BrokerId, ValidationError}
 
 /** `ClusterAdmin` over the raw `Admin` client, through `AdminClientPool`.
   *
@@ -196,23 +196,26 @@ object KafkaClusterAdmin {
     private def announceNewerMetadataLevel(
         connection: ClusterConnection,
         detected: BrokerVersion
-    ): F[BrokerVersion] =
+    ): F[BrokerVersion] = {
+      val renderedRaw = detected.raw.fold("?")(ValidationError.preview)
       AdminLogging.bestEffort(log)(
         _.warn(
           s"cluster ${connection.id.value} reports metadata.version " +
-            s"${detected.raw.getOrElse("?")}, which is newer than this build of KUI knows about " +
+            s"$renderedRaw, which is newer than this build of KUI knows about " +
             s"(highest known level ${MetadataVersions.highestKnownLevel}); reporting " +
             s"${detected.version.fold("?")(_.render)} as a lower bound"
         )
       ) >> announce(connection, detected)
+    }
 
     /** The line an operator quotes in a bug report, plus ADR-030's below-minimum warning. */
-    private def announce(connection: ClusterConnection, detected: BrokerVersion): F[BrokerVersion] =
+    private def announce(connection: ClusterConnection, detected: BrokerVersion): F[BrokerVersion] = {
+      val renderedRaw = detected.raw.fold("none")(ValidationError.preview)
       AdminLogging.bestEffort(log)(
         _.info(
           s"cluster ${connection.id.value} reports Kafka " +
             s"${detected.version.fold("an undetectable version")(_.render)} " +
-            s"(source ${detected.source}, raw ${detected.raw.getOrElse("none")})"
+            s"(source ${detected.source}, raw $renderedRaw)"
         )
       ) >> {
         if detected.meetsMinimum.contains(false) then
@@ -226,6 +229,7 @@ object KafkaClusterAdmin {
           )
         else Async[F].unit
       }.as(detected)
+    }
 
     // ---------------------------------------------------------------- brokerConfigs
 

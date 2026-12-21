@@ -395,4 +395,19 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("an invalid direction query parameter returns 400 KUI-VALIDATION blaming 'direction'") {
+    server().use { (backend, _) =>
+      get(backend, s"$subjectsPath?direction=UP").map { response =>
+        val json = body(response).hcursor
+        assertEquals(response.code.code, 400, response.body)
+        assertEquals(json.get[String]("code"), Right("KUI-VALIDATION"))
+        assertEquals(json.downField("details").downArray.get[String]("field"), Right("direction"))
+        assertEquals(
+          json.downField("details").downArray.get[List[String]]("restrictions"),
+          Right(List("direction must be 'asc' or 'desc', got 'UP'"))
+        )
+      }
+    }
+  }
 }

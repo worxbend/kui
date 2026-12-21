@@ -4,10 +4,11 @@ import java.time.Instant
 
 import scala.concurrent.duration.*
 
-import cats.effect.kernel.Resource
+import cats.effect.kernel.{Fiber, Resource}
 import cats.effect.std.{Queue, Supervisor}
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
+import cats.syntax.all.*
 import fs2.Stream
 
 import kui.cache.{Snapshot, SnapshotCell, SnapshotStatus}
@@ -609,6 +610,230 @@ final class GroupSnapshotLifecycleSuite extends KuiIOSuite {
     } yield {
       assert(hasB, "cluster-b was never reconciled when logger failed on reconciliation error")
       assert(outerOk, "initial cluster-a should remain available when change stream and logger both fail")
+    }
+  }
+
+  test(
+    "requestRefresh deduplicates concurrent refreshes per cluster and allows a new refresh after completion"
+  ) {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val viewA = ClusterProfileView(clusterA, "Cluster A", readOnly = false)
+    val snap = Snapshot.online(GroupSnapshot.empty(ConsumerRig.At), ConsumerRig.At)
+
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        superviseCalls <- Ref.of[IO, Int](0)
+        refreshCalls <- Ref.of[IO, Int](0)
+        firstStarted <- Deferred[IO, Unit]
+        releaseFirst <- Deferred[IO, Unit]
+        secondStarted <- Deferred[IO, Unit]
+        releaseSecond <- Deferred[IO, Unit]
+        cell = new SnapshotCell[IO, GroupSnapshot] {
+          def get: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+          def refresh: IO[Snapshot[GroupSnapshot]] =
+            refreshCalls.getAndUpdate(_ + 1).flatMap {
+              case 0 => firstStarted.complete(()) >> releaseFirst.get.as(snap)
+              case _ => secondStarted.complete(()) >> releaseSecond.get.as(snap)
+            }
+          def invalidate: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+          def updates: Stream[IO, Snapshot[GroupSnapshot]] = Stream.empty
+        }
+        countingSupervisor = Supervisor[IO].map { underlying =>
+          new Supervisor[IO] {
+            def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+              superviseCalls.update(_ + 1) >> underlying.supervise(fa)
+          }
+        }
+        profiles = new ClusterProfileSource[IO] {
+          def profileOf(cluster: ClusterId) = IO.pure(Right(viewA))
+          def all = IO.pure(List(viewA))
+          def changes = Stream.empty
+        }
+        makeCell = (_: ClusterId) =>
+          Resource.eval(Ref.of[IO, Option[GroupSnapshot]](None).map(prev => (cell, prev)))
+        observed <- GroupSnapshots
+          .resourceWithSupervisor[IO](profiles, makeCell, countingSupervisor, logger)
+          .use { snapshots =>
+            for {
+              firstBatch <- List.fill(10)(snapshots.requestRefresh(clusterA)).parSequence
+              _ <- firstStarted.get
+              moreWhileInFlight <- List.fill(5)(snapshots.requestRefresh(clusterA)).sequence
+              spawnedDuringFirst <- superviseCalls.get
+              _ <- releaseFirst.complete(())
+              _ <- IO.sleep(1.milli)
+              afterComplete <- snapshots.requestRefresh(clusterA)
+              _ <- secondStarted.get
+              spawnedDuringSecond <- superviseCalls.get
+              _ <- releaseSecond.complete(())
+              totalRefreshes <- refreshCalls.get
+            } yield (
+              firstBatch,
+              moreWhileInFlight,
+              spawnedDuringFirst,
+              afterComplete,
+              spawnedDuringSecond,
+              totalRefreshes
+            )
+          }
+      } yield observed match {
+        case (
+              firstBatch,
+              moreWhileInFlight,
+              spawnedDuringFirst,
+              afterComplete,
+              spawnedDuringSecond,
+              totalRefreshes
+            ) =>
+          assert(firstBatch.forall(identity), firstBatch.toString)
+          assert(moreWhileInFlight.forall(identity), moreWhileInFlight.toString)
+          assertEquals(spawnedDuringFirst, 1, "concurrent requestRefresh calls must spawn only one fiber")
+          assertEquals(afterComplete, true)
+          assertEquals(spawnedDuringSecond, 2, "a new refresh must be allowed once the previous completed")
+          assertEquals(totalRefreshes, 2)
+      }
+    }
+  }
+
+  test(
+    "removing a cluster in sync cancels and awaits its in-flight forced refresh before release without disturbing siblings"
+  ) {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val clusterB = ClusterId.unsafe("cluster-b")
+    val viewA = ClusterProfileView(clusterA, "Cluster A", readOnly = false)
+    val viewB = ClusterProfileView(clusterB, "Cluster B", readOnly = false)
+    val snap = Snapshot.online(GroupSnapshot.empty(ConsumerRig.At), ConsumerRig.At)
+
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        queue <- Queue.unbounded[IO, Option[ClusterId]]
+        currentProfiles <- Ref.of[IO, List[ClusterProfileView]](List(viewA, viewB))
+        events <- Ref.of[IO, List[String]](Nil)
+        refreshAStarted <- Deferred[IO, Unit]
+        refreshBStarted <- Deferred[IO, Unit]
+        releaseB <- Deferred[IO, Unit]
+        releasedA <- Deferred[IO, Unit]
+        refreshBCanceled <- Ref.of[IO, Boolean](false)
+        profiles = new ClusterProfileSource[IO] {
+          def profileOf(cluster: ClusterId) = IO.pure(Right(viewA))
+          def all = currentProfiles.get
+          def changes = Stream.fromQueueNoneTerminated(queue)
+        }
+        makeCell = (cluster: ClusterId) =>
+          Resource.make(
+            Ref.of[IO, Option[GroupSnapshot]](None).map { previous =>
+              val cell = new SnapshotCell[IO, GroupSnapshot] {
+                def get: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+                def refresh: IO[Snapshot[GroupSnapshot]] =
+                  if cluster == clusterA then
+                    (refreshAStarted.complete(()) >> IO.never[Snapshot[GroupSnapshot]])
+                      .onCancel(events.update(_ :+ "refresh-a-canceled"))
+                  else
+                    (refreshBStarted.complete(()) >> releaseB.get.as(snap))
+                      .onCancel(refreshBCanceled.set(true))
+                def invalidate: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+                def updates: Stream[IO, Snapshot[GroupSnapshot]] = Stream.empty
+              }
+              (cell, previous)
+            }
+          )(_ =>
+            if cluster == clusterA then events.update(_ :+ "release-a") >> releasedA.complete(()).void
+            else IO.unit
+          )
+        observed <- GroupSnapshots.resourceWithCellFactory[IO](profiles, makeCell, logger).use { snapshots =>
+          for {
+            reqA <- snapshots.requestRefresh(clusterA)
+            reqB <- snapshots.requestRefresh(clusterB)
+            _ <- refreshAStarted.get
+            _ <- refreshBStarted.get
+            _ <- currentProfiles.set(List(viewB))
+            _ <- queue.offer(Some(clusterA))
+            _ <- releasedA.get
+            eventsAfterRemoval <- events.get
+            bCanceledAfterRemoval <- refreshBCanceled.get
+            retryA <- snapshots.requestRefresh(clusterA)
+            _ <- releaseB.complete(())
+            _ <- queue.offer(None)
+          } yield (reqA, reqB, eventsAfterRemoval, bCanceledAfterRemoval, retryA)
+        }
+      } yield observed match {
+        case (reqA, reqB, eventsAfterRemoval, bCanceledAfterRemoval, retryA) =>
+          assertEquals(reqA, true)
+          assertEquals(reqB, true)
+          assertEquals(
+            eventsAfterRemoval,
+            List("refresh-a-canceled", "release-a"),
+            "in-flight forced refresh must be canceled and awaited before releasing the cell"
+          )
+          assertEquals(bCanceledAfterRemoval, false, "sibling cluster refresh must not be canceled")
+          assertEquals(retryA, false, "removed cluster must reject further requestRefresh calls")
+      }
+    }
+  }
+
+  test("concurrent cluster removal while requestRefresh is spawning cancels the fiber before cell release") {
+    val clusterA = ClusterId.unsafe("cluster-a")
+    val viewA = ClusterProfileView(clusterA, "Cluster A", readOnly = false)
+    val snap = Snapshot.online(GroupSnapshot.empty(ConsumerRig.At), ConsumerRig.At)
+
+    TestControl.executeEmbed {
+      for {
+        logger <- FakeStructuredLogger[IO]
+        queue <- Queue.unbounded[IO, Option[ClusterId]]
+        currentProfiles <- Ref.of[IO, List[ClusterProfileView]](List(viewA))
+        events <- Ref.of[IO, List[String]](Nil)
+        superviseEntered <- Deferred[IO, Unit]
+        allowSupervise <- Deferred[IO, Unit]
+        refreshStarted <- Deferred[IO, Unit]
+        cell = new SnapshotCell[IO, GroupSnapshot] {
+          def get: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+          def refresh: IO[Snapshot[GroupSnapshot]] =
+            (refreshStarted.complete(()) >> IO.never[Snapshot[GroupSnapshot]])
+              .onCancel(events.update(_ :+ "refresh-canceled"))
+          def invalidate: IO[Snapshot[GroupSnapshot]] = IO.pure(snap)
+          def updates: Stream[IO, Snapshot[GroupSnapshot]] = Stream.empty
+        }
+        gatedSupervisor = Supervisor[IO].map { underlying =>
+          new Supervisor[IO] {
+            def supervise[A](fa: IO[A]): IO[Fiber[IO, Throwable, A]] =
+              superviseEntered.complete(()) >> allowSupervise.get >> underlying.supervise(fa)
+          }
+        }
+        profiles = new ClusterProfileSource[IO] {
+          def profileOf(cluster: ClusterId) = IO.pure(Right(viewA))
+          def all = currentProfiles.get
+          def changes = Stream.fromQueueNoneTerminated(queue)
+        }
+        makeCell = (_: ClusterId) =>
+          Resource.make(Ref.of[IO, Option[GroupSnapshot]](None).map(prev => (cell, prev)))(_ =>
+            events.update(_ :+ "release")
+          )
+        observed <- GroupSnapshots
+          .resourceWithSupervisor[IO](profiles, makeCell, gatedSupervisor, logger)
+          .use { snapshots =>
+            for {
+              refreshFiber <- snapshots.requestRefresh(clusterA).start
+              _ <- superviseEntered.get
+              // Trigger cluster removal while requestRefresh is paused in Starting state.
+              _ <- currentProfiles.set(Nil)
+              _ <- queue.offer(Some(clusterA))
+              _ <- waitUntil(snapshots.of(clusterA).map(_.isEmpty))
+              // Release must NOT have run yet because closeEntry awaits the in-flight Starting fiber.
+              eventsBeforeRelease <- events.get
+              _ <- allowSupervise.complete(())
+              accepted <- refreshFiber.joinWithNever
+              _ <- waitUntil(events.get.map(_.contains("release")))
+              finalEvents <- events.get
+              _ <- queue.offer(None)
+            } yield (eventsBeforeRelease, accepted, finalEvents)
+          }
+      } yield observed match {
+        case (eventsBeforeRelease, accepted, finalEvents) =>
+          assertEquals(eventsBeforeRelease, Nil, "entry.release must wait for in-flight spawn to finish")
+          assertEquals(accepted, false, "requestRefresh racing with close must return false")
+          assert(finalEvents.lastOption.contains("release"), finalEvents.toString)
+      }
     }
   }
 }

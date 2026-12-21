@@ -34,11 +34,15 @@ object ClusterProfileSourceAdapter {
     */
   def resource[F[_]: Async](profiles: ClusterProfiles[F]): Resource[F, ClusterProfileSource[F]] =
     for {
-      queue <- Resource.eval(Queue.circularBuffer[F, ClusterId](capacity = 64))
+      queue <- Resource.eval(Queue.circularBuffer[F, Option[ClusterId]](capacity = 64))
+      // Register EOF termination before the callback subscription so LIFO finalization deregisters
+      // the callback first and enqueues `None` second, allowing `changes` subscribers to observe clean
+      // EOF instead of parking forever on `queue.take`.
+      _ <- Resource.onFinalize(queue.offer(None))
       deregister <- Resource.make(
         profiles.onChange {
-          case ProfileChange.Updated(id, _, _) => queue.offer(id)
-          case ProfileChange.Removed(id) => queue.offer(id)
+          case ProfileChange.Updated(id, _, _) => queue.offer(Some(id))
+          case ProfileChange.Removed(id) => queue.offer(Some(id))
         }
       )(identity)
       _ = deregister
@@ -61,7 +65,7 @@ object ClusterProfileSourceAdapter {
           .asLeft[ClusterConnection]
     }
 
-  final private class Impl[F[_]: Async](profiles: ClusterProfiles[F], queue: Queue[F, ClusterId])
+  final private class Impl[F[_]: Async](profiles: ClusterProfiles[F], queue: Queue[F, Option[ClusterId]])
       extends ClusterProfileSource[F] {
 
     def profileOf(cluster: ClusterId): F[Either[KuiError, ClusterProfileView]] =
@@ -79,7 +83,7 @@ object ClusterProfileSourceAdapter {
     def all: F[List[ClusterProfileView]] =
       profiles.all.map(_.values.toList.map(viewOf).sortBy(_.cluster.value))
 
-    def changes: Stream[F, ClusterId] = Stream.fromQueueUnterminated(queue)
+    def changes: Stream[F, ClusterId] = Stream.fromQueueNoneTerminated(queue)
 
     private def viewOf(profile: ClusterProfile): ClusterProfileView =
       ClusterProfileView(profile.id, profile.name, profile.readOnly)

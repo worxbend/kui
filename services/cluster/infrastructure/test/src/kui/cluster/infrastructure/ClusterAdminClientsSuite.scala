@@ -6,12 +6,13 @@ import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import org.apache.kafka.clients.admin.Admin
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.kafka.AdminClientPool
 import kui.kernel.ClusterId
 import kui.kernel.cluster.ClusterConnection
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The registry that keeps each cluster's admin client in step with the profile it was built from.
   *
@@ -404,5 +405,75 @@ final class ClusterAdminClientsSuite extends KuiIOSuite {
         assertEquals(openAfter, 0)
       }
     })
+  }
+
+  test("failingAndThrowingLoggerDoNotBlockClientRotationOrLeakShutdownEvictions") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        evicted <- Ref.of[IO, List[String]](Nil)
+        failAlphaOnShutdown <- Ref.of[IO, Boolean](false)
+        pool = new AdminClientPool[IO] {
+          def run[A](connection: ClusterConnection, operation: String)(call: Admin => IO[A]): IO[A] =
+            IO.raiseError(new UnsupportedOperationException("unused"))
+          def invalidate(id: ClusterId): IO[Unit] = IO.unit
+          def evict(id: ClusterId): IO[Unit] =
+            failAlphaOnShutdown.get.flatMap { shouldFail =>
+              if shouldFail && id.value == "alpha" then IO.raiseError(new RuntimeException("evict failed"))
+              else evicted.update(_ :+ id.value)
+            }
+        }
+        allocated <- ClusterAdminClients.resource[IO](pool, badLogger).allocated
+        clients = allocated._1
+        release = allocated._2
+        // 1. Rotation under failing/throwing logger still evicts old client and updates connection.
+        _ <- clients.connectionFor(TestProfiles.profile(id = "alpha", version = 1L))
+        rotated <- clients.connectionFor(
+          TestProfiles.profile(id = "alpha", version = 2L, bootstrap = "rotated:9092")
+        )
+        evictedAfterRotate <- evicted.get
+        _ <- evicted.set(Nil)
+        // 2. Shutdown eviction failure on alpha + failing/throwing logger still evicts beta and gamma.
+        _ <- clients.connectionFor(TestProfiles.profile(id = "beta"))
+        _ <- clients.connectionFor(TestProfiles.profile(id = "gamma"))
+        _ <- failAlphaOnShutdown.set(true)
+        _ <- release
+        evictedOnShutdown <- evicted.get
+        openAfter <- clients.openClients
+      } yield {
+        assertEquals(rotated.bootstrapServers.value, "rotated:9092", label)
+        assertEquals(evictedAfterRotate, List("alpha"), label)
+        assertEquals(evictedOnShutdown.sorted, List("beta", "gamma"), label)
+        assertEquals(openAfter, 0, label)
+      }
+    }
   }
 }

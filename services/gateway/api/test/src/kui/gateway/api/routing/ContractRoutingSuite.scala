@@ -513,6 +513,51 @@ final class ContractRoutingSuite extends CatsEffectSuite {
     }
   }
 
+  test("rejectsAndLeavesUntouchedContractsWithLeadingOrInterveningPathCaptures") {
+    val leadingCapture: AnyEndpoint = KuiEndpoint.internal.get
+      .in(path[String]("tenant") / "internal" / "v1" / "topics")
+      .name("topic.leadingCapture")
+    val interveningCapture: AnyEndpoint = KuiEndpoint.internal.get
+      .in("internal" / path[String]("ver") / "v1" / "topics")
+      .name("topic.interveningCapture")
+    val leadingWildcard: AnyEndpoint = KuiEndpoint.internal.get
+      .in(paths / "internal" / "v1" / "topics")
+      .name("topic.leadingWildcard")
+    val publicWithLeadingCapture: AnyEndpoint = KuiEndpoint.internal.get
+      .in(path[String]("tenant") / "api" / "v1" / "foo")
+      .name("gateway.leadingCapture")
+
+    assert(!ContractRouting.hasLeadingPrefix(leadingCapture.input, ContractRouting.InternalPrefix))
+    assert(!ContractRouting.hasLeadingPrefix(interveningCapture.input, ContractRouting.InternalPrefix))
+    assert(!ContractRouting.hasLeadingPrefix(leadingWildcard.input, ContractRouting.InternalPrefix))
+    assert(!ContractRouting.hasLeadingPrefix(publicWithLeadingCapture.input, ContractRouting.PublicPrefix))
+    assert(
+      ContractRouting.hasLeadingPrefix(ClusterEndpoints.getCluster.input, ContractRouting.InternalPrefix)
+    )
+
+    List(leadingCapture, interveningCapture, leadingWildcard).foreach { malformed =>
+      assert(
+        ContractRouting.publicPathOf(malformed).isLeft,
+        s"${malformed.showPathTemplate()} must be rejected by publicPathOf"
+      )
+      assert(
+        ContractRouting.derive[IO](cluster, List(malformed), null, null, RbacPreCheck.allowAll[IO]).isLeft,
+        s"${malformed.showPathTemplate()} must be rejected by derive"
+      )
+      assertEquals(
+        ContractRouting.pathSegments(ContractRouting.rewritePrefix(malformed.input)),
+        ContractRouting.pathSegments(malformed.input)
+      )
+    }
+
+    val directRewritten = ContractRouting.rewritePrefixSegments(
+      interveningCapture.input,
+      List("internal", "v1"),
+      List("api", "v2")
+    )
+    assertEquals(ContractRouting.pathSegments(directRewritten), List("internal", "v1", "topics"))
+  }
+
   test(
     "proxy does not double-report transport failures when client is wrapped in CapabilityReportingServiceClient"
   ) {

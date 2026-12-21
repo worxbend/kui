@@ -307,9 +307,7 @@ final class BrowseParamsSuite extends ScalaCheckSuite {
   }
 
   test("browse vocabulary is decoded independently of the host locale") {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+    BrowseParamsSuite.withDefaultLocale(Locale.forLanguageTag("tr-TR")) {
       assertEquals(
         BrowseParams.isolationCodec.decode("read_committed"),
         DecodeResult.Value(IsolationLevel.ReadCommitted)
@@ -318,7 +316,7 @@ final class BrowseParamsSuite extends ScalaCheckSuite {
         seek("TIMESTAMP::1767225600000"),
         DecodeResult.Value(SeekMode.AtTimestamp(1767225600000L))
       )
-    } finally Locale.setDefault(previous)
+    }
   }
 
   test("theDefaultDirectionOfASeekIsCarriedByTheKernelAndNotReinventedHere") {
@@ -367,4 +365,16 @@ final class BrowseParamsSuite extends ScalaCheckSuite {
       }
     }
   }
+}
+
+private object BrowseParamsSuite {
+
+  def withDefaultLocale[A](locale: Locale)(body: => A): A =
+    synchronized {
+      val previous = Locale.getDefault
+      try {
+        Locale.setDefault(locale)
+        body
+      } finally Locale.setDefault(previous)
+    }
 }

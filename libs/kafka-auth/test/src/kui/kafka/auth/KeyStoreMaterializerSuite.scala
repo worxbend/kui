@@ -605,4 +605,101 @@ final class KeyStoreMaterializerSuite extends KuiIOSuite {
       }
     }
   }
+
+  test("decoded inline buffers are zeroed after write and repeated resource acquisitions succeed") {
+    val security = inlineTruststore(StoreType.Pkcs12, storeBase64("PKCS12"))
+    val delegate = Files[IO]
+
+    def capturingFiles(
+        captured: Ref[IO, List[(Array[Byte], List[Byte])]],
+        failSetPerms: Boolean = false
+    ): Files[IO] = {
+      val onFiles: InvocationHandler = (_: Any, method: Method, args: Array[Object] | Null) =>
+        (method.getName, args) match {
+          case ("writeAll", arguments: Array[Object]) =>
+            val pipe = method.invoke(delegate, arguments*).asInstanceOf[fs2.Pipe[IO, Byte, Nothing]]
+            val intercepted: fs2.Pipe[IO, Byte, Nothing] = in =>
+              in.chunks
+                .evalTap {
+                  case slice: fs2.Chunk.ArraySlice[Byte] =>
+                    captured.update(_ :+ (slice.values, slice.toList))
+                  case _ => IO.unit
+                }
+                .unchunks
+                .through(pipe)
+            intercepted
+          case ("setPosixPermissions", arguments: Array[Object])
+              if failSetPerms && arguments.headOption.exists(_.toString.endsWith("truststore")) =>
+            IO.raiseError[Unit](new java.io.IOException("simulated write failure"))
+          case (_, arguments: Array[Object]) => method.invoke(delegate, arguments*)
+          case (_, null) => method.invoke(delegate)
+        }
+
+      Proxy
+        .newProxyInstance(classOf[Files[IO]].getClassLoader, Array(classOf[Files[IO]]), onFiles)
+        .asInstanceOf[Files[IO]]
+    }
+
+    withTemporaryBase { base =>
+      for {
+        captured <- Ref.of[IO, List[(Array[Byte], List[Byte])]](Nil)
+        sharedResource = KeyStoreMaterializer.resource[IO](connection(security), Some(base))(using
+          Async[IO],
+          capturingFiles(captured)
+        )
+        _ <- sharedResource.use {
+          case Left(error) => IO(fail(error.message))
+          case Right(paths) =>
+            val path = paths.getOrElse(StoreRole.TrustStore, fail("no truststore path"))
+            for {
+              _ <- loadable(path, "PKCS12")
+              seen <- captured.get
+            } yield {
+              assertEquals(seen.size, 1, s"expected 1 written buffer, got ${seen.size}")
+              val (buffer, snapshot) = seen.head
+              assert(snapshot.exists(_ != 0.toByte), "fixture bytes were already all zeroes")
+              assert(
+                buffer.forall(_ == 0.toByte),
+                "decoded keystore buffer still held non-zero key bytes while Resource was open"
+              )
+            }
+        }
+        // Re-acquiring the exact same Resource value must decode fresh bytes, write a loadable store,
+        // and zero the newly allocated buffer as well.
+        _ <- sharedResource.use {
+          case Left(error) => IO(fail(error.message))
+          case Right(paths) =>
+            val path = paths.getOrElse(StoreRole.TrustStore, fail("no truststore path on re-acquire"))
+            for {
+              _ <- loadable(path, "PKCS12")
+              seen <- captured.get
+            } yield {
+              assertEquals(seen.size, 2, s"expected 2 written buffers across acquisitions, got ${seen.size}")
+              assert(!(seen(0)._1 eq seen(1)._1), "repeated acquisition reused the same byte array")
+              assert(seen(1)._2.exists(_ != 0.toByte), "second acquisition wrote all zeroes")
+              assert(
+                seen(1)._1.forall(_ == 0.toByte),
+                "second acquisition buffer still held non-zero key bytes while Resource was open"
+              )
+            }
+        }
+        // Failure path: decoded buffer must also be zeroed when writing fails.
+        failedCaptured <- Ref.of[IO, List[(Array[Byte], List[Byte])]](Nil)
+        failedOutcome <- KeyStoreMaterializer
+          .resource[IO](connection(security), Some(base))(using
+            Async[IO],
+            capturingFiles(failedCaptured, failSetPerms = true)
+          )
+          .use(IO.pure)
+        failedSeen <- failedCaptured.get
+      } yield {
+        assert(failedOutcome.isLeft, s"expected write failure, got $failedOutcome")
+        assertEquals(failedSeen.size, 1)
+        assert(
+          failedSeen.head._1.forall(_ == 0.toByte),
+          "decoded keystore buffer was not zeroed after write failure"
+        )
+      }
+    }
+  }
 }

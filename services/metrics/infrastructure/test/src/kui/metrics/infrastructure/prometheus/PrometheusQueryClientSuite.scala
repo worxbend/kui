@@ -938,6 +938,55 @@ final class PrometheusQueryClientSuite extends CatsEffectSuite {
       .map(result => assertEquals(result.map(_.result.series.size), Right(1), clue(result)))
   }
 
+  test("multi-byte UTF-8 body enforces exact UTF-8 byte ceiling and records exact UTF-8 response bytes") {
+    // 'é' is 1 UTF-16 char and 2 UTF-8 bytes, so `body.length < limit` while UTF-8 bytes == limit or limit + 1.
+    val baseBody =
+      """{"status":"success","data":{"resultType":"vector","result":[{"metric":{"k":"ééé"},"value":[1789907696,"1"]}]}}"""
+    val exactUtf8Bytes = baseBody.getBytes(StandardCharsets.UTF_8).length
+    assert(baseBody.length < exactUtf8Bytes)
+
+    val baseSettings = settingsFor("http://prometheus.example/base", 2.seconds)
+    val backend = BackendStub[IO](summon[sttp.monad.MonadError[IO]]).whenAnyRequest
+      .thenRespondAdjust(baseBody)
+    val credentials = UpstreamCredentials.static[IO](baseSettings.auth).get
+
+    for {
+      acceptedMetrics <- RecordingMetrics.create
+      accepted <- PrometheusQueryClient
+        .physical[IO](
+          backend,
+          baseSettings.copy(maxResponseBytes = exactUtf8Bytes),
+          credentials,
+          ClusterId.unsafe("prod"),
+          acceptedMetrics
+        )
+        .instant(query, at)
+      acceptedEvents <- acceptedMetrics.events
+      rejectedMetrics <- RecordingMetrics.create
+      rejected <- PrometheusQueryClient
+        .physical[IO](
+          backend,
+          baseSettings.copy(maxResponseBytes = exactUtf8Bytes - 1),
+          credentials,
+          ClusterId.unsafe("prod"),
+          rejectedMetrics
+        )
+        .instant(query, at)
+      rejectedEvents <- rejectedMetrics.events
+    } yield {
+      assertEquals(accepted.map(_.result.series.size), Right(1), clue(accepted))
+      assertEquals(
+        acceptedEvents.collect { case RecordedMetric.Response(bytes, _, _) => bytes },
+        Vector(exactUtf8Bytes.toLong)
+      )
+      assertEquals(rejected.left.map(_.code), Left(ErrorCode.UpstreamUnavailable), clue(rejected))
+      assertEquals(
+        rejectedEvents.collect { case RecordedMetric.Limit(limit) => limit },
+        Vector(QueryLimit.ResponseBytes)
+      )
+    }
+  }
+
   test("wrapped socket and sttp timeout causes are classified as Timeout via UpstreamInstrumentation") {
     val wrappedSocketTimeout = new RuntimeException("transport", new SocketTimeoutException("read timed out"))
     val sttpTimeout = new SttpClientException.TimeoutException(

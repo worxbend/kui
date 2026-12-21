@@ -4,18 +4,28 @@ import java.time.Instant
 
 import scala.concurrent.duration.DurationInt
 
-import cats.effect.{IO, Ref, Resource}
+import cats.effect.{Deferred, ExitCode, IO, Ref, Resource}
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 import org.typelevel.log4cats.{SelfAwareStructuredLogger, StructuredLogger}
-import org.typelevel.otel4s.metrics.MeterProvider
+import org.typelevel.otel4s.metrics.{Meter, MeterProvider}
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
+import org.typelevel.otel4s.trace.Tracer
 import sttp.client4.httpclient.fs2.HttpClientFs2Backend
 import sttp.client4.{asStringAlways, basicRequest}
 import sttp.model.Uri
 import sttp.tapir.*
 
-import kui.config.{ConfigErrors, ConfigProblem, ConfigSourceName, KuiConfig, PrincipalKeyConfig, ServerConfig}
+import kui.config.{
+  ConfigErrors,
+  ConfigProblem,
+  ConfigSourceName,
+  KuiConfig,
+  PrincipalKeyConfig,
+  ServerConfig,
+  UrlPolicy
+}
+import kui.http.principal.ProcessPrincipalCodec
 import kui.kernel.{Host, Port, Secret}
 import kui.observability.{ContextKeys, KuiInterceptors, Telemetry}
 import kui.security.PrincipalCodec
@@ -409,4 +419,143 @@ final class ServiceMainConfigSuite extends CatsEffectSuite {
       def warn(t: Throwable)(msg: => String): IO[Unit] = record("warn", Map.empty, msg)
       def error(t: Throwable)(msg: => String): IO[Unit] = record("error", Map.empty, msg)
     }
+
+  test("spanAwareLogger and serveWithTelemetry fall back to unwrapped logger when Telemetry.tracer fails") {
+    val failingTelemetries: List[(String, Telemetry[IO])] = List(
+      "async error" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = IO.raiseError(new IllegalStateException("tracer failed"))
+        def meter(name: String): IO[Meter[IO]] = IO.pure(Meter.noop[IO])
+      },
+      "sync throw" -> new Telemetry[IO] {
+        def tracer(name: String): IO[Tracer[IO]] = throw new IllegalStateException("tracer threw")
+        def meter(name: String): IO[Meter[IO]] = IO.pure(Meter.noop[IO])
+      }
+    )
+
+    val serverConfig = ServerConfig(Host.unsafe("localhost"), Port.unsafe(0), "/")
+
+    failingTelemetries.traverse_ { case (label, badTelemetry) =>
+      for {
+        recorded <- Ref.of[IO, List[(String, Map[String, String], String)]](Nil)
+        baseLogger = recordingSelfAwareLogger(recorded)
+        wrapped <- ServiceMain.spanAwareLogger("kui-topic", badTelemetry, baseLogger)
+        _ <- wrapped.info("direct-fallback")
+        response <- (
+          ServiceMain.serveWithTelemetry(
+            serviceName = "kui-topic",
+            serverConfig = serverConfig,
+            telemetry = badTelemetry,
+            logger = baseLogger,
+            drainTimeout = 10.millis
+          ) { (tel, tracedLogger) =>
+            Resource.eval {
+              KuiInterceptors.serverInterceptors[IO](tel, "kui-topic").map { interceptors =>
+                val ping = endpoint.get
+                  .name("ping")
+                  .in("ping")
+                  .out(stringBody)
+                  .serverLogicSuccess[IO](_ => tracedLogger.info("served-on-fallback").as("pong"))
+                ServiceMain.Serving(
+                  routes = List(ping),
+                  interceptors = interceptors ++ ErrorInterceptor.interceptors[IO](tracedLogger)
+                )
+              }
+            }
+          },
+          HttpClientFs2Backend.resource[IO]()
+        ).tupled.use { (binding, backend) =>
+          basicRequest
+            .get(Uri.unsafeParse(s"http://localhost:${binding.port}/ping"))
+            .response(asStringAlways)
+            .send(backend)
+        }
+        entries <- recorded.get
+      } yield {
+        assert(wrapped eq baseLogger, s"expected unwrapped base logger fallback for $label")
+        assertEquals(response.code.code, 200, clue = label)
+        assertEquals(response.body, "pong", clue = label)
+        assert(entries.exists(_._3 == "direct-fallback"), entries.toString)
+        assert(entries.exists(_._3 == "served-on-fallback"), entries.toString)
+      }
+    }
+  }
+
+  test(
+    "runFrom derives UrlPolicy once from injected environment and forwards it to config loading and wiring"
+  ) {
+    val privateOtlpArg = "--kui.telemetry.otlpEndpoint=http://127.0.0.1:4318"
+    val bindHostArg = "--kui.server.host=127.0.0.1"
+
+    def freePortArg: IO[String] =
+      IO.blocking {
+        val socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        try s"--kui.server.port=${socket.getLocalPort}"
+        finally socket.close()
+      }
+
+    def runStartupCase(
+        args: List[String],
+        env: Map[String, String]
+    ): IO[(Option[(KuiConfig, UrlPolicy)], Boolean, Option[ExitCode])] =
+      for {
+        wired <- Deferred[IO, (KuiConfig, UrlPolicy)]
+        released <- Ref.of[IO, Boolean](false)
+        wiring: ServiceMain.PolicyWiring = (cfg, policy, _, _, _) =>
+          Resource.make(
+            wired.complete((cfg, policy)).as(ServiceMain.Serving(Nil, Nil))
+          )(_ => released.set(true))
+        fiber <- ServiceMain.runFrom("kui-test", args, env, wiring).start
+        race <- IO.race(wired.get, fiber.joinWithNever)
+        outcome <- race match {
+          case Left(captured) =>
+            fiber.cancel *> released.get.map(wasReleased => (Some(captured), wasReleased, None))
+          case Right(exitCode) =>
+            released.get.map(wasReleased => (None, wasReleased, Some(exitCode)))
+        }
+      } yield outcome
+
+    val devEnv = Map(
+      UrlPolicy.AllowPrivateUpstreams -> "true",
+      ProcessPrincipalCodec.AllowUnsignedVariable -> "true"
+    )
+    val strictEnv = Map(
+      ProcessPrincipalCodec.AllowUnsignedVariable -> "true"
+    )
+
+    for {
+      devPortArg <- freePortArg
+      strictPortArg <- freePortArg
+      devResult <- runStartupCase(List(bindHostArg, devPortArg, privateOtlpArg), devEnv)
+      strictRejectedPrivate <- runStartupCase(List(bindHostArg, strictPortArg, privateOtlpArg), strictEnv)
+      strictOk <- runStartupCase(List(bindHostArg, strictPortArg), strictEnv)
+      missingKeys <- runStartupCase(List(bindHostArg, strictPortArg), Map.empty)
+      invalidPort <- runStartupCase(List("--kui.server.port=not-a-port"), devEnv)
+    } yield {
+      // Dev policy accepts private OTLP URL in config AND passes UrlPolicy.Dev into PolicyWiring.
+      assertEquals(devResult._1.map(_._2), Some(UrlPolicy.Dev))
+      assertEquals(
+        devResult._1.flatMap(_._1.telemetry.otlpEndpoint).map(_.value),
+        Some("http://127.0.0.1:4318")
+      )
+      assert(devResult._2, "expected wiring resource to be released on cancellation")
+      assertEquals(devResult._3, None)
+
+      // Strict policy rejects private URL before wiring is invoked.
+      assertEquals(strictRejectedPrivate._1, None)
+      assertEquals(strictRejectedPrivate._3, Some(ExitCode.Error))
+
+      // Strict policy succeeds on valid config and passes UrlPolicy.Strict into PolicyWiring.
+      assertEquals(strictOk._1.map(_._2), Some(UrlPolicy.Strict))
+      assert(strictOk._2, "expected wiring resource to be released on cancellation")
+      assertEquals(strictOk._3, None)
+
+      // Missing signing keys without KUI_ALLOW_UNSIGNED fails before wiring.
+      assertEquals(missingKeys._1, None)
+      assertEquals(missingKeys._3, Some(ExitCode.Error))
+
+      // Invalid CLI config fails before wiring.
+      assertEquals(invalidPort._1, None)
+      assertEquals(invalidPort._3, Some(ExitCode.Error))
+    }
+  }
 }

@@ -1230,4 +1230,49 @@ final class LiveTopicSnapshotsSuite extends KuiIOSuite {
       assertEquals(stored, Some(snapshot))
     }
   }
+
+  test("resourceWithTimeoutHook deduplicates duplicate ClusterIds before allocating cells and hooks") {
+    val c1 = ClusterId.unsafe("alpha")
+    val c2 = ClusterId.unsafe("beta")
+
+    TestControl.executeEmbed {
+      for {
+        scrapeCounts <- Ref.of[IO, Map[ClusterId, Int]](Map.empty)
+        timeoutHooks <- Ref.of[IO, List[ClusterId]](Nil)
+        logger <- FakeStructuredLogger[IO]
+        hangingAdmin = new TopicAdmin[IO] {
+          def scrape(id: ClusterId): IO[Either[TopicError, ScrapeResult]] =
+            scrapeCounts.update(m => m.updated(id, m.getOrElse(id, 0) + 1)) >> IO.never
+          def detail(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicDetail]] =
+            IO.raiseError(new UnsupportedOperationException("detail"))
+          def config(id: ClusterId, topic: TopicName): IO[Either[TopicError, TopicConfigView]] =
+            IO.raiseError(new UnsupportedOperationException("config"))
+        }
+        result <- LiveTopicSnapshots
+          .resourceWithTimeoutHook[IO](
+            clusters = List(c1, c1, c2, c1),
+            admin = hangingAdmin,
+            interval = 30.seconds,
+            metrics = CacheMetrics.noop[IO],
+            logger = logger,
+            scrapeTimeout = Some(5.seconds),
+            onScrapeTimeout = id => timeoutHooks.update(_ :+ id)
+          )
+          .use { snapshots =>
+            for {
+              cell1 <- snapshots.of(c1)
+              cell2 <- snapshots.of(c2)
+              _ <- IO.sleep(6.seconds)
+              counts <- scrapeCounts.get
+              hooks <- timeoutHooks.get
+            } yield (cell1.isDefined, cell2.isDefined, counts, hooks)
+          }
+      } yield {
+        assert(result._1)
+        assert(result._2)
+        assertEquals(result._3, Map(c1 -> 1, c2 -> 1))
+        assertEquals(result._4.groupBy(identity).view.mapValues(_.size).toMap, Map(c1 -> 1, c2 -> 1))
+      }
+    }
+  }
 }

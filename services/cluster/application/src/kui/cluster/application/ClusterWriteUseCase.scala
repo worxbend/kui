@@ -1,6 +1,7 @@
 package kui.cluster.application
 
 import scala.annotation.unused
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.Concurrent
 import cats.syntax.all.*
@@ -100,6 +101,12 @@ object ClusterWriteUseCase {
       private val context: Map[String, String] =
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
 
+      private def safeLog(effect: => F[Unit]): F[Unit] =
+        Concurrent[F].unit.flatMap { _ =>
+          try effect.recover { case NonFatal(_) => () }
+          catch { case NonFatal(_) => Concurrent[F].unit }
+        }
+
       private def actorFields(actor: Option[(String, String)], outcome: String): Map[String, String] =
         actor match {
           case None => Map.empty
@@ -131,15 +138,17 @@ object ClusterWriteUseCase {
           case Left(error) =>
             actor
               .traverse_ { (actorId, principalKind) =>
-                logger.warn(
-                  context ++ Map(
-                    "cluster.id" -> id.value,
-                    "version.from" -> expected.value.toString,
-                    "user.id" -> actorId,
-                    "principal.kind" -> principalKind,
-                    "outcome" -> "failed"
-                  )
-                )(s"the cluster could not be removed: ${error.code.wire}")
+                safeLog(
+                  logger.warn(
+                    context ++ Map(
+                      "cluster.id" -> id.value,
+                      "version.from" -> expected.value.toString,
+                      "user.id" -> actorId,
+                      "principal.kind" -> principalKind,
+                      "outcome" -> "failed"
+                    )
+                  )(s"the cluster could not be removed: ${error.code.wire}")
+                )
               }
               .as(error.asLeft[Unit])
 
@@ -150,15 +159,17 @@ object ClusterWriteUseCase {
             val refused = ClusterWriteUseCase.staticallyDefined(id)
             actor
               .traverse_ { (actorId, principalKind) =>
-                logger.warn(
-                  context ++ Map(
-                    "cluster.id" -> id.value,
-                    "version.from" -> expected.value.toString,
-                    "user.id" -> actorId,
-                    "principal.kind" -> principalKind,
-                    "outcome" -> "rejected"
-                  )
-                )(s"the cluster could not be removed: ${refused.code.wire}")
+                safeLog(
+                  logger.warn(
+                    context ++ Map(
+                      "cluster.id" -> id.value,
+                      "version.from" -> expected.value.toString,
+                      "user.id" -> actorId,
+                      "principal.kind" -> principalKind,
+                      "outcome" -> "rejected"
+                    )
+                  )(s"the cluster could not be removed: ${refused.code.wire}")
+                )
               }
               .as((refused: KuiError).asLeft[Unit])
 
@@ -173,24 +184,24 @@ object ClusterWriteUseCase {
                   actor
                     .fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
                   actorFields(actor, "failed")
-                logger
-                  .warn(base)(
+                safeLog(
+                  logger.warn(base)(
                     s"the cluster could not be removed: ${error.message}"
                   )
-                  .as(error.asLeft[Unit])
+                ).as(error.asLeft[Unit])
 
               case Right(()) =>
                 // Reload before answering, for the mirror image of `put`'s reason: a caller that removed a
                 // cluster and could immediately still read it back would reasonably retry the delete.
                 registry.reload *>
-                  logger
-                    .info(
+                  safeLog(
+                    logger.info(
                       context ++ Map(
                         "cluster.id" -> id.value,
                         "version.from" -> expected.value.toString
                       ) ++ actorFields(actor, "succeeded")
                     )("a cluster was removed")
-                    .as(().asRight[KuiError])
+                  ).as(().asRight[KuiError])
             }
         }
 
@@ -215,11 +226,11 @@ object ClusterWriteUseCase {
             val base = context ++ Map("cluster.id" -> profile.id.value) ++
               actor.fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
               actorFields(actor, "rejected")
-            logger
-              .warn(base)(
+            safeLog(
+              logger.warn(base)(
                 s"the cluster could not be written: ${error.code.wire}"
               )
-              .as(error.asLeft[ClusterProfile])
+            ).as(error.asLeft[ClusterProfile])
 
           case Right(()) =>
             val write = actor match {
@@ -232,26 +243,26 @@ object ClusterWriteUseCase {
                   actor
                     .fold(Map.empty[String, String])(_ => Map("version.from" -> expected.value.toString)) ++
                   actorFields(actor, "failed")
-                logger
-                  .warn(base)(
+                safeLog(
+                  logger.warn(base)(
                     s"the cluster could not be written: ${error.message}"
                   )
-                  .as(error.asLeft[ClusterProfile])
+                ).as(error.asLeft[ClusterProfile])
 
               case Right(written) =>
                 // Reload before answering, never after. A caller that wrote a cluster and could not
                 // immediately read it back from the same process would reasonably conclude the write was
                 // lost - and the log line below is what says otherwise when someone asks later.
                 registry.reload *>
-                  logger
-                    .info(
+                  safeLog(
+                    logger.info(
                       context ++ Map(
                         "cluster.id" -> written.id.value,
                         "version.from" -> expected.value.toString,
                         "version.to" -> written.version.value.toString
                       ) ++ actorFields(actor, "succeeded")
                     )("a cluster was written")
-                    .as(written.asRight[KuiError])
+                  ).as(written.asRight[KuiError])
             }
         }
     }

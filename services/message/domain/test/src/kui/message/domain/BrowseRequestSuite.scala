@@ -1,11 +1,13 @@
 package kui.message.domain
 
+import scala.collection.immutable.SortedSet
+
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
 import kui.kernel.browse.{Direction, IsolationLevel, SeekMode}
-import kui.kernel.error.ErrorCode
+import kui.kernel.error.{ErrorCode, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 
 /** What a browse request refuses, and what it quietly corrects.
@@ -72,20 +74,44 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
     }
   }
 
+  private def assertValidationField[A](
+      attempt: Either[KuiError, A],
+      expectedField: String,
+      clue: String = ""
+  ): Unit =
+    attempt match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation, clue)
+        assertEquals(error.details.flatMap(_.field), List(expectedField), clue)
+      case Right(value) =>
+        fail(s"expected validation rejection on '$expectedField' ($clue), got $value")
+    }
+
   test("liveModeRejectsAnOffsetSeek") {
     // Accepting a start position for a tail and then ignoring it would show the user a live view they
     // believe is anchored somewhere it is not.
-    assert(build(seek = SeekMode.AtOffset(Offset.unsafe(42)), live = true).isLeft)
-    assert(build(seek = SeekMode.AtTimestamp(1700000000000L), live = true).isLeft)
-    assert(
-      build(seek = SeekMode.AtOffsets(Map(PartitionId.unsafe(0) -> Offset.unsafe(1))), live = true).isLeft
+    assertValidationField(build(seek = SeekMode.AtOffset(Offset.unsafe(42)), live = true), "seek")
+    assertValidationField(build(seek = SeekMode.AtTimestamp(1700000000000L), live = true), "seek")
+    assertValidationField(
+      build(seek = SeekMode.AtOffsets(Map(PartitionId.unsafe(0) -> Offset.unsafe(1))), live = true),
+      "seek"
     )
 
-    assert(build(seek = SeekMode.Latest, live = true).isRight)
-    assert(build(seek = SeekMode.Beginning, live = true).isRight)
+    assertEquals(
+      build(seek = SeekMode.Latest, live = true).map(r => (r.seek, r.live, r.direction)),
+      Right((SeekMode.Latest, true, Direction.Forward))
+    )
+    assertEquals(
+      build(seek = SeekMode.Beginning, live = true).map(r => (r.seek, r.live, r.direction)),
+      Right((SeekMode.Beginning, true, Direction.Forward))
+    )
 
     // The same seek is perfectly legal when it is not a tail.
-    assert(build(seek = SeekMode.AtOffset(Offset.unsafe(42)), live = false).isRight)
+    val atOffset = SeekMode.AtOffset(Offset.unsafe(42))
+    assertEquals(
+      build(seek = atOffset, live = false).map(r => (r.seek, r.live, r.direction)),
+      Right((atOffset, false, Direction.Forward))
+    )
   }
 
   property("aTailAlwaysReadsForwards") {
@@ -102,12 +128,12 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
   }
 
   test("partitionSubsetMustBeNonEmptyWhenPresent") {
-    assert(build(partitions = Some(Set.empty)).isLeft)
-    assert(build(partitions = None).isRight)
+    assertValidationField(build(partitions = Some(Set.empty)), "partitions")
+    assertEquals(build(partitions = None).map(_.partitions), Right(None))
     assertEquals(
       build(partitions = Some(Set(PartitionId.unsafe(2), PartitionId.unsafe(0))))
-        .map(_.partitions.map(_.length)),
-      Right(Some(2))
+        .map(_.partitions.map(_.toSortedSet)),
+      Right(Some(SortedSet(PartitionId.unsafe(0), PartitionId.unsafe(2))))
     )
   }
 
@@ -162,10 +188,17 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
   }
 
   test("aFilterIdKuiCouldNotHaveMintedIsRefused") {
-    assert(FilterRef.of("not-a-hash", None).isLeft)
-    assert(FilterRef.of("0123456789ABCDEF", None).isLeft, "uppercase is not what FilterId mints")
-    assert(FilterRef.of("0123456789abcde", None).isLeft, "fifteen characters")
-    assert(FilterRef.of("0123456789abcdef", Some("record.partition == 0")).isRight)
+    assertValidationField(FilterRef.of("not-a-hash", None), "filterId")
+    assertValidationField(
+      FilterRef.of("0123456789ABCDEF", None),
+      "filterId",
+      "uppercase is not what FilterId mints"
+    )
+    assertValidationField(FilterRef.of("0123456789abcde", None), "filterId", "fifteen characters")
+    assertEquals(
+      FilterRef.of("0123456789abcdef", Some("record.partition == 0")).map(r => (r.id, r.source)),
+      Right(("0123456789abcdef", Some("record.partition == 0")))
+    )
   }
 
   test("browseLimitsFromEnforcesPositiveOrderedBounds") {
@@ -220,7 +253,7 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
       }
     }
 
-    assert(build(seek = SeekMode.AtTimestamp(0L)).isRight)
+    assertEquals(build(seek = SeekMode.AtTimestamp(0L)).map(_.seek), Right(SeekMode.AtTimestamp(0L)))
   }
 
   test("atOffsetsRejectsPartitionSubsetsNotCoveredByPerPartitionOffsets") {
@@ -240,8 +273,17 @@ final class BrowseRequestSuite extends ScalaCheckSuite {
     }
 
     // Absent subset, strict subset, and exact match are allowed.
-    assert(build(seek = seek, partitions = None).isRight)
-    assert(build(seek = seek, partitions = Some(Set(p0))).isRight)
-    assert(build(seek = seek, partitions = Some(Set(p0, p1))).isRight)
+    assertEquals(
+      build(seek = seek, partitions = None).map(r => (r.seek, r.partitions)),
+      Right((seek, None))
+    )
+    assertEquals(
+      build(seek = seek, partitions = Some(Set(p0))).map(r => (r.seek, r.partitions.map(_.toSortedSet))),
+      Right((seek, Some(SortedSet(p0))))
+    )
+    assertEquals(
+      build(seek = seek, partitions = Some(Set(p0, p1))).map(r => (r.seek, r.partitions.map(_.toSortedSet))),
+      Right((seek, Some(SortedSet(p0, p1))))
+    )
   }
 }

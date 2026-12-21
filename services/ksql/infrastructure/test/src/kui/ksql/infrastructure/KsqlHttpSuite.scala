@@ -1599,4 +1599,51 @@ final class KsqlHttpSuite extends KuiIOSuite {
       assertEquals(fromNonFatalError.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
     }
   }
+
+  test(
+    "boundedLines handles 1-byte chunks, buffer growth/shrink across large lines, empty chunks, and concurrent reuse"
+  ) {
+    import cats.syntax.all.*
+
+    val line4096 = "a" * 4096
+    val oneByteChunks: Stream[IO, Byte] =
+      Stream
+        .emits((line4096 + "\n" + "b" * 4097 + "\n").getBytes(StandardCharsets.UTF_8))
+        .chunkLimit(1)
+        .flatMap(Stream.chunk)
+
+    // Exercise growth past the 64 KiB shrink threshold, then subsequent multi-chunk and single-chunk lines.
+    val largeLine = "x" * 70000
+    val growThenShrink: Stream[IO, Byte] =
+      Stream
+        .emits(
+          List(
+            Chunk.empty[Byte],
+            Chunk.array(largeLine.substring(0, 35000).getBytes(StandardCharsets.UTF_8)),
+            Chunk.empty[Byte],
+            Chunk.array(
+              (largeLine.substring(35000) + "\r\nsmall-single\npartA").getBytes(StandardCharsets.UTF_8)
+            ),
+            Chunk.array("partB\n".getBytes(StandardCharsets.UTF_8))
+          )
+        )
+        .flatMap(Stream.chunk)
+
+    val reusable = growThenShrink.through(KsqlHttp.boundedLines[IO](80000))
+
+    for {
+      byOne <- oneByteChunks.through(KsqlHttp.boundedLines[IO](4096)).compile.toList
+      concurrent <- (reusable.compile.toList, reusable.compile.toList).parTupled
+      emptyResult <- Stream.empty.covaryAll[IO, Byte].through(KsqlHttp.boundedLines[IO](16)).compile.toList
+    } yield {
+      assertEquals(byOne.size, 2)
+      assertEquals(byOne.head, Right(line4096))
+      assertEquals(byOne.last.left.toOption.map(_.code), Some(ErrorCode.UpstreamKsql))
+
+      val expected = List(Right(largeLine), Right("small-single"), Right("partApartB"))
+      assertEquals(concurrent._1, expected)
+      assertEquals(concurrent._2, expected)
+      assertEquals(emptyResult, Nil)
+    }
+  }
 }

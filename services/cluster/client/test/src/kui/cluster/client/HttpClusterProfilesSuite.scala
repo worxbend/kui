@@ -1969,6 +1969,237 @@ final class HttpClusterProfilesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  private def throwingLogger(failure: => Throwable): org.typelevel.log4cats.StructuredLogger[IO] =
+    new org.typelevel.log4cats.StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw failure
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+  private def failingCounterTelemetry(
+      onFetchInc: => IO[Unit],
+      onSubscribedAdd: => IO[Unit] = IO.unit,
+      failMeterLookup: Boolean = false
+  ): Telemetry[IO] =
+    Telemetry.fromProviders(
+      org.typelevel.otel4s.trace.TracerProvider.noop[IO],
+      org.typelevel.otel4s.metrics.ClusterClientTestFailingMeter.provider(
+        onCounterAdd = onFetchInc,
+        onUpDownCounterAdd = onSubscribedAdd,
+        failMeterLookup = failMeterLookup
+      )
+    )
+
+  test("failingCounterAndFailingMeterNeverBlockStartupUpdates404EvictionOrSseStream") {
+    val telemetryCases: List[(String, Telemetry[IO])] = List(
+      "raising-counter" -> failingCounterTelemetry(
+        onFetchInc = IO.raiseError(new RuntimeException("counter boom")),
+        onSubscribedAdd = IO.raiseError(new RuntimeException("gauge boom"))
+      ),
+      "throwing-counter" -> failingCounterTelemetry(
+        onFetchInc = throw new IllegalStateException("sync counter boom"),
+        onSubscribedAdd = throw new IllegalStateException("sync gauge boom")
+      ),
+      "failing-meter-lookup" -> failingCounterTelemetry(
+        onFetchInc = IO.unit,
+        failMeterLookup = true
+      )
+    )
+
+    telemetryCases.traverse_ { case (label, telemetry) =>
+      TestControl.executeEmbed(
+        for {
+          triggerUpdate <- cats.effect.Deferred[IO, Unit]
+          trigger404 <- cats.effect.Deferred[IO, Unit]
+          stream =
+            Stream.eval(triggerUpdate.get).drain ++
+              Stream.emits(changeBytes(Prod, 2L).getBytes("UTF-8").toList).covary[IO] ++
+              Stream.eval(trigger404.get).drain ++
+              openStreamOf(changeBytes(Prod, 3L))
+          fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = Some(stream)))
+          changes <- Ref.of[IO, List[ProfileChange]](Nil)
+          result <- client(fake, fastConfig, telemetry = telemetry).use { (profiles, _) =>
+            for {
+              initial <- profiles.get(Prod)
+              _ <- profiles.onChange(change => changes.update(_ :+ change))
+              _ <- fake.update(_.copy(profiles = Map(Prod -> profile(Prod, 2L))))
+              _ <- triggerUpdate.complete(())
+              _ <- IO.sleep(1.second)
+              updated <- profiles.get(Prod)
+              // Trigger 404 eviction via an updated event when the profile was deleted server-side.
+              _ <- fake.update(_.copy(profiles = Map.empty))
+              _ <- trigger404.complete(())
+              _ <- IO.sleep(1.second)
+              evicted <- profiles.get(Prod)
+              health <- profiles.health
+            } yield (initial, updated, evicted, health)
+          }
+          seen <- changes.get
+        } yield {
+          assertEquals(result._1.map(_.version), Some(1L), label)
+          assertEquals(result._2.map(_.version), Some(2L), label)
+          assertEquals(result._3, None, s"$label: 404 must evict deleted profile")
+          assertEquals(result._4.subscribed, true, s"$label: SSE stream must remain subscribed")
+          assertEquals(
+            seen,
+            List(ProfileChange.Updated(Prod, Some(1L), 2L), ProfileChange.Removed(Prod)),
+            label
+          )
+        }
+      )
+    }
+  }
+
+  test("failingAndThrowingLoggerPreserveNotificationsHeartbeatsRemovalAndSigningErrors") {
+    val loggers: List[(String, org.typelevel.log4cats.StructuredLogger[IO])] = List(
+      "raising-logger" -> new kui.testkit.fakes.FailingStructuredLogger[IO](
+        new RuntimeException("logger failed")
+      ),
+      "throwing-logger" -> throwingLogger(new IllegalStateException("logger threw synchronously"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      TestControl.executeEmbed(
+        for {
+          sendEvents <- cats.effect.Deferred[IO, Unit]
+          sendRemoval <- cats.effect.Deferred[IO, Unit]
+          // Heartbeat / ignored SSE event followed by a real v2 update, then a removal event.
+          heartbeat = "event: heartbeat\ndata: {}\n\n"
+          stream =
+            Stream.eval(sendEvents.get).drain ++
+              Stream.emits((heartbeat + changeBytes(Prod, 2L)).getBytes("UTF-8").toList).covary[IO] ++
+              Stream.eval(sendRemoval.get).drain ++
+              openStreamOf(changeBytes(Prod, 3L, ClusterChangeDto.Removed))
+          fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = Some(stream)))
+          changes <- Ref.of[IO, List[ProfileChange]](Nil)
+          result <- HttpClusterProfiles
+            .resource[IO](
+              BaseUri,
+              fake.backend,
+              kui.security.PrincipalCodec.inProcess[IO],
+              kui.kernel.UserName.unsafe("kui-topic-service"),
+              fastConfig,
+              Telemetry.noop[IO],
+              badLogger
+            )
+            .use { profiles =>
+              for {
+                _ <- profiles.onChange(change => changes.update(_ :+ change))
+                _ <- fake.update(_.copy(profiles = Map(Prod -> profile(Prod, 2L))))
+                _ <- sendEvents.complete(())
+                _ <- IO.sleep(1.second)
+                afterUpdate <- profiles.get(Prod)
+                // List failure during removal revalidation keeps last known profile and keeps stream alive.
+                _ <- fake.update(_.copy(listFails = true))
+                _ <- sendRemoval.complete(())
+                _ <- IO.sleep(1.second)
+                afterFailedRevalidate <- profiles.get(Prod)
+                health <- profiles.health
+              } yield (afterUpdate, afterFailedRevalidate, health)
+            }
+          seen <- changes.get
+        } yield {
+          assertEquals(result._1.map(_.version), Some(2L), label)
+          assertEquals(result._2.map(_.version), Some(2L), label)
+          assertEquals(result._3.subscribed, true, s"$label: heartbeat/update/revalidate must not kill SSE")
+          assertEquals(seen, List(ProfileChange.Updated(Prod, Some(1L), 2L)), label)
+        }
+      )
+    }
+  }
+
+  test("signingFailureWithFailingLoggerStillDegradesCleanlyAtStartup") {
+    val failingPrincipals = new kui.security.PrincipalCodec[IO] {
+      def sign(claims: kui.security.PrincipalClaims): IO[kui.security.SignedPrincipal] =
+        IO.raiseError(new RuntimeException("signing key unavailable"))
+      def verify(
+          token: kui.security.SignedPrincipal,
+          expected: kui.kernel.ServiceId,
+          request: kui.security.RequestDigest,
+          now: java.time.Instant
+      ) =
+        kui.security.PrincipalCodec.inProcess[IO].verify(token, expected, request, now)
+    }
+    val badLogger = throwingLogger(new IllegalStateException("logger threw"))
+
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)).copy(events = None))
+        outcome <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            fake.backend,
+            failingPrincipals,
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            badLogger
+          )
+          .use(profiles => (profiles.all, profiles.health).tupled)
+      } yield {
+        assertEquals(outcome._1, Map.empty[kui.kernel.ClusterId, ClusterProfile])
+        assert(outcome._2.lastError.isDefined, outcome._2.toString)
+      }
+    )
+  }
+
+  test("synchronouslyThrowingOnChangeCallbackWithFailingLoggerDoesNotDropSiblingHandlersOrKillStream") {
+    val badLogger = throwingLogger(new IllegalStateException("logger threw inside fire"))
+
+    TestControl.executeEmbed(
+      for {
+        fake <- fake(Behaviour.of(profile(Prod, 1L)))
+        good <- Ref.of[IO, List[ProfileChange]](Nil)
+        health <- HttpClusterProfiles
+          .resource[IO](
+            BaseUri,
+            fake.backend,
+            kui.security.PrincipalCodec.inProcess[IO],
+            kui.kernel.UserName.unsafe("kui-topic-service"),
+            fastConfig,
+            Telemetry.noop[IO],
+            badLogger
+          )
+          .use { profiles =>
+            for {
+              _ <- profiles.onChange(_ => throw new IllegalStateException("sync handler boom"))
+              _ <- profiles.onChange(change => good.update(_ :+ change))
+              _ <- fake.update(current =>
+                current.copy(
+                  profiles = current.profiles.updated(Prod, profile(Prod, 2L)),
+                  events = Some(openStreamOf(changeBytes(Prod, 2L)))
+                )
+              )
+              _ <- IO.sleep(5.seconds)
+              currentHealth <- profiles.health
+            } yield currentHealth
+          }
+        seen <- good.get
+      } yield {
+        assertEquals(seen, List(ProfileChange.Updated(Prod, Some(1L), 2L)))
+        assertEquals(health.subscribed, true)
+      }
+    )
+  }
 }
 
 /** The backoff curve, on its own.

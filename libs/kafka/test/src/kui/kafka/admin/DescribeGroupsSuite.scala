@@ -35,6 +35,7 @@ import kui.kernel.error.InfrastructureError
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{ClusterId, GroupId, PartitionId, TopicName, TopicPartition}
 import kui.testkit.KuiIOSuite
+import kui.testkit.fakes.FakeStructuredLogger
 
 /** What a describe does with the three answers a real cluster gives: a group, a group that is not there, and
   * a group the caller may not see.
@@ -314,6 +315,37 @@ final class DescribeGroupsSuite extends KuiIOSuite {
     } yield {
       assert(ordersCancelled, "awaited orders future was not cancelled")
       assert(ghostCancelled, "unawaited sibling ghost future was not cancelled")
+    }
+  }
+
+  test("describeGroups sanitizes and bounds GroupId in not-found debug logs") {
+    val injectedRaw = "ghost\r\nFAKE DEBUG\u001b[31m\u2028\u2029-" + ("g" * 200)
+    val injectedGroup = GroupId.unsafe(injectedRaw)
+    val result = KuiTestAdminResults.describeConsumerGroups(
+      Map(injectedRaw -> failed(new GroupIdNotFoundException(injectedRaw))).asJava
+    )
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      admin = KafkaGroupAdmin[IO](
+        StubAdmin.pool(StubAdmin { case "describeConsumerGroups" => result }),
+        Some(logger)
+      )
+      outcome <- admin.describeGroups(connection, List(injectedGroup), includeAuthorizedOperations = false)
+      logs <- logger.entries
+    } yield {
+      outcome match {
+        case Right(batch) =>
+          assertEquals(batch.values.get(injectedGroup).map(_.state), Some(GroupState.Dead))
+        case Left(error) => fail(s"expected fabricated dead group, got $error")
+      }
+      val debugLogs = logs.filter(_.level == "debug")
+      assertEquals(debugLogs.size, 1, logs.toString)
+      val msg = debugLogs.head.message
+      assert(!msg.contains('\r') && !msg.contains('\n') && !msg.contains('\u001b'), msg)
+      assert(!msg.contains('\u2028') && !msg.contains('\u2029'), msg)
+      assert(msg.contains("\\r\\n") && msg.contains("\\u001b") && msg.contains("\\u2028"), msg)
+      assert(msg.contains(s"(${injectedRaw.length} chars)"), msg)
     }
   }
 }

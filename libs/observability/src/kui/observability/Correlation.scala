@@ -3,6 +3,8 @@ package kui.observability
 import java.util.HexFormat
 import java.util.concurrent.ThreadLocalRandom
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
 import org.typelevel.otel4s.trace.Tracer
@@ -31,11 +33,19 @@ object Correlation {
     * generated; it is still unique, it just does not point at a trace.
     */
   def fromSpanOrRandom[F[_]: {Sync, Tracer}]: F[CorrelationId] =
-    Tracer[F].currentSpanOrNoop.flatMap { span =>
-      val context = span.context
-      if context.isValid then Sync[F].pure(CorrelationId.unsafe(context.spanIdHex))
-      else newRandom[F]
-    }
+    Sync[F]
+      .defer(
+        Tracer[F].currentSpanOrNoop.map { span =>
+          val context = span.context
+          if context.isValid then accept(context.spanIdHex)
+          else None
+        }
+      )
+      .recover { case NonFatal(_) => None }
+      .flatMap {
+        case Some(id) => Sync[F].pure(id)
+        case None => newRandom[F]
+      }
 
   /** A fresh id, with no span involved. */
   def newRandom[F[_]: Sync]: F[CorrelationId] =

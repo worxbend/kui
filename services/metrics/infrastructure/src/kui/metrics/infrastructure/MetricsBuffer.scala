@@ -185,12 +185,14 @@ object MetricsBuffer {
       // `ok`; a window with no samples in it is a KUI that has just started, which is a full axis of gaps.
       cell
         .read(endingAt)
-        .map(window => ThroughputSeries.over(range, endingAt, window.samples.map(_.value.throughput).toList))
+        .map(window =>
+          ThroughputSeries.over(range, endingAt, window.samples.iterator.map(_.value.throughput).toList)
+        )
         .map(_.asRight)
 
     def latency(range: ThroughputRange, endingAt: Instant): F[Either[KuiError, LatencySeries]] =
       cell.read(endingAt).map { window =>
-        val samples = window.samples.map(_.value.latency).toList
+        val samples = window.samples.iterator.map(_.value.latency).toList
 
         // Scraped, repeatedly, and not one reading carried a percentile: the exporter is up and its
         // whitelist has no `RequestMetrics` rule in it. An axis of gaps here would be indistinguishable

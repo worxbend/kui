@@ -1780,4 +1780,388 @@ final class EndpointDecisionSuite extends FunSuite {
       Some("orders")
     )
   }
+
+  // -- SchemaModifyGlobalCompatibility unnamed-with-anyNamed fallback --------------------------------
+
+  test("SchemaModifyGlobalCompatibility authorizes real patterned SCHEMA grants and preserves strictness") {
+    val setGlobalCompat: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.put
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "schemas" / "compatibility")
+        .name("schema.compatibility.global.set")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "schema.compatibility.global.set",
+            ResourceRequirement.unnamed(Resource.Schema, Action.SchemaModifyGlobalCompatibility)
+          )
+        )
+
+    val segments = List("api", "v1", "clusters", "local", "schemas", "compatibility")
+
+    // Super-admin config grant: { resource: SCHEMA, value: ".*", actions: [ALL] }.
+    val superAdminPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("superadmin"),
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.allPermission(Resource.Schema, Some(ResourcePattern.Everything))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        superAdminPolicy,
+        principal("superadmin"),
+        ClusterFlags.Writable,
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+
+    // Scoped config-loaded SCHEMA grant carrying MODIFY_GLOBAL_COMPATIBILITY.
+    val patternedCompatPolicy = policyGranting("orders-.*", Action.SchemaModifyGlobalCompatibility)
+    assertEquals(
+      EndpointDecision.decide(
+        patternedCompatPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+
+    // Synthetic unnamed SCHEMA grant (value = None) still works.
+    val syntheticUnnamedPolicy = RbacPolicy(
+      roles = List(
+        Role(
+          name = RoleName.unsafe("compat"),
+          clusters = Set(cluster),
+          subjects = Nil,
+          permissions = List(
+            RbacPolicy.permission(Resource.Schema, None, Set(Action.SchemaModifyGlobalCompatibility))
+          )
+        )
+      ),
+      defaultRole = None
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        syntheticUnnamedPolicy,
+        principal("compat"),
+        ClusterFlags.Writable,
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+
+    // Wildcard SCHEMA grant WITHOUT MODIFY_GLOBAL_COMPATIBILITY is still denied.
+    val editOnlyPolicy = policyGranting(".*", Action.SchemaView, Action.SchemaCreate, Action.SchemaEdit)
+    assertEquals(
+      EndpointDecision.decide(
+        editOnlyPolicy,
+        principal("reader"),
+        ClusterFlags.Writable,
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(
+        Decision.Denied(
+          DenialReason.MissingActions(Resource.Schema, None, Set(Action.SchemaModifyGlobalCompatibility))
+        )
+      )
+    )
+
+    // Read-only cluster still refuses SchemaModifyGlobalCompatibility under both RBAC-on and RBAC-off.
+    assertEquals(
+      EndpointDecision.decide(
+        superAdminPolicy,
+        principal("superadmin"),
+        ClusterFlags(readOnly = true),
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(
+        Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.SchemaModifyGlobalCompatibility)))
+      )
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        RbacPolicy.Disabled,
+        Principal.Anonymous,
+        ClusterFlags(readOnly = true),
+        setGlobalCompat,
+        Some(cluster),
+        segments
+      ),
+      Right(
+        Decision.Denied(DenialReason.ReadOnlyCluster(cluster, Set(Action.SchemaModifyGlobalCompatibility)))
+      )
+    )
+
+    // Control: other unnamed requirements on named resources keep strict Permission.covers (no fallback).
+    val unnamedSchemaEdit: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.put
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "schemas" / "other")
+        .name("schema.other")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "schema.other",
+            ResourceRequirement.unnamed(Resource.Schema, Action.SchemaEdit)
+          )
+        )
+    assertEquals(
+      EndpointDecision.decide(
+        superAdminPolicy,
+        principal("superadmin"),
+        ClusterFlags.Writable,
+        unnamedSchemaEdit,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "schemas", "other")
+      ),
+      Right(Decision.Denied(DenialReason.MissingActions(Resource.Schema, None, Set(Action.SchemaEdit))))
+    )
+  }
+
+  // -- Tapir path semantics: PathsCapture, duplicate params, empty FixedPath, securityInput/Auth -----
+
+  test("wildcard PathsCapture fails closed across pathValue, align, accessRequest, and decide") {
+    val wildcardEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.get
+        .in("internal" / "v1" / "clusters" / path[String]("clusterId") / "files" / paths)
+        .name("files.get")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.clusterScoped("files.get")
+        )
+
+    val compiled = EndpointAuthorization.compile(wildcardEndpoint)
+    // Attacker-controlled trailing segments mimicking the fixed prefix after `files`.
+    val spoofedTail = List(
+      "api",
+      "v1",
+      "clusters",
+      "real-cluster",
+      "files",
+      "api",
+      "v1",
+      "clusters",
+      "spoofed-cluster",
+      "files"
+    )
+
+    assertEquals(compiled.pathValue("clusterId", spoofedTail), None)
+    assertEquals(EndpointAuthorization.pathValue(wildcardEndpoint, "clusterId", spoofedTail), None)
+    assertEquals(compiled.align(spoofedTail), None)
+    assert(compiled.accessRequest(Some(cluster), spoofedTail).isLeft)
+    assert(
+      EndpointDecision
+        .decide(
+          RbacPolicy.Disabled,
+          Principal.Anonymous,
+          ClusterFlags.Writable,
+          compiled,
+          Some(cluster),
+          spoofedTail
+        )
+        .isLeft
+    )
+    assert(
+      EndpointDecision
+        .decideWithBody(
+          RbacPolicy.Disabled,
+          Principal.Anonymous,
+          ClusterFlags.Writable,
+          compiled,
+          Some(cluster),
+          spoofedTail,
+          Map.empty
+        )
+        .isLeft
+    )
+  }
+
+  test("duplicate path parameter names are excluded from paramIndices and fail closed") {
+    val duplicateEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.post
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "topics" /
+            path[String]("topicName") / "mirror" / path[String]("topicName")
+        )
+        .name("topic.mirror")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.mirror",
+            ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicEdit)
+          )
+        )
+
+    val compiled = EndpointAuthorization.compile(duplicateEndpoint)
+    val segments = List("api", "v1", "clusters", "local", "topics", "allowed", "mirror", "secret")
+
+    assert(!compiled.hasParameter("topicName"))
+    assertEquals(compiled.pathParameters, Set("clusterId"))
+    assertEquals(EndpointAuthorization.pathParameters(duplicateEndpoint), Set("clusterId"))
+    assertEquals(compiled.pathValue("topicName", segments), None)
+    assertEquals(compiled.pathValue("clusterId", segments), Some("local"))
+
+    val decision = EndpointDecision.decide(
+      policyGranting(".*", Action.TopicEdit),
+      principal("reader"),
+      ClusterFlags.Writable,
+      compiled,
+      Some(cluster),
+      segments
+    )
+    assert(decision.isLeft, s"duplicate path parameter must fail closed, got $decision")
+    assert(decision.left.exists(_.contains("topicName")), s"error should name duplicate param: $decision")
+
+    // Even a clusterScoped endpoint with duplicate params fails closed.
+    val clusterScopedDup = duplicateEndpoint.attribute(
+      EndpointAuthorization.Key,
+      EndpointAuthorization.clusterScoped("topic.mirror")
+    )
+    assert(
+      EndpointDecision
+        .decide(
+          RbacPolicy.Disabled,
+          Principal.Anonymous,
+          ClusterFlags.Writable,
+          clusterScopedDup,
+          Some(cluster),
+          segments
+        )
+        .isLeft
+    )
+  }
+
+  test("empty FixedPath segments are skipped to match Tapir path normalization") {
+    val withEmptyFixed: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      KuiEndpoint.internal.get
+        .in("")
+        .in(
+          "internal" / "v1" / "clusters" / path[String]("clusterId") / "" / "topics" / path[String](
+            "topicName"
+          )
+        )
+        .in("")
+        .name("topic.get.emptyFixed")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.get.emptyFixed",
+            ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicView)
+          )
+        )
+
+    val compiled = EndpointAuthorization.compile(withEmptyFixed)
+    val segments = List("api", "v1", "clusters", "local", "topics", "payments.orders")
+
+    assertEquals(compiled.pathLength, 6)
+    assertEquals(EndpointAuthorization.pathLength(withEmptyFixed), 6)
+    assertEquals(
+      compiled.renderPath(name => s"{${name.getOrElse("_")}}"),
+      Some("/internal/v1/clusters/{clusterId}/topics/{topicName}")
+    )
+    assertEquals(compiled.pathValue("topicName", segments), Some("payments.orders"))
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        compiled,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+  }
+
+  test("securityInput path segments and Auth-wrapped path captures are compiled ahead of input") {
+    val securedPathEndpoint: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      endpoint.get
+        .securityIn("internal" / "v1" / "clusters")
+        .securityIn(auth.apiKey(path[String]("clusterId")))
+        .in("topics" / path[String]("topicName"))
+        .errorOut(sttp.tapir.json.circe.jsonBody[ErrorEnvelope])
+        .name("topic.securedPath")
+        .attribute(
+          EndpointAuthorization.Key,
+          EndpointAuthorization.one(
+            "topic.securedPath",
+            ResourceRequirement.named(Resource.Topic, "topicName", Action.TopicView)
+          )
+        )
+
+    val compiled = EndpointAuthorization.compile(securedPathEndpoint)
+    val segments = List("api", "v1", "clusters", "local", "topics", "payments.orders")
+
+    assertEquals(compiled.pathLength, 6)
+    assertEquals(EndpointAuthorization.pathLength(securedPathEndpoint), 6)
+    assertEquals(compiled.pathParameters, Set("clusterId", "topicName"))
+    assert(compiled.hasFixedPrefix(List("internal", "v1", "clusters")))
+    assertEquals(compiled.parameterAt(3), Some("clusterId"))
+    assertEquals(compiled.parameterAt(5), Some("topicName"))
+    assertEquals(compiled.pathValue("clusterId", segments), Some("local"))
+    assertEquals(compiled.pathValue("topicName", segments), Some("payments.orders"))
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        compiled,
+        Some(cluster),
+        segments
+      ),
+      Right(Decision.Allowed)
+    )
+    assertEquals(
+      EndpointDecision.decide(
+        policyGranting("payments\\..*", Action.TopicView),
+        principal("reader"),
+        ClusterFlags.Writable,
+        compiled,
+        Some(cluster),
+        List("api", "v1", "clusters", "local", "topics", "secrets")
+      ),
+      Right(
+        Decision.Denied(DenialReason.MissingActions(Resource.Topic, Some("secrets"), Set(Action.TopicView)))
+      )
+    )
+
+    // Duplicate parameter split across securityInput and input must also fail closed.
+    val crossDuplicate: Endpoint[?, ?, ErrorEnvelope, ?, Any] =
+      endpoint.get
+        .securityIn("internal" / "v1" / "clusters" / path[String]("clusterId"))
+        .in("topics" / path[String]("clusterId"))
+        .errorOut(sttp.tapir.json.circe.jsonBody[ErrorEnvelope])
+        .name("topic.crossDup")
+        .attribute(EndpointAuthorization.Key, EndpointAuthorization.clusterScoped("topic.crossDup"))
+
+    assert(
+      EndpointDecision
+        .decide(
+          RbacPolicy.Disabled,
+          Principal.Anonymous,
+          ClusterFlags.Writable,
+          crossDuplicate,
+          Some(cluster),
+          List("api", "v1", "clusters", "local", "topics", "other")
+        )
+        .isLeft
+    )
+  }
 }

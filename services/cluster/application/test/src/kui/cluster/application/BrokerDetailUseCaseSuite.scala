@@ -7,10 +7,12 @@ import scala.concurrent.duration.*
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.*
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.{BrokerId, ClusterId}
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The broker pages: what comes from the snapshot, what is read live, and what happens when the live read
   * fails.
@@ -464,6 +466,53 @@ final class BrokerDetailUseCaseSuite extends munit.CatsEffectSuite {
         assertEquals(flag, Some(false))
         assertEquals(result.map(_.hasDocumentation), Right(false))
       }
+    }
+  }
+
+  test("logDirsSnapshotFallbackSurvivesFailingAndThrowingLogger") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    rig().use { built =>
+      for {
+        _ <- built.admin.set(_.copy(logDirs = Left(unreachable)))
+        _ <- loggers.traverse_ { case (label, badLogger) =>
+          val useCase = BrokerDetailUseCase.make[IO](built.registry, built.snapshots, built.admin, badLogger)
+          useCase.logDirsAndSizes(prod.id, broker1).map {
+            case Right((found, sizes)) =>
+              assertEquals(found.dirs, dirs.sorted, label)
+              assert(found.freshness.isInstanceOf[SnapshotFreshness.Stale], label)
+              assertEquals(sizes.freshness, found.freshness, label)
+            case Left(error) => fail(s"$label: expected stale snapshot fallback, got $error")
+          }
+        }
+      } yield ()
     }
   }
 }

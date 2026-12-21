@@ -11,6 +11,67 @@ import kui.kernel.error.{ErrorCode, InfrastructureError, KuiError}
 /** Byte-chunk line framing for chunked ksqlDB `/query` responses with a strict per-line byte ceiling. */
 private[infrastructure] object KsqlStreamFraming {
 
+  private val InitialBufferCapacity: Int = 256
+  private val ShrinkThresholdBytes: Int = 64 * 1024
+
+  /** Flat growable byte buffer capped at `maxLineBytes`. Allocated per stream run inside `Stream.suspend` so
+    * split or 1-byte chunks never amplify heap via per-chunk slice wrappers or retain full upstream socket
+    * buffers while awaiting a newline.
+    */
+  final private class LineBuffer(maxLineBytes: Int) {
+    private var buf: Array[Byte] = Array.emptyByteArray
+    private var len: Int = 0
+
+    def length: Int = len
+
+    def append(src: Array[Byte], offset: Int, count: Int): Unit =
+      if count > 0 then {
+        val required = len + count
+        if required > buf.length then grow(required)
+        System.arraycopy(src, offset, buf, len, count)
+        len = required
+      }
+
+    def finishLine(tailArr: Array[Byte], tailStart: Int, tailLen: Int): String = {
+      if tailLen > 0 then append(tailArr, tailStart, tailLen)
+      val effectiveLen = if len > 0 && buf(len - 1) == '\r'.toByte then len - 1 else len
+      val line =
+        if effectiveLen == 0 then ""
+        else new String(buf, 0, effectiveLen, StandardCharsets.UTF_8)
+      len = 0
+      if buf.length > ShrinkThresholdBytes then buf = Array.emptyByteArray
+      line
+    }
+
+    def finishAndRelease(): String = {
+      val effectiveLen = if len > 0 && buf(len - 1) == '\r'.toByte then len - 1 else len
+      val line =
+        if effectiveLen == 0 then ""
+        else new String(buf, 0, effectiveLen, StandardCharsets.UTF_8)
+      clearAndRelease()
+      line
+    }
+
+    def clearAndRelease(): Unit = {
+      len = 0
+      buf = Array.emptyByteArray
+    }
+
+    private def grow(required: Int): Unit = {
+      val startCap = math.max(buf.length, math.min(InitialBufferCapacity, maxLineBytes))
+
+      @tailrec
+      def nextCapacity(current: Long): Int =
+        if current >= required.toLong then current.toInt
+        else nextCapacity(math.min(current * 2L, maxLineBytes.toLong))
+
+      val newCap = nextCapacity(startCap.toLong)
+      val next = new Array[Byte](newCap)
+      if len > 0 then System.arraycopy(buf, 0, next, 0, len)
+      buf = next
+    }
+  }
+
   /** Splits an upstream byte stream into UTF-8 lines while enforcing a strict per-line byte ceiling so a
     * hostile or newline-free upstream cannot exhaust JVM heap.
     */
@@ -34,45 +95,6 @@ private[infrastructure] object KsqlStreamFraming {
         else new String(arr, start, effectiveLen, StandardCharsets.UTF_8)
       }
 
-    def toMultiChunkLine(
-        acc: Vector[Chunk.ArraySlice[Byte]],
-        accLen: Int,
-        tailArr: Array[Byte],
-        tailStart: Int,
-        tailLen: Int
-    ): String = {
-      val totalLen = accLen + tailLen
-      if totalLen == 0 then ""
-      else {
-        val lastByte =
-          if tailLen > 0 then tailArr(tailStart + tailLen - 1)
-          else {
-            val last = acc.last
-            last.values(last.offset + last.length - 1)
-          }
-        val effectiveLen = if lastByte == '\r'.toByte then totalLen - 1 else totalLen
-        if effectiveLen == 0 then ""
-        else {
-          val buf = new Array[Byte](effectiveLen)
-
-          @tailrec
-          def copyAcc(idx: Int, pos: Int): Int =
-            if idx >= acc.size || pos >= effectiveLen then pos
-            else {
-              val slice = acc(idx)
-              val n = math.min(slice.length, effectiveLen - pos)
-              System.arraycopy(slice.values, slice.offset, buf, pos, n)
-              copyAcc(idx + 1, pos + n)
-            }
-
-          val copied = copyAcc(0, 0)
-          val remaining = effectiveLen - copied
-          if remaining > 0 then System.arraycopy(tailArr, tailStart, buf, copied, remaining)
-          new String(buf, 0, effectiveLen, StandardCharsets.UTF_8)
-        }
-      }
-    }
-
     def frameTooLarge: KuiError =
       InfrastructureError.Remote(
         ErrorCode.UpstreamKsql,
@@ -82,11 +104,10 @@ private[infrastructure] object KsqlStreamFraming {
 
     def processChunk(
         chunk: Chunk[Byte],
-        acc: Vector[Chunk.ArraySlice[Byte]],
-        accLen: Int,
+        acc: LineBuffer,
         tail: Stream[F, Byte]
     ): Pull[F, Either[KuiError, String], Unit] =
-      if chunk.isEmpty then go(tail, acc, accLen)
+      if chunk.isEmpty then go(tail, acc)
       else {
         val slice = chunk.toArraySlice[Byte]
         val arr = slice.values
@@ -94,60 +115,61 @@ private[infrastructure] object KsqlStreamFraming {
         val out = List.newBuilder[Either[KuiError, String]]
 
         @tailrec
-        def scan(
-            start: Int,
-            curAcc: Vector[Chunk.ArraySlice[Byte]],
-            curAccLen: Int
-        ): (Vector[Chunk.ArraySlice[Byte]], Int, Boolean) =
-          if start >= end then (curAcc, curAccLen, false)
+        def scan(start: Int): Boolean =
+          if start >= end then false
           else {
             val nlPos = indexOfNewline(arr, start, end)
             if nlPos >= 0 then {
               val segLen = nlPos - start
-              if curAccLen.toLong + segLen.toLong > maxBytes then {
+              if acc.length.toLong + segLen.toLong > maxBytes then {
+                acc.clearAndRelease()
                 val _ = out += Left(frameTooLarge)
-                (Vector.empty, 0, true)
+                true
               } else {
                 val line =
-                  if curAccLen == 0 then toSingleSliceLine(arr, start, segLen)
-                  else toMultiChunkLine(curAcc, curAccLen, arr, start, segLen)
+                  if acc.length == 0 then toSingleSliceLine(arr, start, segLen)
+                  else acc.finishLine(arr, start, segLen)
                 val _ = out += Right(line)
-                scan(nlPos + 1, Vector.empty, 0)
+                scan(nlPos + 1)
               }
             } else {
               val remLen = end - start
-              val nextLen = curAccLen.toLong + remLen.toLong
-              if nextLen > maxBytes then {
+              if acc.length.toLong + remLen.toLong > maxBytes then {
+                acc.clearAndRelease()
                 val _ = out += Left(frameTooLarge)
-                (Vector.empty, 0, true)
-              } else (curAcc :+ Chunk.ArraySlice(arr, start, remLen), nextLen.toInt, false)
+                true
+              } else {
+                acc.append(arr, start, remLen)
+                false
+              }
             }
           }
 
-        val scanned = scan(slice.offset, acc, accLen)
+        val overflowed = scan(slice.offset)
         val lines = out.result()
-        val overflowed = scanned._3
-        if lines.isEmpty then if overflowed then Pull.done else go(tail, scanned._1, scanned._2)
+        if lines.isEmpty then if overflowed then Pull.done else go(tail, acc)
         else if overflowed then Pull.output(Chunk.from(lines))
-        else Pull.output(Chunk.from(lines)) >> go(tail, scanned._1, scanned._2)
+        else Pull.output(Chunk.from(lines)) >> go(tail, acc)
       }
 
     def go(
         stream: Stream[F, Byte],
-        acc: Vector[Chunk.ArraySlice[Byte]],
-        accLen: Int
+        acc: LineBuffer
     ): Pull[F, Either[KuiError, String], Unit] =
       stream.pull.uncons.flatMap {
         case None =>
-          if accLen == 0 then Pull.done
-          else if acc.size == 1 then {
-            val slice = acc.head
-            Pull.output1(Right(toSingleSliceLine(slice.values, slice.offset, slice.length)))
-          } else Pull.output1(Right(toMultiChunkLine(acc, accLen, Array.emptyByteArray, 0, 0)))
+          if acc.length == 0 then {
+            acc.clearAndRelease()
+            Pull.done
+          } else Pull.output1(Right(acc.finishAndRelease()))
         case Some((chunk, tail)) =>
-          processChunk(chunk, acc, accLen, tail)
+          processChunk(chunk, acc, tail)
       }
 
-    in => go(in, Vector.empty, 0).stream
+    in =>
+      Stream.suspend {
+        val acc = new LineBuffer(maxLineBytes)
+        go(in, acc).stream
+      }
   }
 }

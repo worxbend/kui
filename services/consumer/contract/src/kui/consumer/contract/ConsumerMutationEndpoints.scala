@@ -6,7 +6,7 @@ import sttp.tapir.json.circe.jsonBody
 import kui.consumer.contract.dto.*
 import kui.consumer.contract.dto.ConsumerCodecs.given
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
-import kui.contracts.{ErrorEnvelope, KuiEndpoint}
+import kui.contracts.{ErrorEnvelope, KernelSchemas, KuiEndpoint}
 import kui.kernel.{ClusterId, GroupId, TopicName}
 import kui.security.SignedPrincipal
 import kui.security.rbac.{Action, Resource}
@@ -63,6 +63,14 @@ object ConsumerMutationEndpoints {
 
   private def groupBase: EndpointInput[(ClusterId, GroupId)] =
     clustersBase / clusterIdPath / GroupsSegment / groupIdPath
+
+  private def relabeledTopicQuery(base: Codec.PlainCodec[TopicName]): EndpointInput.Query[TopicName] = {
+    given Codec.PlainCodec[TopicName] = KernelSchemas.forField(TopicParam)(base)
+    query[TopicName](TopicParam).description("Delete this group's committed offsets for this topic")
+  }
+
+  private val topicQuery: EndpointInput.Query[TopicName] =
+    relabeledTopicQuery(summon[Codec.PlainCodec[TopicName]])
 
   /** What a reset would do. Changes nothing.
     *
@@ -181,7 +189,7 @@ object ConsumerMutationEndpoints {
       .mutation(DeleteOffsetsOperation, destructive = true)
       .delete
       .in(groupBase / OffsetsSegment)
-      .in(query[TopicName](TopicParam).description("Delete this group's committed offsets for this topic"))
+      .in(topicQuery)
       .out(jsonBody[DeletedOffsetsDto])
       .name("consumer.offsets.delete")
       .attribute(

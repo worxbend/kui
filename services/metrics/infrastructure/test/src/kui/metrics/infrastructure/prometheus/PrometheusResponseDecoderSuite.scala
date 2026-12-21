@@ -231,7 +231,15 @@ final class PrometheusResponseDecoderSuite extends FunSuite {
   }
 
   test("compact extreme timestamp exponents are rejected without exponent-sized expansion") {
-    List("1e100000", "-1e100000", "1e-100000").foreach { timestamp =>
+    List(
+      "1e100000",
+      "-1e100000",
+      "1e-100000",
+      (Instant.MIN.getEpochSecond - 1L).toString,
+      (Instant.MAX.getEpochSecond + 1L).toString,
+      Long.MaxValue.toString,
+      Long.MinValue.toString
+    ).foreach { timestamp =>
       val body =
         s"""{"status":"success","data":{"resultType":"vector","result":[{
            |"metric":{},"value":[$timestamp,"1"]}]}}""".stripMargin
@@ -240,6 +248,29 @@ final class PrometheusResponseDecoderSuite extends FunSuite {
         Left(PrometheusDecodeProblem.InvalidSample),
         timestamp
       )
+    }
+  }
+
+  test("exact integral and boundary timestamps decode identically through the fast and fractional paths") {
+    val cases = List(
+      Instant.MIN.getEpochSecond.toString -> Instant.MIN,
+      "0" -> Instant.EPOCH,
+      "1725624000" -> Instant.ofEpochSecond(1725624000L),
+      "1725624000.0" -> Instant.ofEpochSecond(1725624000L),
+      "1725624000.0000000000" -> Instant.ofEpochSecond(1725624000L),
+      "1725624000.5" -> Instant.ofEpochSecond(1725624000L, 500_000_000L),
+      "-0.1" -> Instant.ofEpochSecond(-1L, 900_000_000L),
+      Instant.MAX.getEpochSecond.toString -> Instant.ofEpochSecond(Instant.MAX.getEpochSecond)
+    )
+
+    cases.foreach { case (ts, expected) =>
+      val body =
+        s"""{"status":"success","data":{"resultType":"vector","result":[{
+           |"metric":{},"value":[$ts,"1"]}]}}""".stripMargin
+      val decoded = PrometheusResponseDecoder
+        .decodeInstant(body, retrievedAt, defaultLimits)
+        .fold(problem => fail(s"$ts failed: $problem"), identity)
+      assertEquals(decoded.result.series.head.sample.at.instant, expected, ts)
     }
   }
 

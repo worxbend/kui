@@ -473,4 +473,92 @@ final class GroupMutationsSuite extends ScalaCheckSuite {
     assertEquals(committed, Right(()))
     assertEquals(refused.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
   }
+
+  test(
+    "mutation logs and NotFound skip reasons sanitize and bound GroupId values without altering Kafka calls"
+  ) {
+    val injectedRaw =
+      "evil-group\r\nFAKE INFO line\u001b[31m\u2028\u2029-" + ("x" * 200)
+    val injectedGroup = GroupId.unsafe(injectedRaw)
+    val targets = Set(partition(0))
+    val seenGroupNames = new CopyOnWriteArrayList[String]()
+
+    val admin = Proxy
+      .newProxyInstance(
+        getClass.getClassLoader,
+        Array(classOf[Admin]),
+        new InvocationHandler {
+          def invoke(proxy: Any, method: Method, args: Array[AnyRef] | Null): AnyRef =
+            method.getName match {
+              case "alterConsumerGroupOffsets" =>
+                val group = args.head.asInstanceOf[String]
+                val _ = seenGroupNames.add(group)
+                alterResult(None)
+              case "deleteConsumerGroupOffsets" =>
+                val group = args.head.asInstanceOf[String]
+                val parts = args(1).asInstanceOf[java.util.Set[KafkaTopicPartition]].asScala.toSet
+                val _ = seenGroupNames.add(group)
+                deleteOffsetsResult(parts, Some(new GroupNotEmptyException("active")))
+              case "deleteConsumerGroups" =>
+                val ids = args.head.asInstanceOf[java.util.Collection[String]].asScala.toList
+                ids.foreach { id =>
+                  val _ = seenGroupNames.add(id)
+                }
+                val futures: java.util.Map[String, KafkaFuture[Void]] = ids
+                  .map(id => id -> KuiTestAdminResults.failed[Void](new GroupIdNotFoundException(id)))
+                  .toMap
+                  .asJava
+                KuiTestAdminResults.deleteConsumerGroups(futures)
+              case other =>
+                throw new AssertionError(s"unexpected Admin call: $other")
+            }
+        }
+      )
+      .asInstanceOf[Admin]
+
+    val program = for {
+      logger <- FakeStructuredLogger[IO]
+      port = KafkaGroupAdmin[IO](StubAdmin.pool(admin), Some(logger))
+      alterRes <- port.alterOffsets(connection, injectedGroup, Map(partition(0) -> Offset.unsafe(5L)))
+      deleteOffsetsRes <- port.deleteOffsets(connection, injectedGroup, targets)
+      deleteGroupsRes <- port.deleteGroups(connection, List(injectedGroup))
+      logs <- logger.entries
+    } yield (alterRes, deleteOffsetsRes, deleteGroupsRes, logs)
+
+    val (alterRes, deleteOffsetsRes, deleteGroupsRes, logs) = program.unsafeRunSync()
+
+    assertEquals(alterRes, Right(()))
+    assertEquals(deleteOffsetsRes.left.map(_.code), Left(ErrorCode.GroupNotEmpty))
+    assertEquals(seenGroupNames.asScala.toList, List(injectedRaw, injectedRaw, injectedRaw))
+
+    val infoLogs = logs.filter(_.level == "info")
+    assertEquals(infoLogs.size, 4, infoLogs.toString)
+    infoLogs.foreach { entry =>
+      assert(!entry.message.contains('\r'), s"raw CR leaked into log: ${entry.message}")
+      assert(!entry.message.contains('\n'), s"raw LF leaked into log: ${entry.message}")
+      assert(!entry.message.contains('\u001b'), s"raw ESC leaked into log: ${entry.message}")
+      assert(!entry.message.contains('\u2028'), s"raw U+2028 leaked into log: ${entry.message}")
+      assert(!entry.message.contains('\u2029'), s"raw U+2029 leaked into log: ${entry.message}")
+      assert(entry.message.contains("\\r\\n"), s"expected escaped CRLF in log: ${entry.message}")
+      assert(entry.message.contains("\\u001b"), s"expected escaped ESC in log: ${entry.message}")
+      assert(entry.message.contains("\\u2028"), s"expected escaped U+2028 in log: ${entry.message}")
+      assert(
+        entry.message.contains(s"(${injectedRaw.length} chars)"),
+        s"expected bounded preview: ${entry.message}"
+      )
+    }
+
+    deleteGroupsRes match {
+      case Right(batch) =>
+        batch.skipped.get(injectedGroup) match {
+          case Some(SkipReason.NotFound(detail)) =>
+            assert(!detail.contains('\n') && !detail.contains('\r') && !detail.contains('\u001b'), detail)
+            assert(!detail.contains('\u2028') && !detail.contains('\u2029'), detail)
+            assert(detail.contains("\\r\\n"), detail)
+            assert(detail.contains(s"(${injectedRaw.length} chars)"), detail)
+          case other => fail(s"expected SkipReason.NotFound, got $other")
+        }
+      case Left(err) => fail(s"expected per-group NotFound skip, got $err")
+    }
+  }
 }

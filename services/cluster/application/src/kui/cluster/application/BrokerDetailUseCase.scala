@@ -1,5 +1,7 @@
 package kui.cluster.application
 
+import scala.util.control.NonFatal
+
 import cats.data.NonEmptyList
 import cats.effect.kernel.Temporal
 import cats.syntax.all.*
@@ -64,6 +66,12 @@ object BrokerDetailUseCase {
 
       private val context: Map[String, String] =
         Map("service.name" -> ClusterService.Id.value, "operation" -> Operation)
+
+      private def safeLog(effect: => F[Unit]): F[Unit] =
+        Temporal[F].unit.flatMap { _ =>
+          try effect.recover { case NonFatal(_) => () }
+          catch { case NonFatal(_) => Temporal[F].unit }
+        }
 
       def brokers(cluster: ClusterId): F[Either[KuiError, BrokerList]] =
         resolved(cluster).flatMap {
@@ -143,15 +151,15 @@ object BrokerDetailUseCase {
                 // cluster that has never answered at all produces a `Left` here.
                 fallbackDirs(view, broker, error) match {
                   case Some((dirs, freshness)) =>
-                    logger
-                      .warn(
+                    safeLog(
+                      logger.warn(
                         context ++ Map(
                           "cluster.id" -> profile.id.value,
                           "broker.id" -> broker.value.toString,
                           "error.code" -> error.code.wire
                         )
                       )("the live log-directory read failed; serving the last snapshot")
-                      .as(Right((profile.ref, dirs, freshness)))
+                    ).as(Right((profile.ref, dirs, freshness)))
 
                   case None => error.asLeft[(ClusterRef, List[LogDir], SnapshotFreshness)].pure[F]
                 }

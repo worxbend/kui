@@ -1,12 +1,12 @@
 package kui.metrics.infrastructure.prometheus
 
+import java.math.{BigDecimal as JavaBigDecimal, RoundingMode as JavaRoundingMode}
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.time.{DateTimeException, Instant}
+import java.time.Instant
 
-import scala.annotation.nowarn
+import scala.annotation.{nowarn, tailrec}
 import scala.concurrent.duration.FiniteDuration
-import scala.util.Try
 
 /** A bounded, stable name for one server-owned logical query.
   *
@@ -83,32 +83,36 @@ opaque type PrometheusTimestamp = Instant
 
 object PrometheusTimestamp {
   private val NanosPerSecond: BigDecimal = BigDecimal(1000000000)
-  private val MinimumUnixSeconds: BigDecimal = BigDecimal(Instant.MIN.getEpochSecond)
-  private val MaximumUnixSecondsExclusive: BigDecimal = BigDecimal(Instant.MAX.getEpochSecond) + 1
+  private[prometheus] val MinEpochSecond: Long = Instant.MIN.getEpochSecond
+  private[prometheus] val MaxEpochSecond: Long = Instant.MAX.getEpochSecond
+  private val MinUnixSecondsJbd: JavaBigDecimal = JavaBigDecimal.valueOf(MinEpochSecond)
+  private val MaxUnixSecondsExclusiveJbd: JavaBigDecimal = JavaBigDecimal.valueOf(MaxEpochSecond + 1L)
 
   def fromInstant(instant: Instant): PrometheusTimestamp = instant
 
+  /** Fast path for exact integer epoch seconds already parsed as `Long`. */
+  private[prometheus] def fromExactEpochSecond(
+      epochSecond: Long
+  ): Either[PrometheusProtocolProblem, PrometheusTimestamp] =
+    if epochSecond < MinEpochSecond || epochSecond > MaxEpochSecond then
+      Left(PrometheusProtocolProblem.TimestampOutOfRange)
+    else Right(Instant.ofEpochSecond(epochSecond))
+
   /** Converts an untrusted JSON timestamp without passing through `Double` and losing precision. */
   def fromUnixSeconds(raw: BigDecimal): Either[PrometheusProtocolProblem, PrometheusTimestamp] = {
-    val significantScale = raw.bigDecimal.stripTrailingZeros.scale
-
-    if raw < MinimumUnixSeconds || raw >= MaximumUnixSecondsExclusive then
+    val bd = raw.bigDecimal
+    if bd.compareTo(MinUnixSecondsJbd) < 0 || bd.compareTo(MaxUnixSecondsExclusiveJbd) >= 0 then
       Left(PrometheusProtocolProblem.TimestampOutOfRange)
-    else if significantScale > 9 then Left(PrometheusProtocolProblem.TimestampPrecision)
     else {
-      val seconds = raw.setScale(0, BigDecimal.RoundingMode.FLOOR)
-      val nanos = (raw - seconds) * NanosPerSecond
-
-      (seconds.toBigIntExact, nanos.toBigIntExact) match {
-        case (_, None) => Left(PrometheusProtocolProblem.TimestampPrecision)
-        case (Some(epochSecond), Some(nanosecond))
-            if epochSecond.isValidLong && nanosecond.isValidInt && nanosecond >= 0 && nanosecond < 1000000000 =>
-          Try(Instant.ofEpochSecond(epochSecond.longValue, nanosecond.longValue)).toEither.left.map {
-            case _: DateTimeException => PrometheusProtocolProblem.TimestampOutOfRange
-            case _: ArithmeticException => PrometheusProtocolProblem.TimestampOutOfRange
-            case _ => PrometheusProtocolProblem.TimestampOutOfRange
-          }
-        case _ => Left(PrometheusProtocolProblem.TimestampOutOfRange)
+      val stripped = bd.stripTrailingZeros
+      val significantScale = stripped.scale
+      if significantScale > 9 then Left(PrometheusProtocolProblem.TimestampPrecision)
+      else if significantScale <= 0 then Right(Instant.ofEpochSecond(stripped.longValueExact()))
+      else {
+        val floored = stripped.setScale(0, JavaRoundingMode.FLOOR)
+        val epochSecond = floored.longValueExact()
+        val nanosecond = stripped.subtract(floored).movePointRight(9).intValueExact()
+        Right(Instant.ofEpochSecond(epochSecond, nanosecond.toLong))
       }
     }
   }
@@ -161,27 +165,78 @@ object SampleValue {
 
   final case class NonFinite(kind: NonFiniteKind) extends SampleValue
 
-  private val Decimal = "^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$".r
+  private val ScanInvalid: Int = 0
+  private val ScanLexicalZero: Int = 1
+  private val ScanNonZero: Int = 2
+
+  private val NaNResult: Either[PrometheusProtocolProblem, SampleValue] =
+    Right(NonFinite(NonFiniteKind.NaN))
+  private val PosInfResult: Either[PrometheusProtocolProblem, SampleValue] =
+    Right(NonFinite(NonFiniteKind.PositiveInfinity))
+  private val NegInfResult: Either[PrometheusProtocolProblem, SampleValue] =
+    Right(NonFinite(NonFiniteKind.NegativeInfinity))
+  private val InvalidSampleResult: Either[PrometheusProtocolProblem, SampleValue] =
+    Left(PrometheusProtocolProblem.InvalidSampleValue)
 
   def finite(value: Double): Either[PrometheusProtocolProblem, Finite] =
     Either.cond(value.isFinite, new Finite(value), PrometheusProtocolProblem.InvalidSampleValue)
 
   def parse(raw: String): Either[PrometheusProtocolProblem, SampleValue] = raw match {
-    case "NaN" => Right(NonFinite(NonFiniteKind.NaN))
-    case "Inf" | "+Inf" => Right(NonFinite(NonFiniteKind.PositiveInfinity))
-    case "-Inf" => Right(NonFinite(NonFiniteKind.NegativeInfinity))
-    case Decimal() =>
-      raw.toDoubleOption
-        .filter(value => value != 0.0 || isLexicalZero(raw))
-        .toRight(PrometheusProtocolProblem.InvalidSampleValue)
-        .flatMap(finite)
-    case _ => Left(PrometheusProtocolProblem.InvalidSampleValue)
+    case "NaN" => NaNResult
+    case "Inf" | "+Inf" => PosInfResult
+    case "-Inf" => NegInfResult
+    case _ =>
+      val scanned = scanDecimal(raw)
+      if scanned == ScanInvalid then InvalidSampleResult
+      else {
+        val value = java.lang.Double.parseDouble(raw)
+        if !value.isFinite || (value == 0.0 && scanned != ScanLexicalZero) then InvalidSampleResult
+        else Right(new Finite(value))
+      }
   }
 
-  private def isLexicalZero(raw: String): Boolean =
-    !raw
-      .takeWhile(character => character != 'e' && character != 'E')
-      .exists(character => character >= '1' && character <= '9')
+  /** Zero-allocation ASCII decimal scanner matching
+    * `^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$` while tracking whether any mantissa digit
+    * is non-zero (`isLexicalZero` check).
+    */
+  private def scanDecimal(raw: String): Int = {
+    val len = raw.length
+    if len == 0 then ScanInvalid
+    else {
+      val first = raw.charAt(0)
+      val start = if first == '+' || first == '-' then 1 else 0
+
+      @tailrec
+      def scanExp(index: Int, hasDigits: Boolean, result: Int): Int =
+        if index >= len then if hasDigits then result else ScanInvalid
+        else {
+          val c = raw.charAt(index)
+          if c >= '0' && c <= '9' then scanExp(index + 1, hasDigits = true, result)
+          else ScanInvalid
+        }
+
+      @tailrec
+      def scanMantissa(index: Int, seenDot: Boolean, hasDigits: Boolean, nonZero: Boolean): Int =
+        if index >= len then
+          if !hasDigits then ScanInvalid
+          else if nonZero then ScanNonZero
+          else ScanLexicalZero
+        else {
+          val c = raw.charAt(index)
+          if c >= '0' && c <= '9' then scanMantissa(index + 1, seenDot, hasDigits = true, nonZero || c != '0')
+          else if c == '.' && !seenDot then scanMantissa(index + 1, seenDot = true, hasDigits, nonZero)
+          else if (c == 'e' || c == 'E') && hasDigits then {
+            val next = index + 1
+            val expStart =
+              if next < len && (raw.charAt(next) == '+' || raw.charAt(next) == '-') then next + 1
+              else next
+            scanExp(expStart, hasDigits = false, if nonZero then ScanNonZero else ScanLexicalZero)
+          } else ScanInvalid
+        }
+
+      scanMantissa(start, seenDot = false, hasDigits = false, nonZero = false)
+    }
+  }
 
   given CanEqual[SampleValue, SampleValue] = CanEqual.derived
 }

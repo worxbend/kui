@@ -43,14 +43,12 @@ final class BrowserConstantsSuite extends FunSuite {
   }
 
   test("generated browser constants do not depend on the host locale") {
-    val previous = Locale.getDefault
-    try {
-      Locale.setDefault(Locale.ROOT)
+    BrowserConstantsSuite.withDefaultLocale(Locale.ROOT) {
       val expected = BrowserConstants.render(ErrorCode.values.toList)
 
       Locale.setDefault(Locale.forLanguageTag("tr-TR"))
       assertEquals(BrowserConstants.render(ErrorCode.values.toList), expected)
-    } finally Locale.setDefault(previous)
+    }
   }
 
   test("a mismatch refuses the whole rendering rather than emitting a list the browser misreads") {
@@ -401,17 +399,28 @@ final class BrowserConstantsSuite extends FunSuite {
       val _ = Files.createDirectories(target.getParent)
       val _ = Files.writeString(target, "// existing\n", StandardCharsets.UTF_8)
       val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("---------"))
-      try
-        if !Files.isReadable(target) then {
-          val checked = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
-          assertEquals(checked.status, 1, checked.message)
-          assertEquals(BrowserConstantsMain.exitStatus(checked), Some(1))
-          assertEquals(checked.write, None)
-          assert(checked.message.contains("failed to read"), checked.message)
-        }
-      finally {
+      try {
+        assume(!Files.isReadable(target), "root/non-POSIX filesystem ignores 000 permissions")
+        val checked = BrowserConstantsMain.run(Array(target.toString, "--check"), root)
+        assertEquals(checked.status, 1, checked.message)
+        assertEquals(BrowserConstantsMain.exitStatus(checked), Some(1))
+        assertEquals(checked.write, None)
+        assert(checked.message.contains("failed to read"), checked.message)
+      } finally {
         val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rw-r--r--"))
       }
     }
   }
+}
+
+private object BrowserConstantsSuite {
+
+  def withDefaultLocale[A](locale: Locale)(body: => A): A =
+    synchronized {
+      val previous = Locale.getDefault
+      try {
+        Locale.setDefault(locale)
+        body
+      } finally Locale.setDefault(previous)
+    }
 }

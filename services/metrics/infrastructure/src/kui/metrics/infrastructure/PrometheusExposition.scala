@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.Locale
 
 import scala.annotation.tailrec
-import scala.util.matching.Regex
+import scala.collection.mutable.{HashSet, ListBuffer}
 
 import kui.metrics.domain.{BrokerSample, PurgatoryQueue, TopicProducer}
 
@@ -144,22 +144,27 @@ object PrometheusExposition {
   private val NetworkProcessorIdleToken: String = s"_$NetworkProcessorIdle"
   private val PurgatorySizeToken: String = s"_$PurgatorySize"
 
-  /** `name{a="1",b="2"} 12.5 1699999999999` — the value's trailing timestamp is optional and unused: KUI
-    * stamps a sample with the instant it asked, because an exporter's clock is not the one the axis is drawn
-    * against.
-    */
-  private val Line: Regex = """^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([^\s]+)(?:\s+[^\s]+)?\s*$""".r
-
   /** Every sample the body carried, in the order it carried them. Unreadable lines are dropped rather than
     * failing the body: a single malformed line in a three-hundred-family exposition is one metric lost, and
     * refusing the whole scrape over it would lose the other two hundred and ninety-nine.
     */
-  def parse(body: String): List[PrometheusSample] =
-    body.linesIterator
-      .map(_.trim)
-      .filter(line => line.nonEmpty && !line.startsWith("#"))
-      .flatMap(sampleOf)
-      .toList
+  def parse(body: String): List[PrometheusSample] = {
+    val out = ListBuffer.empty[PrometheusSample]
+    val cursor = new LineCursor
+    val len = body.length
+
+    @tailrec
+    def loop(lineStart: Int): List[PrometheusSample] =
+      if lineStart >= len then out.toList
+      else {
+        val nl = body.indexOf('\n', lineStart)
+        val lineEnd = if nl < 0 then len else nl
+        parseLineInto(body, lineStart, lineEnd, cursor, out)
+        if nl < 0 then out.toList else loop(nl + 1)
+      }
+
+    loop(0)
+  }
 
   /** Everything this body says about the broker as of `at`, or the reason it says nothing at all.
     *
@@ -172,7 +177,20 @@ object PrometheusExposition {
     * request percentiles gets a throughput chart and a latency card that says why it has nothing.
     */
   def brokerSampleAt(at: Instant, body: String): Either[String, BrokerSample] = {
-    val acc = body.linesIterator.foldLeft(BrokerAccumulator.Empty)(accumulateLine)
+    val acc = new MutableBrokerAccumulator
+    val cursor = new LineCursor
+    val len = body.length
+
+    @tailrec
+    def loop(lineStart: Int): Unit =
+      if lineStart < len then {
+        val nl = body.indexOf('\n', lineStart)
+        val lineEnd = if nl < 0 then len else nl
+        accumulateLine(acc, body, lineStart, lineEnd, cursor)
+        if nl >= 0 then loop(nl + 1)
+      }
+
+    loop(0)
 
     val sample = BrokerSample(
       at = at,
@@ -183,14 +201,13 @@ object PrometheusExposition {
       fetchP99Millis = acc.fetchP99Millis,
       requestHandlerIdleRatio = acc.requestHandlerIdleRatio,
       networkProcessorIdleRatio = acc.networkProcessorIdleRatio,
-      purgatory = acc.purgatoryReversed.reverse.sortBy(_.operation),
+      purgatory = acc.purgatory.toList.sortBy(_.operation),
       // The family is present exactly when *some* `BytesInPerSec` line was served, aggregate or slice. That
       // separates "the whitelist omits this family entirely" from "the family is here and carries no topic
       // line" — which is as far as an exposition can separate anything, because a broker with no producers
       // and a ruleset with no per-topic rule serve the same bytes. Both were seen on a live broker; the
       // second fact travels as an empty list and the card's sentence names both of its causes.
-      topicBytesInPerSecond =
-        Option.when(acc.hasBytesInFamily)(acc.topicBytesInReversed.reverse.sortBy(_.topic))
+      topicBytesInPerSecond = Option.when(acc.hasBytesInFamily)(acc.topicBytesIn.toList.sortBy(_.topic))
     )
 
     if !sample.isEmpty then Right(sample)
@@ -209,45 +226,29 @@ object PrometheusExposition {
 
   // -----------------------------------------------------------------------------------------------
 
-  final private case class BrokerAccumulator(
-      sampleCount: Int,
-      bytesInPerSecond: Option[Double],
-      hasBytesInFamily: Boolean,
-      topicBytesInReversed: List[TopicProducer],
-      seenTopics: Set[String],
-      bytesOutPerSecond: Option[Double],
-      recordsPerSecond: Option[Double],
-      produceP99Millis: Option[Double],
-      fetchP99Millis: Option[Double],
-      requestHandlerIdleRatio: Option[Double],
-      networkProcessorIdleRatio: Option[Double],
-      purgatoryReversed: List[PurgatoryQueue],
-      seenPurgatoryOperations: Set[String]
-  )
-
-  private object BrokerAccumulator {
-    val Empty: BrokerAccumulator = BrokerAccumulator(
-      sampleCount = 0,
-      bytesInPerSecond = None,
-      hasBytesInFamily = false,
-      topicBytesInReversed = Nil,
-      seenTopics = Set.empty,
-      bytesOutPerSecond = None,
-      recordsPerSecond = None,
-      produceP99Millis = None,
-      fetchP99Millis = None,
-      requestHandlerIdleRatio = None,
-      networkProcessorIdleRatio = None,
-      purgatoryReversed = Nil,
-      seenPurgatoryOperations = Set.empty
-    )
+  final private class MutableBrokerAccumulator {
+    var sampleCount: Int = 0
+    var bytesInPerSecond: Option[Double] = None
+    var hasBytesInFamily: Boolean = false
+    val topicBytesIn: ListBuffer[TopicProducer] = ListBuffer.empty
+    val seenTopics: HashSet[String] = HashSet.empty
+    var bytesOutPerSecond: Option[Double] = None
+    var recordsPerSecond: Option[Double] = None
+    var produceP99Millis: Option[Double] = None
+    var fetchP99Millis: Option[Double] = None
+    var requestHandlerIdleRatio: Option[Double] = None
+    var networkProcessorIdleRatio: Option[Double] = None
+    val purgatory: ListBuffer[PurgatoryQueue] = ListBuffer.empty
+    val seenPurgatoryOperations: HashSet[String] = HashSet.empty
   }
 
-  final private case class RawFiniteLine(
-      name: String,
-      rawLabels: Option[String],
-      value: Double
-  )
+  final private class LineCursor {
+    var nameStart: Int = 0
+    var nameEnd: Int = 0
+    var labelsStart: Int = -1
+    var labelsEnd: Int = -1
+    var value: Double = Double.NaN
+  }
 
   final private case class ParsedMetricLine(
       nameLower: String,
@@ -267,165 +268,312 @@ object PrometheusExposition {
       nameLower.contains(attributeToken) || attrLabelLower.contains(attribute)
   }
 
-  private def parseFiniteLine(line: String): Option[RawFiniteLine] =
-    line match {
-      case Line(name, rawLabels, rawValue) =>
-        // `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute
-        // that has not been populated since the broker started reads as `NaN`, and a counter an exporter
-        // could not read reads as `+Inf`. Charting either is the fabricated figure this product exists not
-        // to draw.
-        rawValue.toDoubleOption
-          .filter(value => !value.isNaN && !value.isInfinite)
-          .map(value => RawFiniteLine(name, Option(rawLabels).filter(_.nonEmpty), value))
-      case _ => None
+  /** Linear, non-backtracking scanner for the Prometheus exposition line grammar:
+    * `^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+([^\s]+)(?:\s+[^\s]+)?\s*$`
+    *
+    * Populates `cursor` and returns `true` when the trimmed line carries a valid metric name, optional label
+    * block, and finite IEEE-754 double value; returns `false` for comments, blank lines, malformed lines, or
+    * non-finite values (`NaN`, `+Inf`, `-Inf`, overflow).
+    */
+  private def scanFiniteLine(
+      body: String,
+      lineStart: Int,
+      lineEnd: Int,
+      cursor: LineCursor
+  ): Boolean = {
+    val start = trimStart(body, lineStart, lineEnd)
+    val end = trimEnd(body, start, lineEnd)
+    if start >= end || body.charAt(start) == '#' || !isMetricNameStart(body.charAt(start)) then false
+    else {
+      val nameEnd = scanMetricNameEnd(body, start + 1, end)
+      if nameEnd >= end then false
+      else {
+        val afterName = body.charAt(nameEnd)
+        if afterName == '{' then scanBracedLine(body, start, nameEnd, end, cursor)
+        else if isSpace(afterName) then scanUnbracedLine(body, start, nameEnd, end, cursor)
+        else false
+      }
+    }
+  }
+
+  private def scanBracedLine(
+      body: String,
+      nameStart: Int,
+      nameEnd: Int,
+      end: Int,
+      cursor: LineCursor
+  ): Boolean = {
+    val labelOpenEnd = nameEnd + 1
+    val tok1Start = scanNonSpaceBackward(body, labelOpenEnd, end)
+    if tok1Start <= labelOpenEnd || !isSpace(body.charAt(tok1Start - 1)) then false
+    else {
+      val beforeTok1 = skipSpacesBackward(body, labelOpenEnd, tok1Start)
+      if beforeTok1 > labelOpenEnd && body.charAt(beforeTok1 - 1) == '}' then {
+        val parsed = parseFiniteDoubleOrNaN(body.substring(tok1Start, end))
+        if java.lang.Double.isNaN(parsed) then false
+        else {
+          cursor.nameStart = nameStart
+          cursor.nameEnd = nameEnd
+          cursor.labelsStart = labelOpenEnd
+          cursor.labelsEnd = beforeTok1 - 1
+          cursor.value = parsed
+          true
+        }
+      } else if beforeTok1 <= labelOpenEnd then false
+      else {
+        val tok2Start = scanNonSpaceBackward(body, labelOpenEnd, beforeTok1)
+        if tok2Start <= labelOpenEnd || !isSpace(body.charAt(tok2Start - 1)) then false
+        else {
+          val beforeTok2 = skipSpacesBackward(body, labelOpenEnd, tok2Start)
+          if beforeTok2 > labelOpenEnd && body.charAt(beforeTok2 - 1) == '}' then {
+            val parsed = parseFiniteDoubleOrNaN(body.substring(tok2Start, beforeTok1))
+            if java.lang.Double.isNaN(parsed) then false
+            else {
+              cursor.nameStart = nameStart
+              cursor.nameEnd = nameEnd
+              cursor.labelsStart = labelOpenEnd
+              cursor.labelsEnd = beforeTok2 - 1
+              cursor.value = parsed
+              true
+            }
+          } else false
+        }
+      }
+    }
+  }
+
+  private def scanUnbracedLine(
+      body: String,
+      nameStart: Int,
+      nameEnd: Int,
+      end: Int,
+      cursor: LineCursor
+  ): Boolean = {
+    val valStart = skipSpacesForward(body, nameEnd + 1, end)
+    val valEnd = scanNonSpaceForward(body, valStart, end)
+    if valStart >= valEnd then false
+    else {
+      val afterVal = skipSpacesForward(body, valEnd, end)
+      val validTail =
+        if afterVal >= end then true
+        else {
+          val tsEnd = scanNonSpaceForward(body, afterVal, end)
+          skipSpacesForward(body, tsEnd, end) >= end
+        }
+      if !validTail then false
+      else {
+        val parsed = parseFiniteDoubleOrNaN(body.substring(valStart, valEnd))
+        if java.lang.Double.isNaN(parsed) then false
+        else {
+          cursor.nameStart = nameStart
+          cursor.nameEnd = nameEnd
+          cursor.labelsStart = -1
+          cursor.labelsEnd = -1
+          cursor.value = parsed
+          true
+        }
+      }
+    }
+  }
+
+  /** `NaN`, `+Inf` and `-Inf` are legal exposition values and are not measurements: a JMX attribute that has
+    * not been populated since the broker started reads as `NaN`, and a counter an exporter could not read
+    * reads as `+Inf`. Charting either is the fabricated figure this product exists not to draw.
+    */
+  private def parseFiniteDoubleOrNaN(raw: String): Double =
+    try {
+      val parsed = java.lang.Double.parseDouble(raw)
+      if java.lang.Double.isFinite(parsed) then parsed else Double.NaN
+    } catch {
+      case _: NumberFormatException => Double.NaN
     }
 
-  private def isCandidateMetric(nameLower: String): Boolean = {
-    val isRate = nameLower.endsWith(RateSuffix)
-    (isRate && (nameLower.contains(BrokerTopicMetrics) || nameLower.contains(RequestHandlerPool))) ||
-    (nameLower.endsWith(P99Suffix) && nameLower.contains(RequestMetrics)) ||
-    nameLower.contains(SocketServer) ||
-    nameLower.contains(DelayedOperationPurgatory)
+  private def parseLineInto(
+      body: String,
+      lineStart: Int,
+      lineEnd: Int,
+      cursor: LineCursor,
+      out: ListBuffer[PrometheusSample]
+  ): Unit =
+    if scanFiniteLine(body, lineStart, lineEnd, cursor) then {
+      val name = body.substring(cursor.nameStart, cursor.nameEnd)
+      val labels =
+        if cursor.labelsStart < 0 || cursor.labelsStart == cursor.labelsEnd then Map.empty[String, String]
+        else labelsOf(body, cursor.labelsStart, cursor.labelsEnd)
+      val _ = out += PrometheusSample(name, labels, cursor.value)
+    }
+
+  private inline def toAsciiLower(c: Char): Char =
+    if c >= 'A' && c <= 'Z' then (c + 32).toChar else c
+
+  private def endsWithLowerAscii(s: String, start: Int, end: Int, lowerSuffix: String): Boolean = {
+    val suffixLen = lowerSuffix.length
+    if end - start < suffixLen then false
+    else {
+      val offset = end - suffixLen
+
+      @tailrec
+      def loop(i: Int): Boolean =
+        if i >= suffixLen then true
+        else if toAsciiLower(s.charAt(offset + i)) == lowerSuffix.charAt(i) then loop(i + 1)
+        else false
+
+      loop(0)
+    }
   }
 
-  private def accumulateLine(acc: BrokerAccumulator, rawLine: String): BrokerAccumulator = {
-    val line = rawLine.trim
-    if line.isEmpty || line.startsWith("#") then acc
-    else
-      parseFiniteLine(line) match {
-        case None => acc
-        case Some(raw) =>
-          val counted = acc.copy(sampleCount = acc.sampleCount + 1)
-          val nameLower = raw.name.toLowerCase(Locale.ROOT)
-          if !isCandidateMetric(nameLower) then counted
-          else
-            raw.rawLabels.fold(Option(Map.empty[String, String]))(labelsOfStrict) match {
-              case None => counted
-              case Some(labels) =>
-                val parsed = ParsedMetricLine(
-                  nameLower = nameLower,
-                  labels = labels,
-                  attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT)),
-                  value = raw.value
-                )
-                accumulateCandidate(counted, parsed)
-            }
-      }
+  private def containsLowerAscii(s: String, start: Int, end: Int, lowerNeedle: String): Boolean = {
+    val needleLen = lowerNeedle.length
+    val lastStart = end - needleLen
+    if lastStart < start then false
+    else {
+      val firstChar = lowerNeedle.charAt(0)
+
+      @tailrec
+      def matchAt(pos: Int, j: Int): Boolean =
+        if j >= needleLen then true
+        else if toAsciiLower(s.charAt(pos + j)) == lowerNeedle.charAt(j) then matchAt(pos, j + 1)
+        else false
+
+      @tailrec
+      def search(pos: Int): Boolean =
+        if pos > lastStart then false
+        else if toAsciiLower(s.charAt(pos)) == firstChar && matchAt(pos, 1) then true
+        else search(pos + 1)
+
+      search(start)
+    }
   }
+
+  private def isCandidateMetric(s: String, nameStart: Int, nameEnd: Int): Boolean = {
+    val isRate = endsWithLowerAscii(s, nameStart, nameEnd, RateSuffix)
+    (isRate && (containsLowerAscii(s, nameStart, nameEnd, BrokerTopicMetrics) ||
+      containsLowerAscii(s, nameStart, nameEnd, RequestHandlerPool))) ||
+    (endsWithLowerAscii(s, nameStart, nameEnd, P99Suffix) &&
+      containsLowerAscii(s, nameStart, nameEnd, RequestMetrics)) ||
+    containsLowerAscii(s, nameStart, nameEnd, SocketServer) ||
+    containsLowerAscii(s, nameStart, nameEnd, DelayedOperationPurgatory)
+  }
+
+  private def accumulateLine(
+      acc: MutableBrokerAccumulator,
+      body: String,
+      lineStart: Int,
+      lineEnd: Int,
+      cursor: LineCursor
+  ): Unit =
+    if scanFiniteLine(body, lineStart, lineEnd, cursor) then {
+      acc.sampleCount += 1
+      if isCandidateMetric(body, cursor.nameStart, cursor.nameEnd) then {
+        val strictLabels =
+          if cursor.labelsStart < 0 || cursor.labelsStart == cursor.labelsEnd then
+            Some(Map.empty[String, String])
+          else labelsOfStrict(body, cursor.labelsStart, cursor.labelsEnd)
+
+        strictLabels.foreach { labels =>
+          val parsed = ParsedMetricLine(
+            nameLower = body.substring(cursor.nameStart, cursor.nameEnd).toLowerCase(Locale.ROOT),
+            labels = labels,
+            attrLabelLower = labelOf(labels, AttributeLabel).map(_.toLowerCase(Locale.ROOT)),
+            value = cursor.value
+          )
+          accumulateCandidate(acc, parsed)
+        }
+      }
+    }
 
   private def accumulateCandidate(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator = {
-    val afterBrokerTopic = accumulateBrokerTopic(acc, line)
-    val afterRequest = accumulateRequestLatency(afterBrokerTopic, line)
-    val afterHandlerPool = accumulateHandlerPool(afterRequest, line)
-    val afterSocketServer = accumulateSocketServer(afterHandlerPool, line)
-    accumulatePurgatory(afterSocketServer, line)
+  ): Unit = {
+    accumulateBrokerTopic(acc, line)
+    accumulateRequestLatency(acc, line)
+    accumulateHandlerPool(acc, line)
+    accumulateSocketServer(acc, line)
+    accumulatePurgatory(acc, line)
   }
 
   private def accumulateBrokerTopic(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.isRate || !line.nameLower.contains(BrokerTopicMetrics) then acc
-    else {
-      val afterBytesIn = accumulateBytesIn(acc, line)
-      val afterBytesOut =
-        if afterBytesIn.bytesOutPerSecond.isEmpty &&
-          line.hasAttribute(BytesOutToken, BytesOut) &&
-          hasNoDimensions(line.labels)
-        then afterBytesIn.copy(bytesOutPerSecond = Some(line.value))
-        else afterBytesIn
+  ): Unit =
+    if line.isRate && line.nameLower.contains(BrokerTopicMetrics) then {
+      accumulateBytesIn(acc, line)
+      if acc.bytesOutPerSecond.isEmpty &&
+        line.hasAttribute(BytesOutToken, BytesOut) &&
+        hasNoDimensions(line.labels)
+      then acc.bytesOutPerSecond = Some(line.value)
 
-      if afterBytesOut.recordsPerSecond.isEmpty &&
+      if acc.recordsPerSecond.isEmpty &&
         line.hasAttribute(MessagesInToken, MessagesIn) &&
         hasNoDimensions(line.labels)
-      then afterBytesOut.copy(recordsPerSecond = Some(line.value))
-      else afterBytesOut
+      then acc.recordsPerSecond = Some(line.value)
     }
 
   private def accumulateBytesIn(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.hasAttribute(BytesInToken, BytesIn) then acc
-    else {
-      val nextBytesIn =
-        if acc.bytesInPerSecond.isEmpty && hasNoDimensions(line.labels) then Some(line.value)
-        else acc.bytesInPerSecond
-      singleDimensionValue(line.labels, TopicLabel) match {
-        case Some(topic) if !acc.seenTopics.contains(topic) =>
-          acc.copy(
-            bytesInPerSecond = nextBytesIn,
-            hasBytesInFamily = true,
-            topicBytesInReversed = TopicProducer(topic, line.value) :: acc.topicBytesInReversed,
-            seenTopics = acc.seenTopics + topic
-          )
-        case _ =>
-          acc.copy(
-            bytesInPerSecond = nextBytesIn,
-            hasBytesInFamily = true
-          )
+  ): Unit =
+    if line.hasAttribute(BytesInToken, BytesIn) then {
+      acc.hasBytesInFamily = true
+      if acc.bytesInPerSecond.isEmpty && hasNoDimensions(line.labels) then
+        acc.bytesInPerSecond = Some(line.value)
+      singleDimensionValue(line.labels, TopicLabel).foreach { topic =>
+        if acc.seenTopics.add(topic) then {
+          val _ = acc.topicBytesIn += TopicProducer(topic, line.value)
+        }
       }
     }
 
   private def accumulateRequestLatency(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.nameLower.endsWith(P99Suffix) ||
-      !line.nameLower.contains(RequestMetrics) ||
-      (acc.produceP99Millis.isDefined && acc.fetchP99Millis.isDefined) ||
-      !line.hasAttribute(TotalTimeMsToken, TotalTimeMs)
-    then acc
-    else
+  ): Unit =
+    if line.nameLower.endsWith(P99Suffix) &&
+      line.nameLower.contains(RequestMetrics) &&
+      (acc.produceP99Millis.isEmpty || acc.fetchP99Millis.isEmpty) &&
+      line.hasAttribute(TotalTimeMsToken, TotalTimeMs)
+    then
       singleDimensionValue(line.labels, RequestLabel).map(_.toLowerCase(Locale.ROOT)) match {
         case Some(ProduceRequest) if acc.produceP99Millis.isEmpty =>
-          acc.copy(produceP99Millis = Some(line.value))
+          acc.produceP99Millis = Some(line.value)
         case Some(FetchRequest) if acc.fetchP99Millis.isEmpty =>
-          acc.copy(fetchP99Millis = Some(line.value))
-        case _ => acc
+          acc.fetchP99Millis = Some(line.value)
+        case _ => ()
       }
 
   private def accumulateHandlerPool(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.isRate ||
-      !line.nameLower.contains(RequestHandlerPool) ||
-      acc.requestHandlerIdleRatio.isDefined ||
-      !line.hasAttribute(RequestHandlerIdleToken, RequestHandlerIdle) ||
-      !hasNoDimensions(line.labels)
-    then acc
-    else acc.copy(requestHandlerIdleRatio = Some(line.value))
+  ): Unit =
+    if line.isRate &&
+      line.nameLower.contains(RequestHandlerPool) &&
+      acc.requestHandlerIdleRatio.isEmpty &&
+      line.hasAttribute(RequestHandlerIdleToken, RequestHandlerIdle) &&
+      hasNoDimensions(line.labels)
+    then acc.requestHandlerIdleRatio = Some(line.value)
 
   private def accumulateSocketServer(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.nameLower.contains(SocketServer) ||
-      acc.networkProcessorIdleRatio.isDefined ||
-      !line.hasAttribute(NetworkProcessorIdleToken, NetworkProcessorIdle) ||
-      !hasNoDimensions(line.labels)
-    then acc
-    else acc.copy(networkProcessorIdleRatio = Some(line.value))
+  ): Unit =
+    if line.nameLower.contains(SocketServer) &&
+      acc.networkProcessorIdleRatio.isEmpty &&
+      line.hasAttribute(NetworkProcessorIdleToken, NetworkProcessorIdle) &&
+      hasNoDimensions(line.labels)
+    then acc.networkProcessorIdleRatio = Some(line.value)
 
   private def accumulatePurgatory(
-      acc: BrokerAccumulator,
+      acc: MutableBrokerAccumulator,
       line: ParsedMetricLine
-  ): BrokerAccumulator =
-    if !line.nameLower.contains(DelayedOperationPurgatory) ||
-      !line.hasAttribute(PurgatorySizeToken, PurgatorySize)
-    then acc
-    else
-      singleDimensionValue(line.labels, DelayedOperationLabel) match {
-        case Some(operation) if !acc.seenPurgatoryOperations.contains(operation) =>
-          acc.copy(
-            purgatoryReversed = PurgatoryQueue(operation, Math.round(line.value)) :: acc.purgatoryReversed,
-            seenPurgatoryOperations = acc.seenPurgatoryOperations + operation
-          )
-        case _ => acc
+  ): Unit =
+    if line.nameLower.contains(DelayedOperationPurgatory) &&
+      line.hasAttribute(PurgatorySizeToken, PurgatorySize)
+    then
+      singleDimensionValue(line.labels, DelayedOperationLabel).foreach { operation =>
+        if acc.seenPurgatoryOperations.add(operation) then {
+          val _ = acc.purgatory += PurgatoryQueue(operation, Math.round(line.value))
+        }
       }
 
   /** One label's value, whatever case the exporter spelled the key in.
@@ -460,15 +608,6 @@ object PrometheusExposition {
     loop(None)
   }
 
-  private def sampleOf(line: String): Option[PrometheusSample] =
-    parseFiniteLine(line).map(parsed =>
-      PrometheusSample(
-        parsed.name,
-        parsed.rawLabels.fold(Map.empty[String, String])(labelsOf),
-        parsed.value
-      )
-    )
-
   /** The label set between a sample's braces: `a="1",b="2",` read left to right in one pass.
     *
     * ==Why a scanner and not a regular expression==
@@ -491,60 +630,57 @@ object PrometheusExposition {
     * earlier one, as `toMap` did. A malformed tail ends the scan and keeps the labels already read: one bad
     * label costs the labels after it, never the line's value.
     */
-  private def labelsOf(raw: String): Map[String, String] = {
+  private def labelsOf(raw: String, from: Int, to: Int): Map[String, String] = {
     @tailrec
     def labelsFrom(at: Int, read: Map[String, String]): Map[String, String] =
-      labelAt(raw, skipSeparators(raw, at)) match {
+      labelAt(raw, skipSeparators(raw, at, to), to) match {
         case Some(ScannedLabel(name, value, next)) => labelsFrom(next, read + (name -> unescape(value)))
         case None => read
       }
 
-    labelsFrom(0, Map.empty)
+    labelsFrom(from, Map.empty)
   }
 
   /** Strict counterpart of [[labelsOf]] for [[brokerSampleAt]]: rejects any label block that stops before
     * consuming the entire brace body so a truncated/malformed dimension tail can never turn a sliced metric
     * into a broker-wide aggregate.
     */
-  private def labelsOfStrict(raw: String): Option[Map[String, String]] = {
+  private def labelsOfStrict(raw: String, from: Int, to: Int): Option[Map[String, String]] = {
     @tailrec
     def labelsFrom(at: Int, read: Map[String, String]): Option[Map[String, String]] = {
-      val pos = skipSeparators(raw, at)
-      if pos == raw.length then Some(read)
+      val pos = skipSeparators(raw, at, to)
+      if pos == to then Some(read)
       else
-        labelAt(raw, pos) match {
+        labelAt(raw, pos, to) match {
           case Some(ScannedLabel(name, value, next)) => labelsFrom(next, read + (name -> unescape(value)))
           case None => None
         }
     }
 
-    labelsFrom(0, Map.empty)
+    labelsFrom(from, Map.empty)
   }
 
   /** One label read from `raw`: its name, its still-escaped value, and the index past its closing quote. */
   final private case class ScannedLabel(name: String, value: String, next: Int)
 
-  /** What separates a label's name from its value. */
-  private val ValueOpening: String = "=\""
-
   /** The label starting exactly at `start`, or `None` when the text there is not a well-formed label. */
-  private def labelAt(raw: String, start: Int): Option[ScannedLabel] =
-    if start >= raw.length || !isLabelNameStart(raw.charAt(start)) then None
+  private def labelAt(raw: String, start: Int, endLimit: Int): Option[ScannedLabel] =
+    if start >= endLimit || !isLabelNameStart(raw.charAt(start)) then None
     else {
-      val end = nameEnd(raw, start + 1)
-      val valueStart = end + ValueOpening.length
+      val end = nameEnd(raw, start + 1, endLimit)
+      val valueStart = end + 2
 
-      if !raw.startsWith(ValueOpening, end) then None
+      if endLimit - end < 2 || raw.charAt(end) != '=' || raw.charAt(end + 1) != '"' then None
       else
-        closingQuote(raw, valueStart).map(close =>
+        closingQuote(raw, valueStart, endLimit).map(close =>
           ScannedLabel(raw.substring(start, end), raw.substring(valueStart, close), close + 1)
         )
     }
 
   /** The index just past the last character of a label name that has already begun before `at`. */
   @tailrec
-  private def nameEnd(raw: String, at: Int): Int =
-    if at < raw.length && isLabelNamePart(raw.charAt(at)) then nameEnd(raw, at + 1) else at
+  private def nameEnd(raw: String, at: Int, endLimit: Int): Int =
+    if at < endLimit && isLabelNamePart(raw.charAt(at)) then nameEnd(raw, at + 1, endLimit) else at
 
   /** The index of the unescaped `"` that ends a value beginning at `at`, or `None` if the value never ends.
     *
@@ -552,28 +688,65 @@ object PrometheusExposition {
     * step and neither can end the value. A backslash with nothing after it is an unterminated value.
     */
   @tailrec
-  private def closingQuote(raw: String, at: Int): Option[Int] =
-    if at >= raw.length then None
+  private def closingQuote(raw: String, at: Int, endLimit: Int): Option[Int] =
+    if at >= endLimit then None
     else
       raw.charAt(at) match {
         case '"' => Some(at)
-        case '\\' => if at + 1 < raw.length then closingQuote(raw, at + 2) else None
-        case _ => closingQuote(raw, at + 1)
+        case '\\' => if at + 1 < endLimit then closingQuote(raw, at + 2, endLimit) else None
+        case _ => closingQuote(raw, at + 1, endLimit)
       }
 
   /** The index of the first character at or after `at` that is neither a comma nor whitespace. */
   @tailrec
-  private def skipSeparators(raw: String, at: Int): Int =
-    if at < raw.length && (raw.charAt(at) == ',' || raw.charAt(at).isWhitespace) then
-      skipSeparators(raw, at + 1)
+  private def skipSeparators(raw: String, at: Int, endLimit: Int): Int =
+    if at < endLimit && (raw.charAt(at) == ',' || raw.charAt(at).isWhitespace) then
+      skipSeparators(raw, at + 1, endLimit)
     else at
 
+  @tailrec
+  private def trimStart(s: String, from: Int, to: Int): Int =
+    if from < to && s.charAt(from) <= ' ' then trimStart(s, from + 1, to) else from
+
+  @tailrec
+  private def trimEnd(s: String, from: Int, to: Int): Int =
+    if to > from && s.charAt(to - 1) <= ' ' then trimEnd(s, from, to - 1) else to
+
+  private inline def isSpace(c: Char): Boolean =
+    c == ' ' || c == '\t' || c == '\n' || c == '\u000b' || c == '\f' || c == '\r'
+
+  private inline def isMetricNameStart(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+
+  private inline def isMetricNamePart(c: Char): Boolean =
+    isMetricNameStart(c) || (c >= '0' && c <= '9')
+
+  @tailrec
+  private def scanMetricNameEnd(s: String, at: Int, end: Int): Int =
+    if at < end && isMetricNamePart(s.charAt(at)) then scanMetricNameEnd(s, at + 1, end) else at
+
+  @tailrec
+  private def skipSpacesForward(s: String, at: Int, end: Int): Int =
+    if at < end && isSpace(s.charAt(at)) then skipSpacesForward(s, at + 1, end) else at
+
+  @tailrec
+  private def scanNonSpaceForward(s: String, at: Int, end: Int): Int =
+    if at < end && !isSpace(s.charAt(at)) then scanNonSpaceForward(s, at + 1, end) else at
+
+  @tailrec
+  private def skipSpacesBackward(s: String, min: Int, at: Int): Int =
+    if at > min && isSpace(s.charAt(at - 1)) then skipSpacesBackward(s, min, at - 1) else at
+
+  @tailrec
+  private def scanNonSpaceBackward(s: String, min: Int, at: Int): Int =
+    if at > min && !isSpace(s.charAt(at - 1)) then scanNonSpaceBackward(s, min, at - 1) else at
+
   /** `[a-zA-Z_]`, spelled out because `Char.isLetter` would admit every alphabet Unicode has. */
-  private def isLabelNameStart(c: Char): Boolean =
+  private inline def isLabelNameStart(c: Char): Boolean =
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 
   /** `[a-zA-Z0-9_]`. */
-  private def isLabelNamePart(c: Char): Boolean =
+  private inline def isLabelNamePart(c: Char): Boolean =
     isLabelNameStart(c) || (c >= '0' && c <= '9')
 
   /** The three escapes the format defines inside a label value, decoded in a single left-to-right pass so an

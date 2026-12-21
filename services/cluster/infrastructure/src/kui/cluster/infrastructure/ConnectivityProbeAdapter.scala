@@ -4,6 +4,7 @@ import java.net.InetAddress
 import java.util.Locale
 
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Resource}
 import cats.effect.std.Semaphore
@@ -47,7 +48,10 @@ final class ConnectivityProbeAdapter[F[_]] private (
       admin: Resource[F, adm.ClusterAdmin[F]],
       logger: StructuredLogger[F]
   )(using Async[F]) =
-    this(admin, logger, None, UrlPolicy.Dev, host => Async[F].blocking(InetAddress.getAllByName(host)))
+    this(admin, logger, None, UrlPolicy.Dev, host => Async[F].interruptible(InetAddress.getAllByName(host)))
+
+  private def safeLog(effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
 
   def probe(profile: ClusterProfile): F[Connectivity] = {
     val bound = ConnectivityProbeAdapter.timeoutFor(profile)
@@ -61,15 +65,15 @@ final class ConnectivityProbeAdapter[F[_]] private (
               policyRefused(profile)
 
             case UrlBootstrapPolicy.PolicyVerdict.Unresolvable =>
-              logger
-                .info(Map("cluster.id" -> profile.id.value))(
+              safeLog(
+                logger.info(Map("cluster.id" -> profile.id.value))(
                   "connectivity probe could not resolve bootstrap host"
                 )
-                .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+              ).as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
 
             case UrlBootstrapPolicy.PolicyVerdict.Allowed(resolved) =>
               val connection = ConnectivityProbeAdapter.clampedConnection(profile, bound, resolved)
-              admin.use(_.describeCluster(connection)).flatMap {
+              admin.use(client => Async[F].defer(client.describeCluster(connection))).flatMap {
                 case Right(_) => Async[F].pure(Connectivity.Reachable)
                 case Left(error) => refused(profile, bound, error)
               }
@@ -84,21 +88,21 @@ final class ConnectivityProbeAdapter[F[_]] private (
         // An exception this far out is a defect in `libs/kafka`, not an answer about the cluster; it is
         // still not allowed to take a dashboard row down, so it is recorded and reported as unreachable.
         case Left(failure) =>
-          logger
-            .warn(
+          safeLog(
+            logger.warn(
               s"the connectivity probe for cluster ${profile.id.value} raised " +
                 failure.getClass.getName
             )
-            .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+          ).as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
       }
   }
 
   private def policyRefused(profile: ClusterProfile): F[Connectivity] =
-    logger
-      .warn(Map("cluster.id" -> profile.id.value))(
+    safeLog(
+      logger.warn(Map("cluster.id" -> profile.id.value))(
         "connectivity probe refused by URL policy"
       )
-      .as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
+    ).as(Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect))
 
   private def withBulkhead[A](effect: F[A]): F[A] =
     bulkhead.fold(effect)(_.permit.use(_ => effect))
@@ -111,9 +115,9 @@ final class ConnectivityProbeAdapter[F[_]] private (
       bound: FiniteDuration,
       error: KuiError
   ): F[Connectivity] =
-    logger
-      .info(s"cluster ${profile.id.value} is not reachable: ${error.code.wire}")
-      .as(ConnectivityProbeAdapter.verdictOf(error, bound))
+    safeLog(
+      logger.info(s"cluster ${profile.id.value} is not reachable: ${error.code.wire}")
+    ).as(ConnectivityProbeAdapter.verdictOf(error, bound))
 }
 
 object ConnectivityProbeAdapter {
@@ -144,7 +148,7 @@ object ConnectivityProbeAdapter {
       logger,
       maxConcurrentProbes,
       urlPolicy,
-      host => Async[F].blocking(resolve(host))
+      host => Async[F].interruptible(resolve(host))
     )
 
   private[infrastructure] def resourceWithEffectResolver[F[_]: Async](

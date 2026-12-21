@@ -598,7 +598,4 @@ object ClusterSecurityConfig {
         case Some(other) => problem(s"ssl.$which.type", s"'$other' is not PKCS12, JKS or PEM").invalidNel
       }
   }
-
-  /** Wraps a single problem, for callers outside this object that need the same shape. */
-  private[config] def one(problem: ConfigProblem): NonEmptyList[ConfigProblem] = NonEmptyList.one(problem)
 }

@@ -7,7 +7,7 @@ import kui.consumer.contract.dto.*
 import kui.consumer.contract.dto.ConsumerCodecs.given
 import kui.contracts.consumer.{GroupSortField, TopicConsumersDto}
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
-import kui.contracts.{ErrorEnvelope, KuiEndpoint}
+import kui.contracts.{ErrorEnvelope, KernelSchemas, KuiEndpoint}
 import kui.kernel.group.GroupState
 import kui.kernel.{ClusterId, GroupId, SortOrder, TopicName}
 import kui.security.SignedPrincipal
@@ -98,8 +98,27 @@ object ConsumerEndpoints {
   private val groupIdPath: EndpointInput[GroupId] =
     path[GroupId](GroupIdParam).description("The consumer group id, as Kafka knows it")
 
-  private val topicPath: EndpointInput[TopicName] =
+  private def relabeledTopicPath(base: Codec.PlainCodec[TopicName]): EndpointInput[TopicName] = {
+    given Codec.PlainCodec[TopicName] = KernelSchemas.forField(TopicParam)(base)
     path[TopicName](TopicParam).description("The topic name")
+  }
+
+  private val topicPath: EndpointInput[TopicName] =
+    relabeledTopicPath(summon[Codec.PlainCodec[TopicName]])
+
+  private val directionQuery: EndpointInput.Query[SortOrder] = {
+    given Codec.PlainCodec[SortOrder] = KernelSchemas.sortOrderCodec(DirectionParam)
+    query[SortOrder](DirectionParam).description("Which way to sort").default(SortOrder.Asc)
+  }
+
+  private def relabeledGroupQuery(base: Codec.PlainCodec[GroupId]): EndpointInput.Query[Set[GroupId]] = {
+    given Codec.PlainCodec[GroupId] = KernelSchemas.forField(GroupParam)(base)
+    query[Set[GroupId]](GroupParam)
+      .description("Only these groups; repeat the parameter. Empty means every group on the cluster")
+  }
+
+  private val groupQuery: EndpointInput.Query[Set[GroupId]] =
+    relabeledGroupQuery(summon[Codec.PlainCodec[GroupId]])
 
   /** The list parameters, as one input.
     *
@@ -129,7 +148,7 @@ object ConsumerEndpoints {
           .description("Which column to sort by")
           .default(GroupSortField.Default)
       )
-      .and(query[SortOrder](DirectionParam).description("Which way to sort").default(SortOrder.Asc))
+      .and(directionQuery)
       .and(query[Int](PageParam).description("Which page, numbered from one").default(DefaultPage))
       .and(
         query[Int](PageSizeParam)
@@ -209,10 +228,7 @@ object ConsumerEndpoints {
   ] =
     KuiEndpoint.internal.get
       .in(clustersBase / clusterIdPath / GroupsSegment / LagSegment)
-      .in(
-        query[Set[GroupId]](GroupParam)
-          .description("Only these groups; repeat the parameter. Empty means every group on the cluster")
-      )
+      .in(groupQuery)
       .in(
         query[Option[String]](SinceParam)
           .description(

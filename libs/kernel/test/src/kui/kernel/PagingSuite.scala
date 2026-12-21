@@ -130,9 +130,44 @@ final class PagingSuite extends ScalaCheckSuite {
   }
 
   test("a page token must be non-empty and no larger than 32 KiB") {
-    assert(PageToken.from("").isLeft)
-    assert(PageToken.from("x" * (32 * 1024 + 1)).isLeft)
+    assertEquals(
+      PageToken.from(""),
+      Left(ValidationError.Format("pageToken", "1 to 32768 characters", ""))
+    )
+    val oversized = "x" * (32 * 1024 + 1)
+    assertEquals(
+      PageToken.from(oversized),
+      Left(ValidationError.Format("pageToken", "1 to 32768 characters", oversized))
+    )
+    assertEquals(PageToken.from("x" * (32 * 1024)).map(_.value.length), Right(32 * 1024))
     assertEquals(PageToken.from("abc").map(_.value), Right("abc"))
+  }
+
+  test("a page token rejects blank strings, control characters, and Unicode line separators") {
+    List(" ", "   ", "\t", "\u2000", "\u3000").foreach { blank =>
+      assertEquals(
+        PageToken.from(blank),
+        Left(ValidationError.Format("pageToken", "a non-blank value", blank)),
+        clue = s"blank token '$blank'"
+      )
+    }
+
+    List(
+      "tok\r\nX-Injected: 1",
+      "tok\nnext",
+      "tok\rnext",
+      "tok\u0000",
+      "tok\u001b[31m",
+      "tok\u007f",
+      "tok\u2028",
+      "tok\u2029"
+    ).foreach { unsafe =>
+      assertEquals(
+        PageToken.from(unsafe),
+        Left(ValidationError.Format("pageToken", "free of control characters and line separators", unsafe)),
+        clue = s"unsafe token '$unsafe'"
+      )
+    }
   }
 
   test("sort order has a stable lowercase wire form in both directions") {

@@ -1611,4 +1611,66 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
         assert(releasesCalled >= 3, s"expected failing span release to be exercised, got $releasesCalled")
     }
   }
+
+  test("UpstreamRejection satisfies equals, hashCode, copy, unapply, and clean cause invariants") {
+    val errA = InfrastructureError.Unreachable("cluster", "refused by the URL policy")
+    val errB = InfrastructureError.Timeout("cluster", 200L)
+
+    val upstream = SttpServiceClient.UpstreamRejection(errA)
+    val constructed = new SttpServiceClient.UpstreamRejection(errA)
+    val local = SttpServiceClient.localRefusal(errA)
+    val local2 = SttpServiceClient.localRefusal(errA)
+
+    assertEquals(upstream.isLocalRefusal, false)
+    assertEquals(constructed.isLocalRefusal, false)
+    assertEquals(local.isLocalRefusal, true)
+
+    // Reflexivity, symmetry, and hashCode consistency across equal instances.
+    assertEquals(upstream, constructed)
+    assertEquals(upstream.hashCode(), constructed.hashCode())
+    assertEquals(local, local2)
+    assertEquals(local.hashCode(), local2.hashCode())
+
+    // Substitutability: differing isLocalRefusal must not compare equal.
+    assertNotEquals(upstream, local)
+    assertNotEquals(local, upstream)
+
+    // copy preserves isLocalRefusal both with default and replaced error.
+    val localCopySame = local.copy()
+    assertEquals(localCopySame.isLocalRefusal, true)
+    assertEquals(localCopySame, local)
+
+    val localCopyNewErr = local.copy(error = errB)
+    assertEquals(localCopyNewErr.isLocalRefusal, true)
+    assertEquals(localCopyNewErr.error, errB)
+    assertEquals(localCopyNewErr, SttpServiceClient.localRefusal(errB))
+
+    val upstreamCopyNewErr = upstream.copy(error = errB)
+    assertEquals(upstreamCopyNewErr.isLocalRefusal, false)
+    assertEquals(upstreamCopyNewErr, SttpServiceClient.UpstreamRejection(errB))
+
+    // No synthetic Throwable cause leaks into getCause or stack traces.
+    assertEquals(Option(upstream.getCause), None)
+    assertEquals(Option(local.getCause), None)
+
+    // Extractor & Product compatibility.
+    val extractedUpstream = (upstream: Throwable) match {
+      case SttpServiceClient.UpstreamRejection(extracted) => extracted
+      case other => fail(s"expected UpstreamRejection match, got $other")
+    }
+    val extractedLocal = (local: Throwable) match {
+      case SttpServiceClient.UpstreamRejection(extracted) => extracted
+      case other => fail(s"expected local UpstreamRejection match, got $other")
+    }
+    assertEquals(extractedUpstream, errA)
+    assertEquals(extractedLocal, errA)
+    assertEquals(local.productPrefix, "UpstreamRejection")
+    assertEquals(local.productArity, 2)
+    assertEquals(local.productElement(0), errA)
+    assertEquals(local.productElement(1), true)
+    assertEquals(local.productElementName(0), "error")
+    assertEquals(local.productElementName(1), "isLocalRefusal")
+    assert(local.toString.contains("isLocalRefusal = true"), local.toString)
+    assert(!upstream.toString.contains("isLocalRefusal"), upstream.toString)
+  }
 }

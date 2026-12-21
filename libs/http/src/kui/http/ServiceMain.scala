@@ -1,6 +1,7 @@
 package kui.http
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.Applicative
 import cats.effect.kernel.{Clock, Resource}
@@ -120,6 +121,19 @@ object ServiceMain {
     ): Resource[IO, Serving]
   }
 
+  /** Like [[Wiring]], with the deployment's resolved [[UrlPolicy]] supplied alongside the loaded config so
+    * composition roots do not have to re-read `sys.env` and can be exercised with an injected environment.
+    */
+  trait PolicyWiring {
+    def apply(
+        config: KuiConfig,
+        urlPolicy: UrlPolicy,
+        telemetry: Telemetry[IO],
+        principals: PrincipalCodec[IO],
+        logger: StructuredLogger[IO]
+    ): Resource[IO, Serving]
+  }
+
   /** Runs a service until the process is asked to stop.
     *
     * `useForever` is what holds it open: the server is a `Resource`, so the shutdown that cancels this fiber
@@ -133,18 +147,48 @@ object ServiceMain {
     *   the process's command line, so `--kui.server.port=9090` works the same way in every service.
     */
   def run(serviceName: String, args: List[String], wiring: Wiring): IO[ExitCode] =
-    IO.delay(sys.env).flatMap { environment =>
-      // The same address rule the gateway's `Main` applies, and for the same reason. Loading with the
-      // default policy refuses every loopback and private-network URL, which in a service process means a
-      // schema registry at `http://schema-registry:8081` — the ordinary arrangement inside a Compose
-      // network or a Kubernetes namespace — cannot be configured at all, however the operator sets
-      // `KUI_ALLOW_PRIVATE_UPSTREAMS`. The relaxation stays an environment variable so that it is visible
-      // in one place to anyone auditing the process (ADR-019, `ARCHITECTURE.md` §14).
-      KuiConfigSource.loadFrom[IO](args, files = Nil, environment, UrlPolicy.fromEnv(environment)).flatMap {
-        case Left(errors) => refuseToStart(configProblems(serviceName, errors))
-        case Right(loaded) => start(serviceName, loaded, environment, wiring)
-      }
+    runWithPolicy(
+      serviceName,
+      args,
+      (config, _, telemetry, principals, logger) => wiring(config, telemetry, principals, logger)
+    )
+
+  /** Runs a service like [[run]], passing the resolved [[UrlPolicy]] derived once from `sys.env` into both
+    * configuration loading and `wiring`.
+    */
+  def runWithPolicy(serviceName: String, args: List[String], wiring: PolicyWiring): IO[ExitCode] =
+    IO.delay(sys.env).flatMap(environment => runFrom(serviceName, args, environment, wiring))
+
+  /** Environment-injected entry point shared by [[run]] and [[runWithPolicy]].
+    *
+    * Derives `UrlPolicy.fromEnv(environment)` once and supplies that exact policy to both
+    * [[KuiConfigSource.loadFrom]] and `wiring`, so config loading and outbound clients always agree and
+    * startup paths can be tested without mutating global process environment variables.
+    */
+  def runFrom(
+      serviceName: String,
+      args: List[String],
+      environment: Map[String, String],
+      wiring: PolicyWiring
+  ): IO[ExitCode] = {
+    // The same address rule the gateway's `Main` applies, and for the same reason. Loading with the
+    // default policy refuses every loopback and private-network URL, which in a service process means a
+    // schema registry at `http://schema-registry:8081` — the ordinary arrangement inside a Compose
+    // network or a Kubernetes namespace — cannot be configured at all, however the operator sets
+    // `KUI_ALLOW_PRIVATE_UPSTREAMS`. The relaxation stays an environment variable so that it is visible
+    // in one place to anyone auditing the process (ADR-019, `ARCHITECTURE.md` §14).
+    val urlPolicy = UrlPolicy.fromEnv(environment)
+    KuiConfigSource.loadFrom[IO](args, files = Nil, environment, urlPolicy).flatMap {
+      case Left(errors) => refuseToStart(configProblems(serviceName, errors))
+      case Right(loaded) =>
+        start(
+          serviceName,
+          loaded,
+          environment,
+          (config, telemetry, principals, logger) => wiring(config, urlPolicy, telemetry, principals, logger)
+        )
     }
+  }
 
   private def start(
       serviceName: String,
@@ -284,16 +328,22 @@ object ServiceMain {
       )
     } yield binding
 
-  /** Wraps `logger` with [[KuiLogger.spanAware]] over this process's tracer (`kui.<context>`). */
+  /** Wraps `logger` with [[KuiLogger.spanAware]] over this process's tracer (`kui.<context>`).
+    *
+    * Any non-fatal failure acquiring the tracer falls back to the unwrapped `logger` so a telemetry fault can
+    * never block process startup or break process-wide logging.
+    */
   def spanAwareLogger(
       serviceName: String,
       telemetry: Telemetry[IO],
       logger: StructuredLogger[IO]
   ): IO[StructuredLogger[IO]] =
-    telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}").map { tracer =>
-      given Tracer[IO] = tracer
-      KuiLogger.spanAware[IO](logger)
-    }
+    IO.defer(telemetry.tracer(s"kui.${KuiInterceptors.contextOf(serviceName)}"))
+      .map { tracer =>
+        given Tracer[IO] = tracer
+        KuiLogger.spanAware[IO](logger)
+      }
+      .recover { case NonFatal(_) => logger }
 
   /** Wraps the server so that stopping it says how long the drain took.
     *

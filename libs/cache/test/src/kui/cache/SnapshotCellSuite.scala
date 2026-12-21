@@ -534,43 +534,46 @@ final class SnapshotCellSuite extends KuiIOSuite {
     }
   }
 
-  test("failingMetricsDoNotBreakGetOrTerminatePeriodicRefresh") {
-    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
-      def hit(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def miss(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
+  test("failingAndSyncThrowingMetricsDoNotBreakGetOrTerminatePeriodicRefresh") {
+    def brokenMetrics(action: => IO[Unit]): CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] = action
+      def miss(cache: String, cluster: ClusterId): IO[Unit] = action
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] = action
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] = action
     }
 
-    val program = for {
-      failing <- Ref.of[IO, Boolean](true)
-      result <- cellOf(
-        failing.get.flatMap(broken =>
-          if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered")
-        ),
-        metrics = brokenMetrics
-      ).use { cell =>
-        for {
-          initial <- cell.get
-          _ <- IO.sleep(1.second)
-          offline <- cell.get
-          _ <- failing.set(false)
-          // Next periodic refresh must still fire despite `refreshFailed` having thrown.
-          _ <- IO.sleep(31.seconds)
-          online <- cell.get
-        } yield (initial, offline, online)
-      }
-    } yield result
+    val cases: List[(String, CacheMetrics[IO])] = List(
+      "raised" -> brokenMetrics(IO.raiseError(new RuntimeException("metrics down"))),
+      "sync-throw" -> brokenMetrics(throw new IllegalStateException("metrics sync throw"))
+    )
 
-    TestControl.executeEmbed(program).map { (initial, offline, online) =>
-      assertEquals(initial.status, SnapshotStatus.Initializing)
-      assert(offline.status.isOffline, s"expected Offline, got ${offline.status}")
-      assertEquals(online.status, SnapshotStatus.Online)
-      assertEquals(online.value, Some("recovered"))
+    TestControl.executeEmbed {
+      cases.traverse_ { case (label, metrics) =>
+        for {
+          failing <- Ref.of[IO, Boolean](true)
+          result <- cellOf(
+            failing.get.flatMap(broken =>
+              if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered")
+            ),
+            metrics = metrics
+          ).use { cell =>
+            for {
+              initial <- cell.get
+              _ <- IO.sleep(1.second)
+              offline <- cell.get
+              _ <- failing.set(false)
+              // Next periodic refresh must still fire despite `refreshFailed` having failed/thrown.
+              _ <- IO.sleep(31.seconds)
+              online <- cell.get
+            } yield (initial, offline, online)
+          }
+        } yield {
+          assertEquals(result._1.status, SnapshotStatus.Initializing, clue = label)
+          assert(result._2.status.isOffline, s"[$label] expected Offline, got ${result._2.status}")
+          assertEquals(result._3.status, SnapshotStatus.Online, clue = label)
+          assertEquals(result._3.value, Some("recovered"), clue = label)
+        }
+      }
     }
   }
 
@@ -657,43 +660,31 @@ final class SnapshotCellSuite extends KuiIOSuite {
   }
 
   test("unexpectedPeriodicRefreshErrorsAreLoggedWithoutKillingTheBackgroundLoop") {
-    val metricsBoom = new RuntimeException("metrics backend crashed")
-    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
-      def hit(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
-      def miss(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
-      def staleRead(cache: String, cluster: ClusterId): IO[Unit] = IO.unit
-      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] = throw metricsBoom
-    }
+    val unexpectedBoom = new RuntimeException("unexpected refresh hook crash")
 
     val program = for {
       logger <- FakeStructuredLogger[IO]
-      failing <- Ref.of[IO, Boolean](true)
-      recovered <- cellOf(
-        failing.get.flatMap(broken =>
-          if broken then IO.raiseError(new RuntimeException("upstream down")) else IO.pure("recovered")
-        ),
-        metrics = brokenMetrics,
-        log = Some(logger)
-      ).use { cell =>
-        for {
-          _ <- IO.sleep(1.second)
-          _ <- failing.set(false)
-          _ <- IO.sleep(31.seconds)
-          after <- cell.get
-        } yield after
+      attempts <- Ref.of[IO, Int](0)
+      step = attempts.getAndUpdate(_ + 1).flatMap {
+        case 0 => IO.raiseError[Unit](unexpectedBoom)
+        case _ => IO.unit
       }
+      fiber <- SnapshotCell.runPeriodicRefresh[IO](name, cluster, interval, Some(logger))(step).start
+      _ <- IO.sleep(1.second)
+      _ <- IO.sleep(31.seconds)
+      _ <- fiber.cancel
+      totalAttempts <- attempts.get
       entries <- logger.entries
-    } yield (recovered, entries)
+    } yield (totalAttempts, entries)
 
-    TestControl.executeEmbed(program).map { (recovered, entries) =>
-      assertEquals(recovered.status, SnapshotStatus.Online)
-      assertEquals(recovered.value, Some("recovered"))
+    TestControl.executeEmbed(program).map { (totalAttempts, entries) =>
+      assertEquals(totalAttempts, 2, "periodic refresh loop must continue after an unexpected error")
       val logged = entries.find(entry =>
         entry.level == "warn" &&
           entry.message.contains(s"$name periodic refresh failed unexpectedly for cluster ${cluster.value}")
       )
       assert(logged.isDefined, s"expected unexpected periodic refresh warning, got: $entries")
-      assertEquals(logged.flatMap(_.throwable), Some(metricsBoom))
+      assertEquals(logged.flatMap(_.throwable), Some(unexpectedBoom))
     }
   }
 

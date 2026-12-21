@@ -147,28 +147,46 @@ final class CacheMetricsSuite extends KuiIOSuite {
     } yield ()
   }
 
-  test("bestEffort isolates synchronous throws on direct and bound calls") {
+  test("bestEffort and direct bind isolate synchronous throws on custom CacheMetrics implementations") {
+    val calls = new AtomicInteger(0)
     val syncThrowing = new CacheMetrics[IO] {
-      def hit(cache: String, cluster: ClusterId): IO[Unit] = throw new IllegalStateException("sync hit")
-      def miss(cache: String, cluster: ClusterId): IO[Unit] = throw new IllegalStateException("sync miss")
-      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
+      def hit(cache: String, cluster: ClusterId): IO[Unit] = {
+        val _ = calls.incrementAndGet()
+        throw new IllegalStateException("sync hit")
+      }
+      def miss(cache: String, cluster: ClusterId): IO[Unit] = {
+        val _ = calls.incrementAndGet()
+        throw new IllegalStateException("sync miss")
+      }
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] = {
+        val _ = calls.incrementAndGet()
         throw new IllegalStateException("sync stale")
-      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
+      }
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] = {
+        val _ = calls.incrementAndGet()
         throw new IllegalStateException("sync refreshFailed")
+      }
     }
 
     val safe = CacheMetrics.bestEffort(syncThrowing)
+    val boundDirect = CacheMetrics.bind(syncThrowing, "custom", prodEu)
     val boundSafe = CacheMetrics.bind(safe, "custom", prodEu)
 
     for {
+      _ <- IO(assertEquals(calls.get(), 0, "bind must not eagerly invoke custom CacheMetrics"))
       _ <- safe.hit("c", prodEu)
       _ <- safe.miss("c", prodEu)
       _ <- safe.staleRead("c", prodEu)
       _ <- safe.refreshFailed("c", prodEu)
+      _ <- boundDirect.hit
+      _ <- boundDirect.miss
+      _ <- boundDirect.staleRead
+      _ <- boundDirect.refreshFailed
       _ <- boundSafe.hit
       _ <- boundSafe.miss
       _ <- boundSafe.staleRead
       _ <- boundSafe.refreshFailed
+      _ <- IO(assertEquals(calls.get(), 12))
     } yield ()
   }
 

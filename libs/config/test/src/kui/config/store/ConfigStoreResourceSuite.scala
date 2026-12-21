@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 import cats.effect.{IO, Ref, Resource}
+import cats.syntax.all.*
 import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
 
@@ -225,5 +226,43 @@ final class ConfigStoreResourceSuite extends KuiIOSuite {
     }.toSet
 
     assertEquals(observedTags.size, 10)
+  }
+
+  test("failingOrThrowingLoggerNeverAbortsEmptyStoreOrTearsDownAcquiredKafkaStore") {
+    val loggers = List(
+      "raised" -> StoreFixtures.failingLogger(IO.raiseError(new RuntimeException("logger raised"))),
+      "sync-throw" -> StoreFixtures.failingLogger(throw new IllegalStateException("logger sync throw"))
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        // 1. Empty store branch survives failing/throwing logger.
+        emptyClusters <- ConfigStoreResource
+          .resource[IO](StoreConfig.Default, "test-empty-bad-log", badLogger)
+          .use(_.list(StoreSection.Cluster))
+        // 2. Kafka acquisition branch keeps live store open and does not prematurely release it when
+        // the post-replay info log fails or throws.
+        released <- Ref.of[IO, Boolean](false)
+        openStore = (_: Unit) => Resource.make(IO.pure(ConfigStore.empty[IO]))(_ => released.set(true))
+        releasedDuringUse <- ConfigStoreResource
+          .acquireKafka[IO, Unit](
+            keyring = IO.unit,
+            bootstrap = Resource.unit[IO],
+            openStore = openStore,
+            clientId = "test-kafka-bad-log",
+            logger = badLogger
+          )
+          .use(_ => released.get)
+        releasedAfterUse <- released.get
+      } yield {
+        assertEquals(emptyClusters, Nil, clue = label)
+        assertEquals(
+          releasedDuringUse,
+          false,
+          s"[$label] live store must not be torn down when post-replay logging fails"
+        )
+        assertEquals(releasedAfterUse, true, clue = label)
+      }
+    }
   }
 }

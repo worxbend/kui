@@ -5,6 +5,8 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.Locale
 
+import scala.annotation.tailrec
+
 /** What an open event is *about*, as an equality.
   *
   * Two evaluation passes over the same unchanged cluster must produce one event and not two, and this is the
@@ -87,14 +89,16 @@ opaque type AlertEventId = String
 object AlertEventId {
 
   def of(key: AlertKey, openedAt: Instant): AlertEventId = {
+    val ruleWire = key.rule.wire
+    val subject = key.subject
     val timestamp = openedAt.toEpochMilli.toString
-    val legacySubject = if key.subject.isEmpty then ClusterSubject else key.subject
-    val legacy = s"${key.rule.wire}.$legacySubject.$timestamp"
 
-    if legacyCompatible(key.subject, legacy) then legacy
+    if subject.isEmpty then s"$ruleWire.$ClusterSubject.$timestamp"
+    else if isLegacyCompatible(ruleWire.length, subject, timestamp.length) then
+      s"$ruleWire.$subject.$timestamp"
     else {
-      val preview = sanitise(key.subject).take(MaxReadableSubject)
-      s"${key.rule.wire}.$HashNamespace.$preview.${digestOf(key.subject)}.$timestamp"
+      val preview = sanitise(subject.take(MaxReadableSubject))
+      s"$ruleWire.$HashNamespace.$preview.${digestOf(subject)}.$timestamp"
     }
   }
 
@@ -103,7 +107,7 @@ object AlertEventId {
     */
   def from(raw: String): Option[AlertEventId] = {
     val trimmed = raw.trim
-    Option.when(trimmed.nonEmpty && trimmed.length <= MaxLength && trimmed == sanitise(trimmed))(trimmed)
+    Option.when(trimmed.nonEmpty && trimmed.length <= MaxLength && allAllowed(trimmed))(trimmed)
   }
 
   /** The maximum accepted and generated length. Hashed ids cap their readable subject prefix so even a log
@@ -113,18 +117,50 @@ object AlertEventId {
 
   extension (id: AlertEventId) def value: String = id
 
-  private def sanitise(raw: String): String =
-    raw.map(character => if Allowed.contains(character) then character else '-')
+  private inline def isAllowed(c: Char): Boolean =
+    (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '.' || c == '_' || c == '-'
+
+  private def allAllowed(raw: String): Boolean = {
+    val len = raw.length
+
+    @tailrec
+    def loop(index: Int): Boolean =
+      if index >= len then true
+      else if isAllowed(raw.charAt(index)) then loop(index + 1)
+      else false
+
+    loop(0)
+  }
+
+  private def sanitise(raw: String): String = {
+    val len = raw.length
+    val out = new StringBuilder(len)
+
+    @tailrec
+    def loop(index: Int): String =
+      if index >= len then out.result()
+      else {
+        val c = raw.charAt(index)
+        val _ = out.append(if isAllowed(c) then c else '-')
+        loop(index + 1)
+      }
+
+    loop(0)
+  }
 
   /** Keeps existing ids where their subject was already an injective path segment. `cluster` and `_h.` are
     * reserved so a real subject cannot collide with the cluster-wide label or the hashed namespace.
     */
-  private def legacyCompatible(raw: String, id: String): Boolean =
-    raw.isEmpty ||
-      (raw == sanitise(raw) &&
-        raw != ClusterSubject &&
-        !raw.startsWith(s"$HashNamespace.") &&
-        id.length <= MaxLength)
+  private def isLegacyCompatible(ruleWireLen: Int, subject: String, timestampLen: Int): Boolean = {
+    val legacyLen = ruleWireLen.toLong + 1L + subject.length.toLong + 1L + timestampLen.toLong
+    legacyLen <= MaxLength.toLong &&
+    subject != ClusterSubject &&
+    !subject.startsWith(HashNamespacePrefix) &&
+    allAllowed(subject)
+  }
 
   /** The first 128 bits of SHA-256. That keeps an id compact while leaving collision resistance far beyond
     * the number of events the bounded in-memory store can hold.
@@ -133,24 +169,26 @@ object AlertEventId {
     val digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8))
     val encoded = new StringBuilder(DigestCharacters)
 
-    digest.take(DigestBytes).foreach { byte =>
-      val unsigned = byte & 0xff
-      encoded.append(Hex.charAt(unsigned >>> 4))
-      encoded.append(Hex.charAt(unsigned & 0x0f))
-    }
+    @tailrec
+    def loop(index: Int): String =
+      if index >= DigestBytes then encoded.result()
+      else {
+        val unsigned = digest(index) & 0xff
+        val _ = encoded.append(Hex.charAt(unsigned >>> 4))
+        val _ = encoded.append(Hex.charAt(unsigned & 0x0f))
+        loop(index + 1)
+      }
 
-    encoded.result()
+    loop(0)
   }
 
   private val ClusterSubject: String = "cluster"
   private val HashNamespace: String = "_h"
+  private val HashNamespacePrefix: String = s"$HashNamespace."
   private val MaxReadableSubject: Int = 80
   private val DigestBytes: Int = 16
   private val DigestCharacters: Int = DigestBytes * 2
   private val Hex: String = "0123456789abcdef"
-
-  private val Allowed: Set[Char] =
-    (('a' to 'z') ++ ('A' to 'Z') ++ ('0' to '9') ++ Seq('.', '_', '-')).toSet
 
   given CanEqual[AlertEventId, AlertEventId] = CanEqual.derived
 }

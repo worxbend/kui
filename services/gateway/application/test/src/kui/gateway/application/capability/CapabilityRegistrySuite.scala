@@ -789,4 +789,152 @@ final class CapabilityRegistrySuite extends CatsEffectSuite {
       results.foreach(result => assertEquals(result, Left(CapabilityRegistry.SubscriberLimitExceeded(1))))
     }
   }
+
+  test("report propagates display-name updates without state change and without mutating state gauge") {
+    val noop = OpenTelemetry.noop()
+    val gaugeCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val countingCounter = new LongUpDownCounter {
+      def add(value: Long): Unit = { val _ = gaugeCalls.incrementAndGet() }
+      def add(value: Long, attributes: Attributes): Unit = { val _ = gaugeCalls.incrementAndGet() }
+      def add(value: Long, attributes: Attributes, context: Context): Unit = {
+        val _ = gaugeCalls.incrementAndGet()
+      }
+    }
+    val countingMeter = new JMeter {
+      private val delegate = noop.getMeter("kui.gateway.capability")
+      def counterBuilder(name: String): LongCounterBuilder = delegate.counterBuilder(name)
+      def upDownCounterBuilder(name: String): LongUpDownCounterBuilder =
+        new LongUpDownCounterBuilder {
+          def ofDoubles(): io.opentelemetry.api.metrics.DoubleUpDownCounterBuilder =
+            delegate.upDownCounterBuilder(name).ofDoubles()
+          def setDescription(description: String): LongUpDownCounterBuilder = this
+          def setUnit(unit: String): LongUpDownCounterBuilder = this
+          def build(): LongUpDownCounter = countingCounter
+          def buildWithCallback(
+              callback: java.util.function.Consumer[io.opentelemetry.api.metrics.ObservableLongMeasurement]
+          ): io.opentelemetry.api.metrics.ObservableLongUpDownCounter =
+            delegate.upDownCounterBuilder(name).buildWithCallback(callback)
+          override def buildObserver(): io.opentelemetry.api.metrics.ObservableLongMeasurement =
+            delegate.upDownCounterBuilder(name).buildObserver()
+        }
+      def histogramBuilder(name: String): DoubleHistogramBuilder = delegate.histogramBuilder(name)
+      def gaugeBuilder(name: String): DoubleGaugeBuilder = delegate.gaugeBuilder(name)
+    }
+    val jOtel = new OpenTelemetry {
+      def getTracerProvider: JTracerProvider = noop.getTracerProvider
+      def getPropagators: ContextPropagators = noop.getPropagators
+      override def getMeterProvider: JMeterProvider = new JMeterProvider {
+        def meterBuilder(instrumentationScopeName: String): JMeterBuilder =
+          new JMeterBuilder {
+            def setSchemaUrl(schemaUrl: String): JMeterBuilder = this
+            def setInstrumentationVersion(instrumentationScopeVersion: String): JMeterBuilder = this
+            def build(): JMeter = countingMeter
+          }
+      }
+    }
+
+    val clusterScoped =
+      CapabilityKey(ServiceId.unsafe("cluster"), Some(kui.kernel.ClusterId.unsafe("prod-eu")))
+
+    val program = for {
+      otel <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+      telemetry = Telemetry.fromProviders(otel.tracerProvider, otel.meterProvider)
+      logger <- FakeStructuredLogger[IO]
+      result <- CapabilityRegistry
+        .resource[IO](RegistryConfig.Default, telemetry, logger)
+        .use { reg =>
+          reg.subscribe.use { stream =>
+            for {
+              seen <- Ref.of[IO, Vector[CapabilityChange]](Vector.empty)
+              reader <- stream.evalMap(change => seen.update(_ :+ change)).compile.drain.start
+              _ <- IO.sleep(10.millis)
+              // 1. Initial report without name: increments gauge once.
+              _ <- reg.report(clusterScoped, CapabilityState.Available, None)
+              gaugeAfterInitial <- IO(gaugeCalls.get())
+              _ <- IO.sleep(1.second)
+              // 2. Display name arrives while state stays Available: updates entry + publishes SSE, no gauge write.
+              _ <- reg.report(clusterScoped, CapabilityState.Available, Some("Production EU"))
+              entriesAfterFirstName <- reg.entries
+              gaugeAfterFirstName <- IO(gaugeCalls.get())
+              _ <- IO.sleep(1.second)
+              // 3. Rename while staying Available: updates entry + publishes SSE, no gauge write.
+              _ <- reg.report(clusterScoped, CapabilityState.Available, Some("Production EU (Primary)"))
+              entriesAfterRename <- reg.entries
+              gaugeAfterRename <- IO(gaugeCalls.get())
+              // 4. Subsequent nameless or identical report is ignored and preserves remembered name.
+              _ <- reg.report(clusterScoped, CapabilityState.Available, None)
+              _ <- reg.report(clusterScoped, CapabilityState.Available, Some("Production EU (Primary)"))
+              entriesAfterSteady <- reg.entries
+              gaugeAfterSteady <- IO(gaugeCalls.get())
+              _ <- IO.sleep(10.millis)
+              changes <- seen.get
+              _ <- reader.cancel
+            } yield (
+              gaugeAfterInitial,
+              gaugeAfterFirstName,
+              gaugeAfterRename,
+              gaugeAfterSteady,
+              entriesAfterFirstName,
+              entriesAfterRename,
+              entriesAfterSteady,
+              changes.toList
+            )
+          }
+        }
+    } yield result
+
+    TestControl.executeEmbed(program).map {
+      case (
+            gaugeAfterInitial,
+            gaugeAfterFirstName,
+            gaugeAfterRename,
+            gaugeAfterSteady,
+            entriesAfterFirstName,
+            entriesAfterRename,
+            entriesAfterSteady,
+            changes
+          ) =>
+        assertEquals(gaugeAfterInitial, 1)
+        assertEquals(gaugeAfterFirstName, 1)
+        assertEquals(gaugeAfterRename, 1)
+        assertEquals(gaugeAfterSteady, 1)
+        assertEquals(entriesAfterFirstName.map(_.name), List(Some("Production EU")))
+        assertEquals(entriesAfterRename.map(_.name), List(Some("Production EU (Primary)")))
+        assertEquals(entriesAfterSteady.map(_.name), List(Some("Production EU (Primary)")))
+        assert(
+          entriesAfterRename.head.updatedAt.isAfter(entriesAfterFirstName.head.updatedAt),
+          "updatedAt must advance when display name changes"
+        )
+        assertEquals(
+          changes.map(c => (c.entry.name, c.entry.state, c.previous)),
+          List(
+            (None, CapabilityState.Available, None),
+            (Some("Production EU"), CapabilityState.Available, Some(CapabilityState.Available)),
+            (Some("Production EU (Primary)"), CapabilityState.Available, Some(CapabilityState.Available))
+          )
+        )
+    }
+  }
+
+  test("display-name update during debounce window clears pending outage") {
+    val clusterScoped =
+      CapabilityKey(ServiceId.unsafe("cluster"), Some(kui.kernel.ClusterId.unsafe("prod-eu")))
+
+    val program = registry(RegistryConfig.Default.copy(debounce = 10.seconds)).flatMap { (resource, _) =>
+      resource.use { reg =>
+        for {
+          _ <- reg.report(clusterScoped, CapabilityState.Available, Some("Old Name"))
+          _ <- reg.report(clusterScoped, outage)
+          _ <- IO.sleep(2.seconds)
+          _ <- reg.report(clusterScoped, CapabilityState.Available, Some("New Name"))
+          _ <- IO.sleep(30.seconds)
+          entries <- reg.entries
+        } yield entries
+      }
+    }
+
+    TestControl.executeEmbed(program).map { entries =>
+      assertEquals(entries.map(e => (e.state, e.name)), List((CapabilityState.Available, Some("New Name"))))
+    }
+  }
 }

@@ -1,7 +1,6 @@
 package kui.config
 
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Paths}
+import java.nio.file.Paths
 
 import cats.effect.kernel.Sync
 import cats.syntax.all.*
@@ -104,22 +103,16 @@ object SecretRef {
             }
     }
 
-  private def readRegularFile(path: String): Either[String, Secret[String]] = {
-    val target = Paths.get(path)
-    if !Files.exists(target) then Left(s"references file $path, which could not be read")
-    else if !Files.isRegularFile(target) then Left(s"references file $path, which is not a regular file")
-    else if Files.size(target) > MaxFileBytes.toLong then
-      Left(s"references file $path, which exceeds the $MaxFileBytes byte limit")
-    else {
-      val in = Files.newInputStream(target)
-      try {
-        val bytes = in.readNBytes(MaxFileBytes + 1)
-        if bytes.length > MaxFileBytes then
-          Left(s"references file $path, which exceeds the $MaxFileBytes byte limit")
-        else nonEmpty(new String(bytes, StandardCharsets.UTF_8).trim, s"file $path")
-      } finally in.close()
+  private def readRegularFile(path: String): Either[String, Secret[String]] =
+    BoundedFileReader.readUtf8(Paths.get(path), MaxFileBytes.toLong) match {
+      case Right(text) => nonEmpty(text.trim, s"file $path")
+      case Left(BoundedFileReader.Failure.NotFound | BoundedFileReader.Failure.IoError(_)) =>
+        Left(s"references file $path, which could not be read")
+      case Left(BoundedFileReader.Failure.NotRegularFile) =>
+        Left(s"references file $path, which is not a regular file")
+      case Left(BoundedFileReader.Failure.TooLarge(_, limit)) =>
+        Left(s"references file $path, which exceeds the $limit byte limit")
     }
-  }
 
   private def nonEmpty(value: String, what: String): Either[String, Secret[String]] =
     if value.nonEmpty then Right(Secret(value)) else Left(s"resolves to an empty value from $what")

@@ -1,12 +1,15 @@
 package kui.cluster.infrastructure
 
 import java.net.{InetAddress, UnknownHostException}
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration.*
 
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cluster.domain.{ClusterProfile, Connectivity, ProfileOrigin, ProfileVersion}
 import kui.config.UrlPolicy
@@ -23,7 +26,7 @@ import kui.kernel.cluster.{
 import kui.kernel.error.{ApplicationError, InfrastructureError}
 import kui.kernel.{ClusterId, Secret}
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 /** The cheapest question KUI asks a cluster, and the three answers it is allowed to give.
   *
@@ -645,5 +648,172 @@ final class ConnectivityProbeAdapterSuite extends KuiIOSuite {
       UrlBootstrapPolicy.formatPinnedHost(scoped),
       "[2606:2800:220:1:248:1893:25c8:1946]"
     )
+  }
+
+  test("failingAndThrowingLoggerPreserveConnectivityProbeTotalityAcrossAllPaths") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val explodingAdmin = new kui.kafka.admin.ClusterAdmin[IO] {
+      def describeCluster(c: ClusterConnection) =
+        IO.raiseError(new IllegalStateException("boom"))
+      def version(c: ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+      def describeQuorum(c: ClusterConnection) = IO.pure(Right(None))
+      def brokerConfigs(c: ClusterConnection, b: kui.kernel.BrokerId, d: Boolean) = IO.pure(Right(Nil))
+      def describeLogDirs(c: ClusterConnection, b: Set[kui.kernel.BrokerId]) =
+        IO.pure(Right(kui.kafka.BatchResult(Map.empty, Map.empty)))
+      def capabilities(c: ClusterConnection) = IO.pure(KafkaFixtures.features)
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        authStub <- StubKafkaClusterAdmin(describeCluster =
+          Left(InfrastructureError.AuthFailed("kafka:local"))
+        )
+        // 1. policyRefused (syntactic)
+        policyVerdict <- ConnectivityProbeAdapter
+          .resource[IO](
+            Resource.pure(authStub),
+            badLogger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict
+          )
+          .use(_.probe(TestProfiles.profile(bootstrap = "127.0.0.1:9092")))
+        // 2. Unresolvable DNS
+        unresolvableVerdict <- ConnectivityProbeAdapter
+          .resourceWithEffectResolver[IO](
+            Resource.pure(authStub),
+            badLogger,
+            maxConcurrentProbes = 2,
+            urlPolicy = UrlPolicy.Strict,
+            resolve = host => IO.raiseError(new UnknownHostException(host))
+          )
+          .use(_.probe(TestProfiles.profile(bootstrap = "missing.example.com:9092")))
+        // 3. refused (Left(KuiError))
+        authVerdict <- new ConnectivityProbeAdapter[IO](Resource.pure(authStub), badLogger).probe(profile)
+        // 4. raised exception Left(failure)
+        raisedVerdict <- new ConnectivityProbeAdapter[IO](Resource.pure(explodingAdmin), badLogger)
+          .probe(profile)
+      } yield {
+        assertEquals(policyVerdict, Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect), label)
+        assertEquals(
+          unresolvableVerdict,
+          Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect),
+          label
+        )
+        assertEquals(
+          authVerdict,
+          Connectivity.AuthenticationFailed(ConnectivityProbeAdapter.CredentialsRejected),
+          label
+        )
+        assertEquals(raisedVerdict, Connectivity.Unreachable(ConnectivityProbeAdapter.CouldNotConnect), label)
+      }
+    }
+  }
+
+  test("stalledBlockingDnsIsInterruptedOnProbeTimeoutAndReleasesBulkheadPermit") {
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+    val started = new CountDownLatch(1)
+    val unblock = new CountDownLatch(1)
+    val interrupted = new AtomicBoolean(false)
+
+    val shortProfile = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("slow-dns"),
+        displayName = "Slow DNS",
+        bootstrap = BootstrapServers.unsafe("stalled.example.com:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default.copy(requestTimeout = 100.millis, apiTimeout = 100.millis),
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(1L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => throw new IllegalStateException(error.message), identity)
+
+    val fastProfile = ClusterProfile
+      .from(
+        id = ClusterId.unsafe("fast-dns"),
+        displayName = "Fast DNS",
+        bootstrap = BootstrapServers.unsafe("healthy.example.com:9092"),
+        security = ClusterSecurity.Plaintext,
+        properties = ClientProperties.empty,
+        admin = AdminTuning.default,
+        readOnly = false,
+        colour = None,
+        version = ProfileVersion.unsafe(1L),
+        origin = ProfileOrigin.Stored
+      )
+      .fold(error => throw new IllegalStateException(error.message), identity)
+
+    val resolver: String => Array[InetAddress] = {
+      case "stalled.example.com" =>
+        started.countDown()
+        try {
+          val _ = unblock.await(10L, TimeUnit.SECONDS)
+          publicIp
+        } catch {
+          case e: InterruptedException =>
+            interrupted.set(true)
+            throw e
+        }
+      case _ => publicIp
+    }
+
+    (for {
+      logger <- FakeStructuredLogger[IO]
+      stub <- StubKafkaClusterAdmin()
+      outcome <- ConnectivityProbeAdapter
+        .resourceWithResolver[IO](
+          Resource.pure(stub),
+          logger,
+          maxConcurrentProbes = 1,
+          urlPolicy = UrlPolicy.Strict,
+          resolve = resolver
+        )
+        .use { adapter =>
+          for {
+            first <- adapter.probe(shortProfile).timeout(2.seconds)
+            // With maxConcurrentProbes = 1, the second probe can succeed promptly only if the
+            // interrupted first probe released its bulkhead permit.
+            second <- adapter.probe(fastProfile).timeout(2.seconds)
+          } yield (first, second)
+        }
+    } yield {
+      assertEquals(started.getCount, 0L, "stalled DNS resolver must have started")
+      assert(interrupted.get(), "stalled blocking DNS must be interrupted on probe timeout")
+      assertEquals(
+        outcome._1,
+        Connectivity.Unreachable(ConnectivityProbeAdapter.timedOutDetail(100.millis))
+      )
+      assertEquals(outcome._2, Connectivity.Reachable)
+    }).guarantee(IO.delay(unblock.countDown()))
   }
 }

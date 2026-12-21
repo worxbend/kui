@@ -1,5 +1,7 @@
 package kui.kafka.auth
 
+import java.util.Arrays
+
 import cats.effect.syntax.all.*
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
@@ -53,11 +55,13 @@ object KeyStoreMaterializer {
       connection: ClusterConnection,
       baseDirectory: Option[Path] = None
   ): Resource[F, Either[KuiError, Map[StoreRole, String]]] =
-    decodeAll(connection.security.tlsConfig) match {
-      case Left(error) => Resource.pure(Left(error))
-      case Right(Nil) => Resource.pure(Right(Map.empty))
-      case Right(stores) => write(connection.id, stores, baseDirectory)
-    }
+    Resource.suspend(Async[F].delay {
+      decodeAll(connection.security.tlsConfig) match {
+        case Left(error) => Resource.pure[F, Either[KuiError, Map[StoreRole, String]]](Left(error))
+        case Right(Nil) => Resource.pure[F, Either[KuiError, Map[StoreRole, String]]](Right(Map.empty))
+        case Right(stores) => write(connection.id, stores, baseDirectory)
+      }
+    })
 
   /** The directory name under the base directory.
     *
@@ -107,29 +111,39 @@ object KeyStoreMaterializer {
       stores: List[(StoreRole, Array[Byte])],
       baseDirectory: Option[Path]
   ): Resource[F, Either[KuiError, Map[StoreRole, String]]] =
-    Resource
-      // `Resource.make` runs its acquire uncancellably, so a directory that was created is always
-      // handed to the release — there is no window in which a cancellation leaves one behind.
-      .make(createDirectory(id, baseDirectory).attempt)(cleanUp(_))
-      .evalMap {
-        case Left(failure) =>
-          Async[F].pure(unreachable(baseDirectory, failure))
-        case Right(directory) =>
-          stores
-            .traverse { (role, bytes) =>
-              val path = directory / fileNameFor(role)
-              writeStore(path, bytes).as(role -> path.toString)
-            }
-            .attempt
-            .flatMap {
-              case Right(paths) => Async[F].pure(Right(paths.toMap))
-              // A store that failed half-way may already have left key material on disk. It is zeroed
-              // and unlinked now rather than when the caller's scope closes; the release that runs later
-              // finds no directory and does nothing, because `cleanUp` swallows its own failures.
-              case Left(failure) =>
-                cleanUp(Right(directory)).as(unreachable(Some(directory), failure))
-            }
-      }
+    Resource.applyFull { poll =>
+      // `createDirectory` runs uncancellably inside `applyFull`, so a directory that was created is always
+      // paired with `cleanUp` — there is no window in which a cancellation leaves one behind, and `stores`
+      // is zeroed before returning and never captured by the release closure.
+      createDirectory(id, baseDirectory).attempt
+        .flatMap {
+          case Left(failure) =>
+            Async[F].pure((unreachable(baseDirectory, failure), (_: Resource.ExitCase) => Async[F].unit))
+          case Right(directory) =>
+            val release: Resource.ExitCase => F[Unit] = _ => cleanUp(Right(directory))
+            poll(
+              stores.traverse { (role, bytes) =>
+                val path = directory / fileNameFor(role)
+                writeStore(path, bytes).as(role -> path.toString)
+              }
+            ).attempt
+              .flatMap {
+                case Right(paths) =>
+                  Async[F].pure((Right(paths.toMap), release))
+                // A store that failed half-way may already have left key material on disk. It is zeroed
+                // and unlinked now rather than when the caller's scope closes; the release that runs later
+                // finds no directory and does nothing, because `cleanUp` swallows its own failures.
+                case Left(failure) =>
+                  cleanUp(Right(directory))
+                    .as((unreachable(Some(directory), failure), (_: Resource.ExitCase) => Async[F].unit))
+              }
+              .onCancel(cleanUp(Right(directory)))
+        }
+        .guarantee(zeroStores(stores))
+    }
+
+  private def zeroStores[F[_]: Async](stores: List[(StoreRole, Array[Byte])]): F[Unit] =
+    Async[F].delay(stores.foreach((_, bytes) => Arrays.fill(bytes, 0.toByte)))
 
   private def fileNameFor(role: StoreRole): String = role match {
     case StoreRole.TrustStore => "truststore"

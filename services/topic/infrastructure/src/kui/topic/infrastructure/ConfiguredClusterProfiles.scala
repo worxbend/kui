@@ -34,14 +34,16 @@ final class ConfiguredClusterProfiles[F[_]: Applicative] private (
     handlers: Ref[F, Vector[Set[ClusterId] => F[Unit]]]
 ) extends ClusterProfiles[F] {
 
+  private val canonical: List[ClusterConfig] = clusters.distinctBy(_.id)
+
   private val refs: List[ClusterRef] =
-    clusters.map(cluster => ClusterRef(cluster.id, cluster.name, cluster.readOnly)).sorted
+    canonical.map(cluster => ClusterRef(cluster.id, cluster.name, cluster.readOnly)).sorted
 
   private val refsById: Map[ClusterId, ClusterRef] =
-    refs.reverseIterator.map(ref => ref.id -> ref).toMap
+    refs.map(ref => ref.id -> ref).toMap
 
   private val connections: Map[ClusterId, ClusterConnection] =
-    clusters.map(cluster => cluster.id -> cluster.connection).toMap
+    canonical.map(cluster => cluster.id -> cluster.connection).toMap
 
   def all: F[List[ClusterRef]] = refs.pure[F]
 

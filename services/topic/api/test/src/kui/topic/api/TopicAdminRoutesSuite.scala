@@ -35,7 +35,7 @@ import kui.security.{
 }
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
-import kui.topic.application.{Planned, TopicAdminUseCase}
+import kui.topic.application.{ConfigAlterResult, Planned, TopicAdminUseCase}
 import kui.topic.contract.TopicAdminEndpoints
 import kui.topic.contract.dto.*
 import kui.topic.domain.*
@@ -599,6 +599,123 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
       }
 
     timeoutCheck *> unreachableCheck
+  }
+
+  test("PATCH /config consumes alterConfigResult directly for ReadBack and ReadBackUnavailable") {
+    val configPath = TopicTestServer.path("/topics/orders/config")
+    val configReq = UpdateTopicConfigRequest(Map("retention.ms" -> "1000"), Nil)
+    val timeoutErr = TopicErrors.toKui(TopicError.Unreachable("timed out", retryable = true))
+
+    def backendWithResult(result: Either[KuiError, ConfigAlterResult]): Resource[IO, Backend[IO]] =
+      OtelJavaTestkit.inMemory[IO]().evalMap { testkit =>
+        for {
+          logger <- FakeStructuredLogger[IO]
+          rejections <- TopicTestServer.rejectionCounter(testkit)
+          refreshes <- Ref.of[IO, List[ClusterId]](Nil)
+          telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+          interceptors <- TopicApi.interceptors[IO](telemetry, rejections, logger)
+        } yield {
+          val stub = new TopicAdminUseCase[IO] {
+            def create(
+                principal: Principal,
+                cluster: ClusterId,
+                spec: NewTopicSpec
+            ): IO[Either[KuiError, CreatedTopic]] = IO.pure(Left(TopicTestServer.NotConfigured))
+
+            def alterConfig(
+                principal: Principal,
+                cluster: ClusterId,
+                topic: TopicName,
+                change: TopicConfigChange
+            ): IO[Either[KuiError, TopicConfigView]] = IO.pure(Left(TopicTestServer.NotConfigured))
+
+            override def alterConfigResult(
+                principal: Principal,
+                cluster: ClusterId,
+                topic: TopicName,
+                change: TopicConfigChange
+            )(using cats.Functor[IO]): IO[Either[KuiError, ConfigAlterResult]] = IO.pure(result)
+
+            def planPartitions(
+                cluster: ClusterId,
+                topic: TopicName,
+                target: Int
+            ): IO[Either[KuiError, Planned[PartitionPlan]]] = IO.pure(Left(TopicTestServer.NotConfigured))
+
+            def applyPartitions(
+                principal: Principal,
+                cluster: ClusterId,
+                topic: TopicName,
+                token: String
+            ): IO[Either[KuiError, PartitionPlan]] = IO.pure(Left(TopicTestServer.NotConfigured))
+
+            def planDelete(
+                cluster: ClusterId,
+                topic: TopicName
+            ): IO[Either[KuiError, Planned[DeletionPlan]]] = IO.pure(Left(TopicTestServer.NotConfigured))
+
+            def applyDelete(
+                principal: Principal,
+                cluster: ClusterId,
+                topic: TopicName,
+                token: String
+            ): IO[Either[KuiError, DeletionPlan]] = IO.pure(Left(TopicTestServer.NotConfigured))
+          }
+
+          val catsMonadError: sttp.monad.MonadError[IO] = summon
+          val routes = TopicApi.routes[IO](
+            new TopicTestServer.StubSnapshots(emptySnapshot, refreshes),
+            new TopicTestServer.StubDetail(Left(TopicError.NotFound(orders))),
+            new TopicTestServer.StubConfig(Right(TopicConfigView.of(Nil))),
+            stub,
+            new TopicTestServer.StubCapabilities(Nil),
+            Nil,
+            TopicTestServer.codec,
+            rejections,
+            logger,
+            RbacGuard.fromPolicy[IO](RbacPolicy.Disabled, _ => ClusterFlags.Writable, logger)
+          )
+
+          TapirStubInterpreter(interceptors, BackendStub[IO](catsMonadError))
+            .whenServerEndpointsRunLogic(routes)
+            .backend()
+        }
+      }
+
+    val readBackCheck = backendWithResult(Right(ConfigAlterResult.ReadBack(sampleConfigView))).use { backend =>
+      for {
+        token <- bodyToken(configPath, "PATCH", configReq)
+        resp <- sendJson(backend, Method.PATCH, configPath, configReq, token)
+      } yield {
+        assertEquals(resp.code, StatusCode.Ok, resp.body.toString)
+        decodeBody[TopicConfigResponse](resp).config match {
+          case Section.Ok(TopicConfigViewDto.Entries(entries), _) =>
+            assertEquals(entries.map(_.name), List("retention.ms"))
+          case other =>
+            fail(s"expected Section.Ok entries, got $other")
+        }
+      }
+    }
+
+    val unavailableCheck =
+      backendWithResult(Right(ConfigAlterResult.ReadBackUnavailable(timeoutErr))).use { backend =>
+        for {
+          token <- bodyToken(configPath, "PATCH", configReq)
+          resp <- sendJson(backend, Method.PATCH, configPath, configReq, token)
+        } yield {
+          assertEquals(resp.code, StatusCode.Ok, resp.body.toString)
+          decodeBody[TopicConfigResponse](resp).config match {
+            case Section.Unavailable(reason, message, since) =>
+              assertEquals(reason, ReasonCode.UpstreamTimeout)
+              assertEquals(message, timeoutErr.message)
+              assert(since.isDefined)
+            case other =>
+              fail(s"expected Section.Unavailable, got $other")
+          }
+        }
+      }
+
+    readBackCheck *> unavailableCheck
   }
 
   // ------------------------------------------------------------------ RBAC and read-only refusals

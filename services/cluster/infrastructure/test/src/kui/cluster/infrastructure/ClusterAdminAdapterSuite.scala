@@ -2,12 +2,16 @@ package kui.cluster.infrastructure
 
 import scala.concurrent.duration.*
 
+import cats.arrow.FunctionK
 import cats.data.NonEmptyList
 import cats.effect.testkit.TestControl
 import cats.effect.{Deferred, IO, Resource}
+import cats.syntax.all.*
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.trace.SpanKind
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
+import org.typelevel.otel4s.trace.{ClusterInfraTestFailingTracer, Tracer}
 
 import kui.cluster.domain.{ClusterAdmin as ClusterAdminPort, ClusterProfile, ControllerMode}
 import kui.kafka.admin as adm
@@ -603,5 +607,161 @@ final class ClusterAdminAdapterSuite extends ClusterAdminContract {
         )
       }
     )
+  }
+
+  private def adapterWithTracer(
+      stub: adm.ClusterAdmin[IO],
+      tracer: Tracer[IO]
+  ): Resource[IO, ClusterAdminPort[IO]] =
+    for {
+      pool <- Resource.eval(RecordingAdminPool())
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      clients <- ClusterAdminClients.resource[IO](pool, logger)
+    } yield new ClusterAdminAdapter[IO](
+      stub,
+      new KafkaPartitionSweeper[IO](pool, logger),
+      clients,
+      tracer,
+      logger
+    )
+
+  test("failingAndThrowingTracersPreserveTotalityAndCompletedKafkaOutcomes") {
+    val throwingTraceFn = new FunctionK[IO, IO] {
+      def apply[A](fa: IO[A]): IO[A] = throw new IllegalStateException("spanRes.trace threw synchronously")
+    }
+    val failingTraceFn = new FunctionK[IO, IO] {
+      def apply[A](fa: IO[A]): IO[A] = fa *> IO.raiseError(new RuntimeException("spanRes.trace post-failure"))
+    }
+
+    val tracers: List[(String, Tracer[IO])] = List(
+      "spanBuilder-throws" -> ClusterInfraTestFailingTracer.tracer(
+        onSpanBuilder = Some(() => throw new IllegalStateException("spanBuilder boom"))
+      ),
+      "span-acquire-raises" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () => Resource.eval(IO.raiseError(new RuntimeException("span acquire boom")))
+      ),
+      "span-addAttributes-raises" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () =>
+          Resource.pure(
+            ClusterInfraTestFailingTracer.spanRes(
+              ClusterInfraTestFailingTracer.failingSpan(() =>
+                IO.raiseError(new RuntimeException("addAttributes boom"))
+              )
+            )
+          )
+      ),
+      "span-addAttributes-throws" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () =>
+          Resource.pure(
+            ClusterInfraTestFailingTracer.spanRes(
+              ClusterInfraTestFailingTracer.failingSpan(() =>
+                throw new IllegalStateException("sync addAttributes boom")
+              )
+            )
+          )
+      ),
+      "span-release-raises" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () =>
+          Resource.make(
+            IO.pure(ClusterInfraTestFailingTracer.spanRes(ClusterInfraTestFailingTracer.noopSpan))
+          )(_ => IO.raiseError(new RuntimeException("span release boom")))
+      ),
+      "span-trace-throws" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () =>
+          Resource.pure(
+            ClusterInfraTestFailingTracer.spanRes(ClusterInfraTestFailingTracer.noopSpan, throwingTraceFn)
+          )
+      ),
+      "span-trace-post-failure" -> ClusterInfraTestFailingTracer.tracer(
+        acquire = () =>
+          Resource.pure(
+            ClusterInfraTestFailingTracer.spanRes(ClusterInfraTestFailingTracer.noopSpan, failingTraceFn)
+          )
+      )
+    )
+
+    tracers.traverse_ { case (label, badTracer) =>
+      StubKafkaClusterAdmin().flatMap { stub =>
+        adapterWithTracer(stub, badTracer).use { adapter =>
+          for {
+            described <- adapter.describeCluster(profile)
+            combined <- adapter.describeClusterAndQuorum(profile, includeQuorum = true)
+            configs <- adapter.brokerConfigs(profile, BrokerId.unsafe(1), docs = false)
+            dirs <- adapter.describeLogDirs(profile, NonEmptyList.one(BrokerId.unsafe(1)))
+            caps <- adapter.capabilities(profile)
+          } yield {
+            assert(described.isRight, s"$label describeCluster: $described")
+            assert(combined.isRight, s"$label describeClusterAndQuorum: $combined")
+            assert(configs.isRight, s"$label brokerConfigs: $configs")
+            assert(dirs.isRight, s"$label describeLogDirs: $dirs")
+            assert(caps.isTotal, s"$label capabilities: $caps")
+            assert(caps.present.nonEmpty, s"$label capabilities must preserve probed features: $caps")
+          }
+        }
+      }
+    }
+  }
+
+  test("createFallsBackToNoopTracerWhenTelemetryTracerLookupFails") {
+    val badTelemetry = Telemetry.fromProviders(
+      ClusterInfraTestFailingTracer.failingProvider(new RuntimeException("tracer lookup failed")),
+      MeterProvider.noop[IO]
+    )
+
+    val resource = for {
+      stub <- Resource.eval(StubKafkaClusterAdmin())
+      pool <- Resource.eval(RecordingAdminPool())
+      logger <- Resource.eval(FakeStructuredLogger[IO])
+      clients <- ClusterAdminClients.resource[IO](pool, logger)
+      adapter <- Resource.eval(
+        ClusterAdminAdapter.create[IO](
+          stub,
+          new KafkaPartitionSweeper[IO](pool, logger),
+          clients,
+          badTelemetry,
+          logger
+        )
+      )
+    } yield adapter
+
+    resource.use { adapter =>
+      for {
+        described <- adapter.describeCluster(profile)
+        caps <- adapter.capabilities(profile)
+      } yield {
+        assert(described.isRight, described.toString)
+        assert(caps.present.nonEmpty, caps.toString)
+      }
+    }
+  }
+
+  test("synchronouslyThrowingDescribeQuorumDegradesToUnknownModeWithoutFailingDescribeCluster") {
+    val syncThrowingQuorumAdmin = new adm.ClusterAdmin[IO] {
+      def describeCluster(c: kui.kernel.cluster.ClusterConnection) = IO.pure(Right(KafkaFixtures.description))
+      def version(c: kui.kernel.cluster.ClusterConnection) = IO.pure(Right(KafkaFixtures.version))
+      def describeQuorum(c: kui.kernel.cluster.ClusterConnection) =
+        throw new IllegalStateException("sync quorum throw with bootstrap=secret:9092")
+      def brokerConfigs(c: kui.kernel.cluster.ClusterConnection, b: BrokerId, d: Boolean) =
+        IO.pure(Right(Nil))
+      def describeLogDirs(c: kui.kernel.cluster.ClusterConnection, b: Set[BrokerId]) =
+        IO.pure(Right(kui.kafka.BatchResult[BrokerId, List[adm.LogDir]](Map.empty, Map.empty)))
+      def capabilities(c: kui.kernel.cluster.ClusterConnection) = IO.pure(KafkaFixtures.features)
+    }
+
+    adapterFor(syncThrowingQuorumAdmin).use { adapter =>
+      for {
+        described <- adapter.describeCluster(profile)
+        combined <- adapter.describeClusterAndQuorum(profile, includeQuorum = true)
+      } yield {
+        assertEquals(described.map(_.controllerMode), Right(ControllerMode.Unknown))
+        combined match {
+          case Left(error) => fail(s"describeClusterAndQuorum must survive sync quorum throw: $error")
+          case Right((description, quorum)) =>
+            assertEquals(description.controllerMode, ControllerMode.Unknown)
+            assertEquals(quorum.left.map(_.code), Left(ErrorCode.UpstreamUnavailable))
+            assert(quorum.left.exists(!_.message.contains("secret:9092")), quorum.toString)
+        }
+      }
+    }
   }
 }

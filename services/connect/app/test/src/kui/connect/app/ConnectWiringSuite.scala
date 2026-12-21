@@ -696,4 +696,93 @@ final class ConnectWiringSuite extends KuiIOSuite {
       }
     }
   }
+
+  test(
+    "liveClusterSource resolves profile and workers atomically on a single clusterStateOf read across concurrent removal"
+  ) {
+    import kui.connect.api.ConnectCapabilities
+    import kui.connect.application.{ConnectListing, ConnectUseCases, ConnectorOperationSink, MutationGuard}
+    import kui.connect.domain.{ConnectWorkerPort, ConnectorFacts, ConnectorOperation}
+    import kui.kernel.ConnectorName
+    import kui.kernel.error.{ErrorCode, KuiError}
+
+    val okWorker = new ConnectWorkerPort[IO] {
+      def connectors: IO[Either[KuiError, ConnectorFacts]] = IO.pure(Right(ConnectorFacts.complete(Nil)))
+      def operate(connector: ConnectorName, operation: ConnectorOperation): IO[Either[KuiError, Unit]] =
+        IO.pure(Right(()))
+    }
+    val configured = new ConfiguredConnectSource[IO](
+      List(clusterConfig(List(settings()))),
+      Map((cluster, payments) -> okWorker)
+    )
+    val caller = Principal(UserName.unsafe("alice"), Set.empty, PrincipalKind.Session)
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+
+      // 1. ConnectUseCases.connectors & operate: clusterStateOf flips from Present to Removed after read 1.
+      // Atomic resolution reads clusterStateOf once so the in-flight request completes cleanly instead of
+      // returning ApplicationError.InvalidState, and the next request returns 404 KUI-CLUSTER-NOT-FOUND.
+      useCaseReads <- Ref.of[IO, Int](0)
+      flappingForUseCases = useCaseReads.getAndUpdate(_ + 1).map {
+        case 0 => (_: ClusterId) => LiveClusterState.Present(readOnly = false)
+        case _ => (_: ClusterId) => LiveClusterState.Removed
+      }
+      liveForUseCases = ConnectWiring.liveClusterSource[IO](configured, flappingForUseCases)
+      guard = MutationGuard.make[IO](liveForUseCases, ConnectorOperationSink.noop[IO], logger)
+      useCases = ConnectUseCases.make[IO](liveForUseCases, guard)
+
+      firstConnectors <- useCases.connectors(caller, cluster)
+      readsAfterFirst <- useCaseReads.get
+      secondConnectors <- useCases.connectors(caller, cluster)
+
+      // Reset counter for operate.
+      _ <- useCaseReads.set(0)
+      firstOperate <- useCases.operate(
+        caller,
+        cluster,
+        payments,
+        ConnectorName.unsafe("orders-sink"),
+        ConnectorOperation.Pause
+      )
+      readsAfterOperate <- useCaseReads.get
+      secondOperate <- useCases.operate(
+        caller,
+        cluster,
+        payments,
+        ConnectorName.unsafe("orders-sink"),
+        ConnectorOperation.Pause
+      )
+
+      // 2. ConnectCapabilities.report: clusterStateOf flips from Present to Removed after read 1.
+      // Atomic resolveAll reads clusterStateOf once so report returns available (never degraded "could not
+      // build a client"), and the next poll omits the removed cluster.
+      capReads <- Ref.of[IO, Int](0)
+      flappingForCaps = capReads.getAndUpdate(_ + 1).map {
+        case 0 => (_: ClusterId) => LiveClusterState.Present(readOnly = false)
+        case _ => (_: ClusterId) => LiveClusterState.Removed
+      }
+      liveForCaps = ConnectWiring.liveClusterSource[IO](configured, flappingForCaps)
+      capabilities = ConnectCapabilities.make[IO](liveForCaps, logger)
+      firstReport <- capabilities.report
+      capReadsAfterFirst <- capReads.get
+      secondReport <- capabilities.report
+    } yield {
+      assertEquals(readsAfterFirst, 1, "connectors must read clusterStateOf once")
+      firstConnectors match {
+        case Right(ConnectListing.Workers(reports)) =>
+          assertEquals(reports.map(_.facts.isRight), List(true))
+        case other => fail(s"expected healthy ConnectListing.Workers, got $other")
+      }
+      assertEquals(secondConnectors.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+
+      assertEquals(readsAfterOperate, 1, "operate must read clusterStateOf once")
+      assert(firstOperate.isRight, s"expected operate to succeed atomically, got $firstOperate")
+      assertEquals(secondOperate.left.map(_.code), Left(ErrorCode.ClusterNotFound))
+
+      assertEquals(capReadsAfterFirst, 1, "capabilities.report must read clusterStateOf once")
+      assertEquals(firstReport.get(cluster).map(_.status), Some("available"))
+      assertEquals(secondReport.get(cluster), None)
+    }
+  }
 }

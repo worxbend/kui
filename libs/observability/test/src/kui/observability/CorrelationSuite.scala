@@ -1,9 +1,10 @@
 package kui.observability
 
 import cats.effect.IO
+import cats.syntax.all.*
 import munit.CatsEffectSuite
 import org.typelevel.otel4s.oteljava.testkit.trace.TracesTestkit
-import org.typelevel.otel4s.trace.Tracer
+import org.typelevel.otel4s.trace.{KuiTestFailingTracer, Tracer}
 
 /** That the id which ties a response to its logs and its trace is always present, always usable in a header,
   * and points at the trace whenever there is one.
@@ -58,5 +59,54 @@ final class CorrelationSuite extends CatsEffectSuite {
     assertEquals(Correlation.accept("abc\n123"), None)
     assertEquals(Correlation.accept(""), None)
     assertEquals(Correlation.accept("x" * 65), None)
+  }
+
+  test("fromSpanOrRandom falls back to a random id when Tracer fails, throws, or yields an unsafe span id") {
+    val badTracers: List[(String, Tracer[IO])] = List(
+      "currentSpanOrNoop async error" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.raiseError(new IllegalStateException("tracer failed"))
+      ),
+      "currentSpanOrNoop sync throw" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        throw new IllegalStateException("tracer threw")
+      ),
+      "span.context sync throw" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.pure(
+          KuiTestFailingTracer.failingSpan(onContext = () => throw new IllegalStateException("context threw"))
+        )
+      ),
+      "oversized spanIdHex (> 64 chars)" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.pure(
+          KuiTestFailingTracer.failingSpan(onContext =
+            () =>
+              KuiTestFailingTracer.customSpanContext(
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+                "ab" * 33,
+                valid = true
+              )
+          )
+        )
+      ),
+      "empty spanIdHex" -> KuiTestFailingTracer.failingCurrentSpan(() =>
+        IO.pure(
+          KuiTestFailingTracer.failingSpan(onContext =
+            () =>
+              KuiTestFailingTracer.customSpanContext(
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+                "",
+                valid = true
+              )
+          )
+        )
+      )
+    )
+
+    badTracers.traverse_ { case (label, badTracer) =>
+      given Tracer[IO] = badTracer
+      Correlation.fromSpanOrRandom[IO].map { id =>
+        assertEquals(id.value.length, 16, clue = label)
+        assert(id.value.forall("0123456789abcdef".contains), s"$label: ${id.value}")
+        assertEquals(Correlation.accept(id.value), Some(id), clue = label)
+      }
+    }
   }
 }

@@ -16,8 +16,8 @@ import kui.kernel.ServiceId
   * ==Precedence==
   *
   * Command-line flags beat environment variables, which beat YAML files, which beat the defaults baked into
-  * this file. The chain is expressed once, in [[ConfigLayers.Layers.candidates]], so no field can
-  * accidentally get a different order from its neighbour.
+  * this file. The chain is expressed once, in [[ConfigLayers.Layers.first]], so no field can accidentally get
+  * a different order from its neighbour.
   *
   * ==Reporting every problem==
   *

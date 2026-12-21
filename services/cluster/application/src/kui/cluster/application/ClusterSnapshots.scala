@@ -1,6 +1,7 @@
 package kui.cluster.application
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Ref, Resource, Temporal}
 import cats.effect.std.{Semaphore, Supervisor}
@@ -68,6 +69,15 @@ object ClusterSnapshots {
       }
     }
 
+  private def safeLog[F[_]: Async](effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
+
+  private def safeLogTemporal[F[_]: Temporal](effect: => F[Unit]): F[Unit] =
+    Temporal[F].unit.flatMap { _ =>
+      try effect.recover { case NonFatal(_) => () }
+      catch { case NonFatal(_) => Temporal[F].unit }
+    }
+
   /** Releases each entry independently so one failing finalizer cannot orphan remaining cells. */
   private[application] def releaseEntries[F[_]: Async](
       entries: List[(ClusterId, F[Unit])],
@@ -77,16 +87,15 @@ object ClusterSnapshots {
       release.attempt.flatMap {
         case Right(()) => Async[F].unit
         case Left(failure) =>
-          logger
-            .warn(
+          safeLog(
+            logger.warn(
               Map(
                 "service.name" -> ClusterService.Id.value,
                 "operation" -> ClusterTopologyUseCase.Operation,
                 "cluster.id" -> id.value
               )
             )(s"failed to release snapshot cells: ${failure.getClass.getName}")
-            .attempt
-            .void
+          )
       }
     }
 
@@ -100,8 +109,8 @@ object ClusterSnapshots {
       logger: StructuredLogger[F]
   ): F[Unit] =
     refresh.void.handleErrorWith(failure =>
-      logger
-        .warn(
+      safeLog(
+        logger.warn(
           Map(
             "service.name" -> ClusterService.Id.value,
             "operation" -> ClusterTopologyUseCase.Operation,
@@ -109,8 +118,7 @@ object ClusterSnapshots {
             "refresh.target" -> target
           )
         )(s"supervised $target refresh failed: ${failure.getClass.getName}")
-        .attempt
-        .void
+      )
     )
 
   /** Runs a forced partition-sweep refresh followed by a topology refresh, isolating each step so a partition
@@ -241,16 +249,15 @@ object ClusterSnapshots {
           impl
             .sync(snapshot)
             .handleErrorWith(failure =>
-              logger
-                .warn(
+              safeLog(
+                logger.warn(
                   Map(
                     "service.name" -> ClusterService.Id.value,
                     "operation" -> ClusterTopologyUseCase.Operation,
                     "registry.version" -> snapshot.version.tag
                   )
                 )(s"failed to synchronize cluster snapshots: ${failure.getClass.getName}")
-                .attempt
-                .void
+              )
             )
         )
         .compile
@@ -293,11 +300,11 @@ object ClusterSnapshots {
       call.flatMap {
         case Right(value) => value.pure[F]
         case Left(error) =>
-          logger
-            .debug(context ++ Map("error.code" -> error.code.wire))(
+          safeLogTemporal(
+            logger.debug(context ++ Map("error.code" -> error.code.wire))(
               s"$name is not available on this cluster: ${error.message}"
             )
-            .as(fallback)
+          ).as(fallback)
       }
 
     // The quorum is asked for alongside the description, and only when the probed feature set says the
@@ -452,16 +459,15 @@ object ClusterSnapshots {
           )
           _ <- fresh.values.toList.sortBy(_.id.value).traverse_ { profile =>
             start(profile).handleErrorWith(failure =>
-              logger
-                .warn(
+              safeLog(
+                logger.warn(
                   Map(
                     "service.name" -> ClusterService.Id.value,
                     "operation" -> ClusterTopologyUseCase.Operation,
                     "cluster.id" -> profile.id.value
                   )
                 )(s"failed to start snapshot cells: ${failure.getClass.getName}")
-                .attempt
-                .void
+              )
             )
           }
         } yield ()
@@ -562,8 +568,8 @@ object ClusterSnapshots {
           // One line per sweep, at DEBUG, naming a bounded sample of the topics rather than all of
           // them: on a cluster where KUI lacks DESCRIBE on a whole namespace this fires every minute
           // for ever, and four thousand names on one line is a log nobody reads twice.
-          logger
-            .debug(
+          safeLog(
+            logger.debug(
               Map(
                 "service.name" -> ClusterService.Id.value,
                 "operation" -> ClusterTopologyUseCase.Operation,
@@ -573,7 +579,7 @@ object ClusterSnapshots {
               s"described ${swept.described} of ${swept.topics} topics; partition figures are withheld " +
                 s"(for example ${swept.unreadable.take(3).map(_.value).toList.sorted.mkString(", ")})"
             )
-            .as(swept)
+          ).as(swept)
       }
 
     /** The cell's `load`. It raises rather than returns the failure, because `SnapshotCell` catches a

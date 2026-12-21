@@ -158,4 +158,40 @@ final class TopicSectionsSuite extends FunSuite {
     assertEquals(TopicSections.fallbackReason(disconnect), ReasonCode.UpstreamTimeout)
     assertEquals(TopicSections.fallbackReason(config), ReasonCode.UpstreamUnavailable)
   }
+
+  test(
+    "fallbackReason does not misclassify typed non-retryable failures as UpstreamTimeout via substring matching"
+  ) {
+    val permanentTimeoutConfig =
+      Fresh.FromSnapshot.of(
+        "old",
+        scrapedAt,
+        TopicError.Unreachable("InvalidTimeoutConfig", retryable = false)
+      )
+    val permanentTimedOutText =
+      Fresh.FromSnapshot.of(
+        "old",
+        scrapedAt,
+        TopicError.Unreachable("timed out permanently", retryable = false)
+      )
+    val permanentCircuit =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("CircuitBreakerOpen", retryable = false))
+    val permanentAuth =
+      Fresh.FromSnapshot.of("old", scrapedAt, TopicError.Unreachable("SaslAuthentication", retryable = false))
+
+    assertEquals(TopicSections.fallbackReason(permanentTimeoutConfig), ReasonCode.UpstreamUnavailable)
+    assertEquals(
+      TopicSections.ofFresh(permanentTimeoutConfig, now)(identity),
+      Section.Stale("old", scrapedAt, ReasonCode.UpstreamUnavailable)
+    )
+    assertEquals(
+      TopicSections.fallbackReason(permanentTimeoutConfig),
+      TopicSections.reasonOf(
+        TopicErrors.toKui(TopicError.Unreachable("InvalidTimeoutConfig", retryable = false))
+      )
+    )
+    assertEquals(TopicSections.fallbackReason(permanentTimedOutText), ReasonCode.UpstreamUnavailable)
+    assertEquals(TopicSections.fallbackReason(permanentCircuit), ReasonCode.CircuitOpen)
+    assertEquals(TopicSections.fallbackReason(permanentAuth), ReasonCode.UpstreamAuth)
+  }
 }

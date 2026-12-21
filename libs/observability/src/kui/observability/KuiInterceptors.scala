@@ -1,5 +1,7 @@
 package kui.observability
 
+import scala.util.control.NonFatal
+
 import cats.effect.kernel.Async
 import cats.syntax.all.*
 import org.typelevel.otel4s.metrics.{Histogram, Meter}
@@ -86,8 +88,12 @@ object KuiInterceptors {
     val endpointCache = endpointMetaCache(serviceName, serviceAttr)
 
     for {
-      tracer <- telemetry.tracer(instrumentation)
-      meter <- telemetry.meter(instrumentation)
+      tracer <- Async[F]
+        .defer(telemetry.tracer(instrumentation))
+        .recover { case NonFatal(_) => Tracer.noop[F] }
+      meter <- Async[F]
+        .defer(telemetry.meter(instrumentation))
+        .recover { case NonFatal(_) => Meter.noop[F] }
       duration <- httpServerDurationWithCache[F](meter, serviceAttr, endpointCache)
     } yield List(
       correlationInterceptor[F],
@@ -222,11 +228,17 @@ object KuiInterceptors {
       serviceAttr: Attribute[String],
       endpointCache: EndpointCache[CachedEndpointMeta]
   ): F[Metric[F, Histogram[F, Double]]] =
-    meter
-      .histogram[Double](MetricNames.HttpServerDuration)
-      .withUnit("s")
-      .withDescription("How long KUI took to answer an HTTP request")
-      .create
+    Async[F]
+      .defer(
+        meter
+          .histogram[Double](MetricNames.HttpServerDuration)
+          .withUnit("s")
+          .withDescription("How long KUI took to answer an HTTP request")
+          .create
+      )
+      .recoverWith { case NonFatal(_) =>
+        Meter.noop[F].histogram[Double](MetricNames.HttpServerDuration).create
+      }
       .map { histogram =>
         Metric[F, Histogram[F, Double]](
           histogram,
@@ -269,7 +281,7 @@ object KuiInterceptors {
               attributes
             )
           )
-          .handleError(_ => ())
+          .recover { case NonFatal(_) => () }
       }
     }
   }

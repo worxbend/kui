@@ -1,5 +1,8 @@
 package kui.connect.application
 
+import cats.Monad
+import cats.syntax.all.*
+
 import kui.connect.domain.ConnectWorkerPort
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, ConnectName}
@@ -56,4 +59,29 @@ trait ClusterConnectSource[F[_]] {
     * distinguishes the two by asking the profile first.
     */
   def worker(cluster: ClusterId, connect: ConnectName): F[Option[ConnectWorkerPort[F]]]
+
+  /** Atomically resolves both a cluster's profile view and its Connect worker lookup in one step.
+    *
+    * Defaults to calling [[profileOf]] and delegating worker lookups to [[worker]] so custom and test
+    * implementations remain binary- and source-compatible. Live-state adapters override this to read live
+    * cluster state once, preventing a concurrent cluster removal from misclassifying `404
+    * KUI-CLUSTER-NOT-FOUND` as `ApplicationError.InvalidState`.
+    */
+  def resolve(
+      cluster: ClusterId
+  )(using
+      Monad[F]
+  ): F[Either[KuiError, (ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+    profileOf(cluster).map(_.map(view => (view, (connect: ConnectName) => worker(cluster, connect))))
+
+  /** Atomically resolves every served cluster's profile view alongside its Connect worker lookup.
+    *
+    * Defaults to calling [[all]] and delegating worker lookups to [[worker]] lazily so per-cluster
+    * fault-isolation boundaries (such as `ConnectCapabilities.report`) can guard failing worker lookups
+    * without aborting sibling clusters. Live-state adapters override this to read live cluster state once.
+    */
+  def resolveAll(using
+      Monad[F]
+  ): F[List[(ConnectProfileView, ConnectName => F[Option[ConnectWorkerPort[F]]])]] =
+    all.map(_.map(view => (view, (connect: ConnectName) => worker(view.cluster, connect))))
 }

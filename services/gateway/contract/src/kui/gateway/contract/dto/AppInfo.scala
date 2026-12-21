@@ -143,7 +143,9 @@ object AppInfo {
         "authType" -> info.authType.asJson,
         "basePath" -> info.basePath.asJson,
         "services" -> info.services.asJson,
-        "features" -> info.features.asJson
+        "features" -> Json.obj(
+          info.features.toList.sortBy(_._1).map { case (key, enabled) => key -> enabled.asJson }*
+        )
       )
   )
 

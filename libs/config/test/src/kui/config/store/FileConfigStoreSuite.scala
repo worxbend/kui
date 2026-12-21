@@ -8,8 +8,9 @@ import scala.concurrent.duration.*
 
 import cats.effect.IO
 import cats.effect.testkit.TestControl
+import cats.syntax.all.*
+import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
-import org.typelevel.log4cats.{LoggerFactory, SelfAwareStructuredLogger}
 
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
@@ -309,44 +310,8 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       .map(records => assertEquals(records.map(_.key.render), List("cluster/local")))
   }
 
-  private def capturingFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] = {
-    val selfAware: SelfAwareStructuredLogger[IO] = new SelfAwareStructuredLogger[IO] {
-      def isTraceEnabled: IO[Boolean] = IO.pure(true)
-      def isDebugEnabled: IO[Boolean] = IO.pure(true)
-      def isInfoEnabled: IO[Boolean] = IO.pure(true)
-      def isWarnEnabled: IO[Boolean] = IO.pure(true)
-      def isErrorEnabled: IO[Boolean] = IO.pure(true)
-      def trace(message: => String): IO[Unit] = logger.trace(message)
-      def debug(message: => String): IO[Unit] = logger.debug(message)
-      def info(message: => String): IO[Unit] = logger.info(message)
-      def warn(message: => String): IO[Unit] = logger.warn(message)
-      def error(message: => String): IO[Unit] = logger.error(message)
-      def trace(t: Throwable)(message: => String): IO[Unit] = logger.trace(t)(message)
-      def debug(t: Throwable)(message: => String): IO[Unit] = logger.debug(t)(message)
-      def info(t: Throwable)(message: => String): IO[Unit] = logger.info(t)(message)
-      def warn(t: Throwable)(message: => String): IO[Unit] = logger.warn(t)(message)
-      def error(t: Throwable)(message: => String): IO[Unit] = logger.error(t)(message)
-      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = logger.trace(ctx)(message)
-      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = logger.debug(ctx)(message)
-      def info(ctx: Map[String, String])(message: => String): IO[Unit] = logger.info(ctx)(message)
-      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = logger.warn(ctx)(message)
-      def error(ctx: Map[String, String])(message: => String): IO[Unit] = logger.error(ctx)(message)
-      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.trace(ctx, t)(message)
-      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.debug(ctx, t)(message)
-      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.info(ctx, t)(message)
-      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.warn(ctx, t)(message)
-      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] =
-        logger.error(ctx, t)(message)
-    }
-    new LoggerFactory[IO] {
-      def getLoggerFromName(name: String): SelfAwareStructuredLogger[IO] = selfAware
-      def fromName(name: String): IO[SelfAwareStructuredLogger[IO]] = IO.pure(selfAware)
-    }
-  }
+  private def capturingFactory(logger: FakeStructuredLogger[IO]): LoggerFactory[IO] =
+    StoreFixtures.loggerFactory(logger)
 
   test("unreadableSectionAndRootDirectoriesAreWarnedAndMarkedUnreadable") {
     val root = StoreFixtures.fileStoreRoot(List("cluster/local.json", "settings/global.json"))
@@ -499,6 +464,51 @@ final class FileConfigStoreSuite extends KuiIOSuite {
       assertEquals(settings.map(_.key.render), List("settings/global"))
       assertEquals(alerts, Nil)
       assertEquals(dead, None)
+    }
+  }
+
+  test("failingOrThrowingLoggerNeverAbortsFileConfigStoreAcquisition") {
+    val root = StoreFixtures.fileStoreRoot()
+    val factories: List[(String, LoggerFactory[IO])] = List(
+      "raised" -> StoreFixtures.failingLoggerFactory(IO.raiseError(new RuntimeException("logger raised"))),
+      "sync-throw" -> StoreFixtures.failingLoggerFactory(
+        throw new IllegalStateException("logger sync throw")
+      )
+    )
+
+    factories.traverse_ { case (label, factory) =>
+      FileConfigStore
+        .resource[IO](root)(using IO.asyncForIO, factory)
+        .use { store =>
+          for {
+            local <- store.get(localKey)
+            health <- store.health
+          } yield {
+            assertEquals(local.map(_.version), Some(1L), clue = label)
+            assertEquals(health.unreadableKeys, List(brokenKey), clue = label)
+          }
+        }
+    }
+  }
+
+  test("danglingSymlinkIsSkippedWithNotFoundReason") {
+    val root = StoreFixtures.fileStoreRoot(List("settings/global.json"))
+    val clusterDir = root.resolve("cluster")
+    val _ = Files.createDirectories(clusterDir)
+    val _ = Files.createSymbolicLink(clusterDir.resolve("dangling.json"), root.resolve("missing-target.json"))
+
+    for {
+      logger <- FakeStructuredLogger[IO]
+      health <- FileConfigStore
+        .resource[IO](root)(using IO.asyncForIO, capturingFactory(logger))
+        .use(_.health)
+      entries <- logger.entries
+    } yield {
+      assertEquals(health.unreadableKeys, List(StoreKey(StoreSection.Cluster, "dangling")))
+      assert(
+        entries.exists(e => e.level == "warn" && e.message.contains("does not exist")),
+        entries.toString
+      )
     }
   }
 }

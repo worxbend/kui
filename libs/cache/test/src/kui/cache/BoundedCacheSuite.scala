@@ -373,35 +373,38 @@ final class BoundedCacheSuite extends KuiIOSuite {
     } yield ()
   }
 
-  test("failing metrics never break get, getOrLoad, or poison concurrent getOrLoad waiters") {
-    val brokenMetrics: CacheMetrics[IO] = new CacheMetrics[IO] {
-      def hit(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def miss(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def staleRead(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
-      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] =
-        IO.raiseError(new RuntimeException("metrics down"))
+  test("failing and synchronously throwing metrics never break get, getOrLoad, or poison waiters") {
+    def metricsFailingWith(action: => IO[Unit]): CacheMetrics[IO] = new CacheMetrics[IO] {
+      def hit(cache: String, cluster: ClusterId): IO[Unit] = action
+      def miss(cache: String, cluster: ClusterId): IO[Unit] = action
+      def staleRead(cache: String, cluster: ClusterId): IO[Unit] = action
+      def refreshFailed(cache: String, cluster: ClusterId): IO[Unit] = action
     }
 
+    val cases: List[(String, CacheMetrics[IO])] = List(
+      "raised" -> metricsFailingWith(IO.raiseError(new RuntimeException("metrics down"))),
+      "sync-throw" -> metricsFailingWith(throw new IllegalStateException("metrics sync throw"))
+    )
+
     TestControl.executeEmbed {
-      BoundedCache.make[IO, String, String]("test.cache", cluster, 10, None, brokenMetrics).use { cache =>
-        for {
-          loads <- Ref.of[IO, Int](0)
-          absent <- cache.get("missing")
-          concurrent <- List
-            .fill(20)(cache.getOrLoad("k")(loads.update(_ + 1) >> IO.sleep(100.millis).as("loaded")))
-            .parSequence
-          warm <- cache.get("k")
-          warmOrLoad <- cache.getOrLoad("k")(IO.raiseError(new AssertionError("should not reload")))
-          loadCount <- loads.get
-        } yield {
-          assertEquals(absent, None)
-          assertEquals(concurrent, List.fill(20)("loaded"))
-          assertEquals(warm, Some("loaded"))
-          assertEquals(warmOrLoad, "loaded")
-          assertEquals(loadCount, 1)
+      cases.traverse_ { case (label, brokenMetrics) =>
+        BoundedCache.make[IO, String, String]("test.cache", cluster, 10, None, brokenMetrics).use { cache =>
+          for {
+            loads <- Ref.of[IO, Int](0)
+            absent <- cache.get("missing")
+            concurrent <- List
+              .fill(20)(cache.getOrLoad("k")(loads.update(_ + 1) >> IO.sleep(100.millis).as("loaded")))
+              .parSequence
+            warm <- cache.get("k")
+            warmOrLoad <- cache.getOrLoad("k")(IO.raiseError(new AssertionError("should not reload")))
+            loadCount <- loads.get
+          } yield {
+            assertEquals(absent, None, clue = label)
+            assertEquals(concurrent, List.fill(20)("loaded"), clue = label)
+            assertEquals(warm, Some("loaded"), clue = label)
+            assertEquals(warmOrLoad, "loaded", clue = label)
+            assertEquals(loadCount, 1, clue = label)
+          }
         }
       }
     }

@@ -115,6 +115,14 @@ final class KafkaRecordProducer[F[_]: Async] private (
 
 object KafkaRecordProducer {
 
+  /** The adapter over an already-constructed fs2-kafka producer, for suites that drive it without a broker.
+    */
+  private[infrastructure] def over[F[_]: Async](
+      producer: KafkaProducer[F, Array[Byte], Array[Byte]],
+      apiTimeoutMs: Long
+  ): RecordProducer[F] =
+    new KafkaRecordProducer[F](producer, apiTimeoutMs)
+
   /** How long closing a per-request producer may wait for the broker before the finaliser stops blocking.
     *
     * Matches [[KafkaBrowseConsumer.CloseTimeout]]. fs2-kafka defaults `closeTimeout` to 60 seconds, which

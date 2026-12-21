@@ -1,19 +1,21 @@
 package kui.cluster.infrastructure
 
+import scala.util.control.NonFatal
+
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Outcome}
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.Attribute
-import org.typelevel.otel4s.trace.{SpanKind, Tracer}
+import org.typelevel.otel4s.trace.Tracer
 
 import kui.cluster.domain as dom
 import kui.cluster.domain.{ClusterAdmin as ClusterAdminPort, ClusterProfile}
 import kui.kafka.admin as adm
 import kui.kernel.BrokerId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
-import kui.observability.{MetricNames, Telemetry}
+import kui.observability.{MetricNames, Telemetry, UpstreamInstrumentation}
 
 /** The cluster domain's `ClusterAdmin` port, satisfied by `libs/kafka`'s.
   *
@@ -92,16 +94,16 @@ final class ClusterAdminAdapter[F[_]: Async](
       includeQuorum: Boolean
   ): F[Either[KuiError, (adm.ClusterDescription, Either[KuiError, Option[adm.QuorumInfo]])]] =
     if !includeQuorum then
-      admin
-        .describeCluster(connection)
+      Async[F]
+        .defer(admin.describeCluster(connection))
         .map(_.map(found => (found, Option.empty[adm.QuorumInfo].asRight[KuiError])))
     else {
       val safeQuorum: F[Either[KuiError, Option[adm.QuorumInfo]]] =
-        admin.describeQuorum(connection).attempt.map(flatten(profile))
+        Async[F].defer(admin.describeQuorum(connection)).attempt.map(flatten(profile))
 
       Async[F].uncancelable { poll =>
         Async[F].start(safeQuorum).flatMap { quorumFiber =>
-          poll(admin.describeCluster(connection))
+          poll(Async[F].defer(admin.describeCluster(connection)))
             .onCancel(quorumFiber.cancel)
             .onError(_ => quorumFiber.cancel)
             .flatMap {
@@ -215,36 +217,68 @@ final class ClusterAdminAdapter[F[_]: Async](
     * things", which is the lie a two-set model would have to tell.
     */
   def capabilities(profile: ClusterProfile): F[dom.ClusterFeatures] =
-    tracer
-      .spanBuilder(s"kui.cluster.admin.${Operations.Capabilities}")
-      .withSpanKind(SpanKind.Client)
-      .build
-      .use { span =>
-        span.addAttributes(
-          Attribute(MetricNames.Attr.Cluster, profile.id.value),
-          Attribute("kui.kafka.operation", Operations.Capabilities)
-        ) *>
-          clients
-            .withConnection(profile)(connection => admin.capabilities(connection))
-            .map(raw => (KafkaToDomain.features(raw), "ok"))
-            .handleErrorWith { failure =>
-              Async[F].realTimeInstant.flatMap { now =>
-                logger
-                  .warn(
-                    s"the capability probe for cluster ${profile.id.value} did not complete: " +
-                      failure.getClass.getName
-                  )
-                  .attempt
-                  .void
-                  .as((dom.ClusterFeatures.unprobed(now), "unprobed"))
-              }
+    inClientSpan[(dom.ClusterFeatures, String)](
+      profile,
+      Operations.Capabilities,
+      outcomeOf = _._2
+    ) {
+      Async[F]
+        .defer(clients.withConnection(profile)(connection => Async[F].defer(admin.capabilities(connection))))
+        .map(raw => (KafkaToDomain.features(raw), "ok"))
+        .handleErrorWith {
+          case NonFatal(failure) =>
+            Async[F].realTimeInstant.flatMap { now =>
+              safeLog(
+                logger.warn(
+                  s"the capability probe for cluster ${profile.id.value} did not complete: " +
+                    failure.getClass.getName
+                )
+              ).as((dom.ClusterFeatures.unprobed(now), "unprobed"))
             }
-            .flatMap { case (features, outcome) =>
-              span.addAttributes(Attribute(MetricNames.Attr.Outcome, outcome)).as(features)
-            }
-      }
+          case fatal =>
+            Async[F].raiseError(fatal)
+        }
+    }.map(_._1)
 
   // ------------------------------------------------------------------ the wrapper
+
+  private def safeLog(effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
+
+  private def safeTelemetry(effect: => F[Unit]): F[Unit] =
+    Async[F].defer(effect).recover { case NonFatal(_) => () }
+
+  /** Runs an admin call inside a best-effort `SpanKind.Client` span. Non-fatal OTel failures during span
+    * acquisition, scoping, attribute recording, or release never abort the Kafka call or discard its result.
+    */
+  private def inClientSpan[A](
+      profile: ClusterProfile,
+      operation: String,
+      extra: List[Attribute[?]] = Nil,
+      outcomeOf: A => String
+  )(run: F[A]): F[A] =
+    UpstreamInstrumentation.traceClientCall[F, A](
+      tracer = tracer,
+      spanName = s"kui.cluster.admin.$operation",
+      onExit = (span, exit) =>
+        exit match {
+          case Outcome.Succeeded(fa) =>
+            fa.flatMap(value => span.addAttributes(Attribute(MetricNames.Attr.Outcome, outcomeOf(value))))
+          case Outcome.Errored(_) | Outcome.Canceled() =>
+            Async[F].unit
+        }
+    ) { maybeSpan =>
+      val setInitialAttributes = maybeSpan.traverse_ { span =>
+        safeTelemetry(
+          span.addAttributes(
+            Attribute(MetricNames.Attr.Cluster, profile.id.value),
+            Attribute("kui.kafka.operation", operation)
+          )
+        ) *>
+          Async[F].whenA(extra.nonEmpty)(safeTelemetry(span.addAttributes(extra*)))
+      }
+      setInitialAttributes *> run
+    }
 
   /** One span, one failure log, one invalidation decision, for every method.
     *
@@ -259,30 +293,18 @@ final class ClusterAdminAdapter[F[_]: Async](
       extra: List[Attribute[?]] = Nil,
       downgradeSection: Option[String] = None
   )(call: kui.kernel.cluster.ClusterConnection => F[Either[KuiError, A]]): F[Either[KuiError, A]] =
-    tracer
-      .spanBuilder(s"kui.cluster.admin.$operation")
-      // `Client`: the call leaves the process. Drawn as an internal step, a trace of a slow dashboard would
-      // not show that the time was spent waiting for a broker.
-      .withSpanKind(SpanKind.Client)
-      .build
-      .use { span =>
-        for {
-          _ <- span.addAttributes(
-            Attribute(MetricNames.Attr.Cluster, profile.id.value),
-            Attribute("kui.kafka.operation", operation)
-          )
-          _ <- if extra.isEmpty then Async[F].unit else span.addAttributes(extra*)
-          outcome <- clients
-            .withConnection(profile)(call)
-            .attempt
-            .map(flatten[A](profile))
-            .flatTap(_.fold(reportFailure(profile, operation, downgradeSection), _ => Async[F].unit))
-          _ <- span.addAttributes(
-            Attribute(MetricNames.Attr.Outcome, outcome.fold(_.code.wire, _ => "ok"))
-          )
-
-        } yield outcome
-      }
+    inClientSpan[Either[KuiError, A]](
+      profile,
+      operation,
+      extra = extra,
+      outcomeOf = _.fold(_.code.wire, _ => "ok")
+    ) {
+      Async[F]
+        .defer(clients.withConnection(profile)(connection => Async[F].defer(call(connection))))
+        .attempt
+        .map(flatten[A](profile))
+        .flatTap(_.fold(reportFailure(profile, operation, downgradeSection), _ => Async[F].unit))
+    }
 
   /** An exception that escaped `libs/kafka` is a defect, so it is caught here and named as one.
     *
@@ -325,14 +347,13 @@ final class ClusterAdminAdapter[F[_]: Async](
         s"cluster ${profile.id.value} could not answer $operation: ${error.code.wire}${causeOf(error)}"
     }
 
-    logger.warn(warning).attempt.void >> {
+    safeLog(logger.warn(warning)) >> {
       if ReconnectPolicy.shouldInvalidate(error) then
-        logger
-          .warn(
+        safeLog(
+          logger.warn(
             s"kafka admin client invalidated for cluster ${profile.id.value} after ${error.code.wire}"
           )
-          .attempt
-          .void >> clients.invalidate(profile.id).attempt.void
+        ) >> Async[F].defer(clients.invalidate(profile.id)).recover { case NonFatal(_) => () }
       else Async[F].unit
     }
   }
@@ -358,8 +379,9 @@ object ClusterAdminAdapter {
       telemetry: Telemetry[F],
       logger: StructuredLogger[F]
   ): F[ClusterAdminAdapter[F]] =
-    telemetry
-      .tracer("kui.cluster.admin")
+    Async[F]
+      .defer(telemetry.tracer("kui.cluster.admin"))
+      .recover { case NonFatal(_) => Tracer.noop[F] }
       .map(tracer => new ClusterAdminAdapter[F](admin, sweeper, clients, tracer, logger))
 
   /** The operation names that appear in the span name and in the `operation` metric attribute. They are

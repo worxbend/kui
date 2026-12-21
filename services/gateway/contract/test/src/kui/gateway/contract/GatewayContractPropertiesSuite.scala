@@ -2,6 +2,8 @@ package kui.gateway.contract
 
 import java.time.Instant
 
+import scala.collection.immutable.ListMap
+
 import io.circe.parser.decode
 import io.circe.syntax.*
 import io.circe.{Decoder, Encoder}
@@ -289,6 +291,56 @@ final class GatewayContractPropertiesSuite extends ScalaCheckSuite {
     assertEquals(emptyComplete.groupsWithoutLag, 0)
   }
 
+  test("GroupTotalsDto.of guards totalLag and groupsWithoutLag when states and lags lengths differ") {
+    val fewerLags = GroupTotalsDto.of(
+      List(GroupState.Stable, GroupState.Dead),
+      List(Some(5L)),
+      groupCount = 2L
+    )
+    assertEquals(fewerLags.totalLag, None)
+    assertEquals(fewerLags.groupsWithoutLag, 1)
+
+    val fewerLagsWithNone = GroupTotalsDto.of(
+      List(GroupState.Stable, GroupState.Dead, GroupState.Empty),
+      List(None),
+      groupCount = 3L
+    )
+    assertEquals(fewerLagsWithNone.totalLag, None)
+    assertEquals(fewerLagsWithNone.groupsWithoutLag, 3)
+
+    val noLagsForNonEmptyStates = GroupTotalsDto.of(
+      List(GroupState.Stable, GroupState.Dead),
+      Nil,
+      groupCount = 2L
+    )
+    assertEquals(noLagsForNonEmptyStates.totalLag, None)
+    assertEquals(noLagsForNonEmptyStates.groupsWithoutLag, 2)
+
+    val moreLags = GroupTotalsDto.of(
+      List(GroupState.Stable),
+      List(Some(5L), Some(7L)),
+      groupCount = 1L
+    )
+    assertEquals(moreLags.totalLag, None)
+    assertEquals(moreLags.groupsWithoutLag, 0)
+
+    val moreLagsWithNone = GroupTotalsDto.of(
+      List(GroupState.Stable),
+      List(Some(5L), None),
+      groupCount = 1L
+    )
+    assertEquals(moreLagsWithNone.totalLag, None)
+    assertEquals(moreLagsWithNone.groupsWithoutLag, 1)
+
+    val extraLagsForEmptyStates = GroupTotalsDto.of(
+      Nil,
+      List(Some(42L)),
+      groupCount = 0L
+    )
+    assertEquals(extraLagsForEmptyStates.totalLag, None)
+    assertEquals(extraLagsForEmptyStates.groupsWithoutLag, 0)
+  }
+
   property("GroupTotalsDto.from matches GroupTotalsDto.of and defaults totalItems=None to row count") {
     val genInput = for {
       rows <- Gen
@@ -370,6 +422,38 @@ final class GatewayContractPropertiesSuite extends ScalaCheckSuite {
 
   property("AppInfo round-trips through Circe JSON") {
     forAll(genAppInfo)(roundTrips[AppInfo])
+  }
+
+  test("AppInfo Circe encoder serializes features in canonical sorted key order regardless of map order") {
+    val build = BuildInfoDto(
+      version = "0.1.0-SNAPSHOT",
+      gitCommit = "0" * 40,
+      gitCommitShort = "0" * 7,
+      gitDirty = false,
+      builtAt = Instant.EPOCH,
+      scalaVersion = "3.9.0",
+      jdkVersion = "21"
+    )
+    val pairs = List(
+      "zeta" -> true,
+      "alpha" -> false,
+      "metrics" -> true,
+      "cors" -> false,
+      "ksql" -> true,
+      "audit" -> false,
+      "connect" -> true
+    )
+    val forward = AppInfo(build, AppInfo.AuthDisabled, "", List("cluster"), ListMap(pairs*))
+    val reversed = AppInfo(build, AppInfo.AuthDisabled, "", List("cluster"), ListMap(pairs.reverse*))
+    val hashed = AppInfo(build, AppInfo.AuthDisabled, "", List("cluster"), pairs.toMap)
+
+    assertEquals(forward, reversed)
+    assertEquals(forward, hashed)
+    assertEquals(forward.asJson.noSpaces, reversed.asJson.noSpaces)
+    assertEquals(forward.asJson.noSpaces, hashed.asJson.noSpaces)
+
+    val encodedKeys = forward.asJson.hcursor.downField("features").keys.map(_.toList)
+    assertEquals(encodedKeys, Some(pairs.map(_._1).sorted))
   }
 
   property("SearchAnswerDto round-trips through Circe JSON") {

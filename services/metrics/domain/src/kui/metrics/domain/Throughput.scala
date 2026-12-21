@@ -149,12 +149,14 @@ object ThroughputSeries {
       // Each rate is folded over the samples that carried *it*, not over the samples in the bucket. An
       // exporter that started publishing `MessagesInPerSec` halfway through an hour must not make the
       // bytes it published all hour read as absent, and must not make the first half read as measured.
-      ThroughputBucket(
-        startingAt = start,
-        bytesInPerSecond = Bucketing.mean(inBucket.flatMap(_.bytesInPerSecond)),
-        bytesOutPerSecond = Bucketing.mean(inBucket.flatMap(_.bytesOutPerSecond)),
-        recordsPerSecond = Bucketing.mean(inBucket.flatMap(_.recordsPerSecond))
-      )
+      if inBucket.isEmpty then ThroughputBucket.absentAt(start)
+      else
+        ThroughputBucket(
+          startingAt = start,
+          bytesInPerSecond = Bucketing.meanOf(inBucket)(_.bytesInPerSecond),
+          bytesOutPerSecond = Bucketing.meanOf(inBucket)(_.bytesOutPerSecond),
+          recordsPerSecond = Bucketing.meanOf(inBucket)(_.recordsPerSecond)
+        )
     }
 
     ThroughputSeries(range, from, to, buckets)

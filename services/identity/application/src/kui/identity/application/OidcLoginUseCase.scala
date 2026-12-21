@@ -1,13 +1,14 @@
 package kui.identity.application
 
 import cats.effect.kernel.{Clock, Sync}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import org.typelevel.log4cats.StructuredLogger
 
 import kui.identity.domain.{AuthMode, Identity}
 import kui.kernel.Secret
 import kui.kernel.error.{ApplicationError, KuiError}
-import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord}
+import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord, MutationOutcome}
 import kui.security.rbac.{IdentityAttributes, Provider, Rbac, SubjectKind}
 import kui.security.{Principal, PrincipalKind}
 
@@ -100,58 +101,77 @@ final class OidcLoginUseCase[F[_]: Sync](
   def complete(code: String, state: Secret[String]): F[Either[KuiError, Principal]] =
     if config.mode != AuthMode.Oidc then Sync[F].pure(unsupported.asLeft[Principal])
     else
-      for {
-        now <- Clock[F].realTimeInstant
-        claimed <- pending.redeem(state, now)
-        result <- claimed match {
-          case None =>
-            Sync[F]
-              .defer(logger.warn("an OIDC callback arrived with a state this process did not issue"))
-              .handleError(_ => ()) *>
-              AuthAuditing
-                .recordBestEffort(
-                  audit,
-                  AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
-                )
-                .as(OidcLoginUseCase.Refusal.asLeft[Principal])
-
-          case Some(waiting) =>
-            if code.trim.isEmpty then
-              Sync[F].uncancelable { _ =>
+      Sync[F].uncancelable { poll =>
+        for {
+          now <- Clock[F].realTimeInstant
+          claimed <- pending.redeem(state, now)
+          result <- claimed match {
+            case None =>
+              Sync[F]
+                .defer(logger.warn("an OIDC callback arrived with a state this process did not issue"))
+                .handleError(_ => ()) *>
                 AuthAuditing
                   .recordBestEffort(
                     audit,
                     AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
                   )
                   .as(OidcLoginUseCase.Refusal.asLeft[Principal])
-              }
-            else
-              Sync[F].uncancelable { poll =>
-                poll(provider.complete(code, waiting)).flatMap {
-                  case Left(error) =>
-                    AuthAuditing
-                      .recordBestEffort(
-                        audit,
-                        AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
-                      )
-                      .as(error.asLeft[Principal])
-                  case Right(identity) =>
-                    val principal = principalFor(identity)
-                    AuthAuditing
-                      .recordBestEffort(
-                        audit,
-                        AuthenticationRecord.succeeded(
-                          now,
-                          AuthenticationEvent.OidcCallback,
-                          principal,
-                          Map("roles" -> principal.roles.size.toString)
+
+            case Some(waiting) =>
+              def recordAudit(outcome: MutationOutcome): F[Unit] =
+                AuthAuditing.recordBestEffort(
+                  audit,
+                  AuthenticationRecord(
+                    now,
+                    AuthenticationEvent.OidcCallback,
+                    "unknown",
+                    Principal.Anonymous,
+                    outcome,
+                    Map.empty
+                  )
+                )
+
+              if code.trim.isEmpty then
+                AuthAuditing
+                  .recordBestEffort(
+                    audit,
+                    AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
+                  )
+                  .as(OidcLoginUseCase.Refusal.asLeft[Principal])
+              else
+                poll(Sync[F].defer(provider.complete(code, waiting)))
+                  .onCancel(recordAudit(MutationOutcome.Unknown))
+                  .attempt
+                  .flatMap {
+                    case Left(failure) =>
+                      recordAudit(MutationOutcome.Failed) >>
+                        Sync[F].raiseError[Either[KuiError, Principal]](failure)
+
+                    case Right(Left(error)) =>
+                      AuthAuditing
+                        .recordBestEffort(
+                          audit,
+                          AuthenticationRecord.refused(now, AuthenticationEvent.OidcCallback, "unknown")
                         )
-                      )
-                      .as(principal.asRight[KuiError])
-                }
-              }
-        }
-      } yield result
+                        .as(error.asLeft[Principal])
+
+                    case Right(Right(identity)) =>
+                      val principal = principalFor(identity)
+                      AuthAuditing
+                        .recordBestEffort(
+                          audit,
+                          AuthenticationRecord.succeeded(
+                            now,
+                            AuthenticationEvent.OidcCallback,
+                            principal,
+                            Map("roles" -> principal.roles.size.toString)
+                          )
+                        )
+                        .as(principal.asRight[KuiError])
+                  }
+          }
+        } yield result
+      }
 
   private val unsupported: KuiError =
     ApplicationError.Unsupported(s"signing in through a provider when kui.auth.type is '${config.mode.wire}'")

@@ -1,6 +1,8 @@
 package kui.cluster.infrastructure
 
 import java.net.{InetAddress, UnknownHostException}
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration.*
 
@@ -130,5 +132,38 @@ final class UrlBootstrapPolicySuite extends KuiIOSuite {
       assertEquals(result, Right(()))
       assertEquals(lookups, 0)
     }
+  }
+
+  test("stalledBlockingDnsIsInterruptedOnResolveTimeout") {
+    val publicIp = Array(InetAddress.getByAddress(Array(93.toByte, 184.toByte, 216.toByte, 34.toByte)))
+    val started = new CountDownLatch(1)
+    val unblock = new CountDownLatch(1)
+    val interrupted = new AtomicBoolean(false)
+
+    val policy = UrlBootstrapPolicy.withResolver[IO](
+      UrlPolicy.Strict,
+      resolve = _ => {
+        started.countDown()
+        try {
+          val _ = unblock.await(10L, TimeUnit.SECONDS)
+          publicIp
+        } catch {
+          case e: InterruptedException =>
+            interrupted.set(true)
+            throw e
+        }
+      },
+      resolveTimeout = 100.millis
+    )
+
+    policy
+      .check(BootstrapServers.unsafe("stalled.example.com:9092"))
+      .timeout(2.seconds)
+      .map { result =>
+        assertEquals(started.getCount, 0L, "blocking DNS resolver must have started")
+        assert(interrupted.get(), "stalled blocking DNS must be interrupted when resolveTimeout expires")
+        assertEquals(result, Left(UrlBootstrapPolicy.UnresolvableError))
+      }
+      .guarantee(IO.delay(unblock.countDown()))
   }
 }

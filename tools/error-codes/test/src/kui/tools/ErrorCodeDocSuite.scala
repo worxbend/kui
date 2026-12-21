@@ -186,15 +186,14 @@ final class ErrorCodeDocSuite extends FunSuite {
       val _ = Files.createDirectories(target.getParent)
       val _ = Files.writeString(target, "# existing\n", StandardCharsets.UTF_8)
       val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("---------"))
-      try
-        if !Files.isReadable(target) then {
-          val checked = ErrorCodeDocMain.run(Array("--check", target.toString), root)
-          assertEquals(checked.status, 1, checked.message)
-          assertEquals(ErrorCodeDocMain.exitStatus(checked), Some(1))
-          assertEquals(checked.write, None)
-          assert(checked.message.contains("failed to read"), checked.message)
-        }
-      finally {
+      try {
+        assume(!Files.isReadable(target), "root/non-POSIX filesystem ignores 000 permissions")
+        val checked = ErrorCodeDocMain.run(Array("--check", target.toString), root)
+        assertEquals(checked.status, 1, checked.message)
+        assertEquals(ErrorCodeDocMain.exitStatus(checked), Some(1))
+        assertEquals(checked.write, None)
+        assert(checked.message.contains("failed to read"), checked.message)
+      } finally {
         val _ = Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rw-r--r--"))
       }
     }

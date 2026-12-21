@@ -3,8 +3,9 @@ package kui.gateway.api.client
 import java.time.Instant
 import java.util.concurrent.CancellationException
 
+import scala.compiletime.asMatchable
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
-import scala.util.control.{NoStackTrace, NonFatal}
+import scala.util.control.NonFatal
 
 import cats.data.NonEmptyList
 import cats.effect.kernel.{Async, Clock, Outcome, Poll, Ref, Resource}
@@ -753,23 +754,68 @@ object SttpServiceClient {
   /** Wraps a typed error so it can travel through an `fs2.Stream`, which has no error channel of its own.
     * `ContractRouting` (GW-006) unwraps it again.
     */
-  final case class UpstreamRejection(error: KuiError)
-      extends Exception(error.message)
-      with TypedStreamRejection {
-    override def isLocalRefusal: Boolean =
-      Option(getCause).contains(LocalRefusalMarker)
+  final class UpstreamRejection private (
+      val error: KuiError,
+      override val isLocalRefusal: Boolean
+  ) extends Exception(error.message)
+      with TypedStreamRejection
+      with Product
+      with Serializable {
+
+    def this(error: KuiError) = this(error, isLocalRefusal = false)
+
+    def copy(error: KuiError = this.error): UpstreamRejection =
+      new UpstreamRejection(error, this.isLocalRefusal)
+
+    override def productPrefix: String = "UpstreamRejection"
+
+    override def productArity: Int = 2
+
+    override def productElement(n: Int): Any =
+      (error, isLocalRefusal).productElement(n)
+
+    override def productElementName(n: Int): String =
+      UpstreamRejection.ProductElementNames(n)
+
+    override def canEqual(that: Any): Boolean =
+      that.isInstanceOf[UpstreamRejection]
+
+    override def equals(other: Any): Boolean =
+      other.asMatchable match {
+        case that: UpstreamRejection =>
+          this.error == that.error && this.isLocalRefusal == that.isLocalRefusal
+        case _ => false
+      }
+
+    override def hashCode(): Int =
+      scala.runtime.ScalaRunTime._hashCode(this)
+
+    override def toString: String =
+      if isLocalRefusal then s"UpstreamRejection($error, isLocalRefusal = true)"
+      else s"UpstreamRejection($error)"
   }
 
-  private object LocalRefusalMarker extends RuntimeException("local_refusal") with NoStackTrace
+  object UpstreamRejection {
+
+    private val ProductElementNames: Array[String] = Array("error", "isLocalRefusal")
+
+    def apply(error: KuiError): UpstreamRejection =
+      new UpstreamRejection(error, isLocalRefusal = false)
+
+    private[api] def localRefusal(error: KuiError): UpstreamRejection =
+      new UpstreamRejection(error, isLocalRefusal = true)
+
+    def unapply(rejection: UpstreamRejection): Some[KuiError] =
+      Some(rejection.error)
+
+    given CanEqual[UpstreamRejection, UpstreamRejection] = CanEqual.derived
+  }
 
   /** Marks an [[UpstreamRejection]] as a local client transport/pool/policy refusal so callers receive the
     * typed error while `CapabilityReportingServiceClient` skips dimming a healthy upstream.
     */
-  private[api] def localRefusal(error: KuiError): UpstreamRejection = {
-    val rejection = UpstreamRejection(error)
-    val _ = rejection.initCause(LocalRefusalMarker)
-    rejection
-  }
+  private[api] def localRefusal(error: KuiError): UpstreamRejection =
+    UpstreamRejection.localRefusal(error)
 
   /** The path exactly as it goes on the wire, which is what the service will hash on the other side. */
   def pathOf(request: GenericRequest[?, ?]): String =

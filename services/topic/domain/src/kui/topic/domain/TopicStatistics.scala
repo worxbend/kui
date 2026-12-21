@@ -67,6 +67,23 @@ object TopicStatistics {
     val topics = snapshot.topics
     val topicLen = topics.length
 
+    def finish(
+        visibleTopics: Int,
+        partitionSum: Long,
+        sizeSum: Long,
+        allSizesPresent: Boolean,
+        visibleIncomplete: Int,
+        extraVisibleIncomplete: Int
+    ): TopicStatistics = {
+      val described = visibleIncomplete == 0
+      TopicStatistics(
+        topicCount = visibleTopics + extraVisibleIncomplete,
+        partitionCount = Option.when(described)(partitionSum),
+        sizeBytes = Option.when(described && allSizesPresent)(sizeSum),
+        incompleteTopics = visibleIncomplete
+      )
+    }
+
     @tailrec
     def scanTopics(
         index: Int,
@@ -77,15 +94,16 @@ object TopicStatistics {
         visibleIncomplete: Int,
         extraVisibleIncomplete: Int
     ): TopicStatistics =
-      if index >= topicLen then {
-        val described = visibleIncomplete == 0
-        TopicStatistics(
-          topicCount = visibleTopics + extraVisibleIncomplete,
-          partitionCount = Option.when(described)(partitionSum),
-          sizeBytes = Option.when(described && allSizesPresent)(sizeSum),
-          incompleteTopics = visibleIncomplete
+      if index >= topicLen then
+        finish(
+          visibleTopics,
+          partitionSum,
+          sizeSum,
+          allSizesPresent,
+          visibleIncomplete,
+          extraVisibleIncomplete
         )
-      } else {
+      else {
         val row = topics(index)
         if visible(row.name) then {
           if visibleIncomplete == 0 then {
@@ -128,31 +146,97 @@ object TopicStatistics {
           )
       }
 
-    if snapshot.incomplete.isEmpty then
-      scanTopics(
-        index = 0,
-        visibleTopics = 0,
-        partitionSum = 0L,
-        sizeSum = 0L,
-        allSizesPresent = true,
-        visibleIncomplete = 0,
-        extraVisibleIncomplete = 0
-      )
+    @tailrec
+    def scanUniqueTopics(
+        iter: Iterator[TopicSummary],
+        visibleTopics: Int,
+        partitionSum: Long,
+        sizeSum: Long,
+        allSizesPresent: Boolean,
+        visibleIncomplete: Int,
+        extraVisibleIncomplete: Int
+    ): TopicStatistics =
+      if !iter.hasNext then
+        finish(
+          visibleTopics,
+          partitionSum,
+          sizeSum,
+          allSizesPresent,
+          visibleIncomplete,
+          extraVisibleIncomplete
+        )
+      else {
+        val row = iter.next()
+        if visible(row.name) then {
+          if visibleIncomplete == 0 then {
+            val nextAllSizes = allSizesPresent && row.sizeBytes.isDefined
+            val nextSizeSum =
+              if !allSizesPresent then 0L
+              else
+                row.sizeBytes match {
+                  case Some(bytes) => sizeSum + bytes
+                  case None => 0L
+                }
+            scanUniqueTopics(
+              iter = iter,
+              visibleTopics = visibleTopics + 1,
+              partitionSum = partitionSum + row.partitionCount.toLong,
+              sizeSum = nextSizeSum,
+              allSizesPresent = nextAllSizes,
+              visibleIncomplete = visibleIncomplete,
+              extraVisibleIncomplete = extraVisibleIncomplete
+            )
+          } else
+            scanUniqueTopics(
+              iter = iter,
+              visibleTopics = visibleTopics + 1,
+              partitionSum = 0L,
+              sizeSum = 0L,
+              allSizesPresent = false,
+              visibleIncomplete = visibleIncomplete,
+              extraVisibleIncomplete = extraVisibleIncomplete
+            )
+        } else
+          scanUniqueTopics(
+            iter = iter,
+            visibleTopics = visibleTopics,
+            partitionSum = partitionSum,
+            sizeSum = sizeSum,
+            allSizesPresent = allSizesPresent,
+            visibleIncomplete = visibleIncomplete,
+            extraVisibleIncomplete = extraVisibleIncomplete
+          )
+      }
+
+    def scan(visibleIncomplete: Int, extraVisibleIncomplete: Int): TopicStatistics =
+      if snapshot.isStrictlySortedByName then
+        scanTopics(
+          index = 0,
+          visibleTopics = 0,
+          partitionSum = 0L,
+          sizeSum = 0L,
+          allSizesPresent = true,
+          visibleIncomplete = visibleIncomplete,
+          extraVisibleIncomplete = extraVisibleIncomplete
+        )
+      else
+        scanUniqueTopics(
+          iter = snapshot.byName.valuesIterator,
+          visibleTopics = 0,
+          partitionSum = 0L,
+          sizeSum = 0L,
+          allSizesPresent = true,
+          visibleIncomplete = visibleIncomplete,
+          extraVisibleIncomplete = extraVisibleIncomplete
+        )
+
+    if snapshot.incomplete.isEmpty then scan(visibleIncomplete = 0, extraVisibleIncomplete = 0)
     else {
       val incompleteKeys = snapshot.incomplete.keysIterator
 
       @tailrec
       def scanIncomplete(visibleIncomplete: Int, extraVisibleIncomplete: Int): TopicStatistics =
-        if !incompleteKeys.hasNext then
-          scanTopics(
-            index = 0,
-            visibleTopics = 0,
-            partitionSum = 0L,
-            sizeSum = 0L,
-            allSizesPresent = true,
-            visibleIncomplete = visibleIncomplete,
-            extraVisibleIncomplete = extraVisibleIncomplete
-          )
+        if !incompleteKeys.hasNext then scan(visibleIncomplete, extraVisibleIncomplete)
         else {
           val name = incompleteKeys.next()
           if visible(name) then {

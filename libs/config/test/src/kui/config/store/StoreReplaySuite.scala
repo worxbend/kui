@@ -1282,20 +1282,33 @@ final class StoreReplaySuite extends KuiIOSuite {
         .timed
     } yield timed
 
-    // 2. Prepare consumes the entire 10s budget -> fails fast before replay or seek ever start.
+    // 2. Prepare consumes the entire 10s budget (9s endOffset + 1s post-prepare log) -> fails fast in
+    // `remainingBudget` before replay or seek ever start, without racing `prepare`'s 10s timeout.
     val prepareConsumesAll = for {
       state <- Ref.of[IO, StoreState](StoreState.empty)
       changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
       beginningCalls <- Ref.of[IO, Int](0)
       resumeCalls <- Ref.of[IO, Int](0)
+      slowInfoLogger = new Logger[IO] {
+        def error(message: => String): IO[Unit] = IO.unit
+        def warn(message: => String): IO[Unit] = IO.unit
+        def info(message: => String): IO[Unit] = IO.sleep(1.second)
+        def debug(message: => String): IO[Unit] = IO.unit
+        def trace(message: => String): IO[Unit] = IO.unit
+        def error(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def warn(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def info(t: Throwable)(message: => String): IO[Unit] = IO.sleep(1.second)
+        def debug(t: Throwable)(message: => String): IO[Unit] = IO.unit
+        def trace(t: Throwable)(message: => String): IO[Unit] = IO.unit
+      }
       log = new KafkaConfigStore.StoreLog[IO] {
         def beginningOffset: IO[Long] = beginningCalls.update(_ + 1).as(0L)
-        def endOffset: IO[Long] = IO.sleep(10.seconds).as(2L)
+        def endOffset: IO[Long] = IO.sleep(9.seconds).as(2L)
         def resumeFrom(nextOffset: Long): IO[Long] = resumeCalls.update(_ + 1).as(2L)
         def records: Stream[IO, KafkaConfigStore.LogRecord] = Stream.never[IO]
       }
       timed <- KafkaConfigStore
-        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, logger)
+        .bootstrapReplay[IO](log, state, changes, crypto, "__kui_config", 10.seconds, slowInfoLogger)
         .attempt
         .timed
       begins <- beginningCalls.get
@@ -1619,6 +1632,41 @@ final class StoreReplaySuite extends KuiIOSuite {
           assertEquals(writeTimedOut.left.map(_.code), Left(ErrorCode.Timeout), clue = label)
           assertEquals(roPut, Left(ConfigStore.notConfigured), clue = label)
       }
+    }
+  }
+
+  test("storeFollowerUsesInjectedJitterGeneratorDeterministically") {
+    val policy = StoreRetryPolicy(initialDelay = 1.second, maxDelay = 8.seconds, jitter = 0.2)
+
+    def measureFirstRetryDelay(jitterSample: Double): IO[FiniteDuration] =
+      for {
+        state <- Ref.of[IO, StoreState](StoreState.empty)
+        changes <- KafkaConfigStore.ChangeHub.create[IO](KafkaConfigStore.ChangeBufferSize)
+        waiter <- WriteWaiter.create[IO]
+        health <- StoreHealthRef.of[IO](StoreHealth.Healthy(-1L, Instant.EPOCH, Nil))
+        resumedAt <- Deferred[IO, FiniteDuration]
+        log = new KafkaConfigStore.StoreLog[IO] {
+          def beginningOffset: IO[Long] = IO.pure(0L)
+          def endOffset: IO[Long] = IO.pure(0L)
+          def resumeFrom(nextOffset: Long): IO[Long] =
+            IO.monotonic.flatTap(now => resumedAt.complete(now).void).as(0L)
+          def records: Stream[IO, KafkaConfigStore.LogRecord] =
+            Stream.raiseError[IO](new org.apache.kafka.common.errors.DisconnectException("lost"))
+        }
+        started <- IO.monotonic
+        runtime = KafkaConfigStore.StoreRuntime(state, changes, crypto, logger)
+        settings = KafkaConfigStore.FollowSettings(waiter, health, "kafka:9092", policy, 5.seconds)
+        fiber <- StoreFollower.followLoop[IO](log, runtime, settings, () => jitterSample).start
+        resumed <- resumedAt.get
+        _ <- fiber.cancel
+      } yield resumed - started
+
+    for {
+      minDelay <- TestControl.executeEmbed(measureFirstRetryDelay(0.0))
+      maxDelay <- TestControl.executeEmbed(measureFirstRetryDelay(1.0))
+    } yield {
+      assertEquals(minDelay, 800.millis)
+      assertEquals(maxDelay, 1200.millis)
     }
   }
 }

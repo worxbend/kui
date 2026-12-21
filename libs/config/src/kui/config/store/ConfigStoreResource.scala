@@ -24,35 +24,49 @@ object ConfigStoreResource {
   ): Resource[F, ConfigStore[F]] =
     config.kafka match {
       case Some(kafka) =>
-        for {
-          keyring <- Resource.eval(keyringOf[F](config))
-          _ <- runBootstrap(StoreClients.admin[F](kafka, s"$clientId-bootstrap", config.replayTimeout))(
-            admin =>
-              StoreBootstrap.ensureTopics[F](
-                admin,
-                StoreTopics.of(config),
-                config.replicationFactor,
-                kafka.bootstrapServers.value,
-                config.replayTimeout
-              )
-          )
-          store <- KafkaConfigStore.resource[F](config, kafka, FieldCrypto[F](keyring), clientId)
-          _ <- Resource.eval(
-            logger.info(s"metadata store: client=$clientId replay complete, following the log")
-          )
-        } yield store
+        acquireKafka(
+          keyringOf[F](config),
+          runBootstrap(StoreClients.admin[F](kafka, s"$clientId-bootstrap", config.replayTimeout))(admin =>
+            StoreBootstrap.ensureTopics[F](
+              admin,
+              StoreTopics.of(config),
+              config.replicationFactor,
+              kafka.bootstrapServers.value,
+              config.replayTimeout
+            )
+          ),
+          keyring => KafkaConfigStore.resource[F](config, kafka, FieldCrypto[F](keyring), clientId),
+          clientId,
+          logger
+        )
 
       case None =>
         config.dir match {
           case Some(dir) => FileConfigStore.resource[F](dir, config.maxFileBytes)
           case None =>
             Resource.eval(
-              logger
-                .info("no metadata store is configured; using read-only empty metadata")
+              StoreLogging
+                .safe(logger.info("no metadata store is configured; using read-only empty metadata"))
                 .as(ConfigStore.empty[F])
             )
         }
     }
+
+  private[store] def acquireKafka[F[_]: Async, K](
+      keyring: F[K],
+      bootstrap: Resource[F, Unit],
+      openStore: K => Resource[F, ConfigStore[F]],
+      clientId: String,
+      logger: StructuredLogger[F]
+  ): Resource[F, ConfigStore[F]] =
+    for {
+      keys <- Resource.eval(keyring)
+      _ <- bootstrap
+      store <- openStore(keys)
+      _ <- Resource.eval(
+        StoreLogging.safe(logger.info(s"metadata store: client=$clientId replay complete, following the log"))
+      )
+    } yield store
 
   /** A Kafka store cannot safely read or write secret-bearing records without a keyring. */
   private def keyringOf[F[_]: Async](config: StoreConfig): F[EncryptionKeyring] =

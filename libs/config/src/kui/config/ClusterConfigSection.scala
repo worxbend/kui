@@ -97,21 +97,11 @@ private[config] object ClusterConfigSection {
 
   /** D-4: `properties` is file-only, and an environment variable under it says so rather than being ignored.
     */
-  private def rejectEnvironmentProperties(layers: Layers, indices: List[Int]): Problems[Unit] = {
-    val offenders = indices.flatMap(index => layers.envNamesUnder(s"$ClustersPrefix.$index.properties"))
-    offenders match {
-      case Nil => ().validNel
-      case names =>
-        ConfigProblem(
-          s"$ClustersPrefix.<n>.properties",
-          s"cannot be set from the environment (${names.mkString(", ")}); a Kafka property name contains " +
-            "dots that the KUI_* mapping cannot round-trip, so raw properties are read from a YAML file " +
-            "only. A secret inside properties still uses env:NAME, which travels through the environment " +
-            "as a value rather than as a key",
-          ConfigSourceName.Env
-        ).invalidNel
-    }
-  }
+  private def rejectEnvironmentProperties(layers: Layers, indices: List[Int]): Problems[Unit] =
+    ConfigLayers.rejectEnvironmentProperties(
+      s"$ClustersPrefix.<n>.properties",
+      indices.flatMap(index => layers.envNamesUnder(s"$ClustersPrefix.$index.properties"))
+    )
 
   /** Two clusters that resolve to the same id, named by both of their configured names. */
   private def rejectDuplicateIds(clusters: List[(Int, ClusterConfig)]): Problems[List[ClusterConfig]] =

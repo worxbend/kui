@@ -2,6 +2,7 @@ package kui.cluster.infrastructure
 
 import scala.annotation.tailrec
 import scala.collection.immutable.Queue
+import scala.util.control.NonFatal
 
 import cats.effect.kernel.{Async, Deferred, Poll, Ref, Resource}
 import cats.effect.syntax.all.*
@@ -281,6 +282,9 @@ object ClusterAdminClients {
           seen
       }
 
+    private def safeLog(effect: => F[Unit]): F[Unit] =
+      Async[F].defer(effect).recover { case NonFatal(_) => () }
+
     private def select(profile: ClusterProfile, authoritative: Boolean): F[ClusterConnection] =
       // Held under the exclusive write lease inside an uncancelable region. Evict before publishing
       // the new generation so a failed eviction is retried. The live registry also handles
@@ -296,9 +300,11 @@ object ClusterAdminClients {
         val selected = decision._1
         val stale = decision._2
         (if stale then
-           logger.info(
-             s"cluster ${profile.id.value} moved to profile version ${profile.version.value}; " +
-               "its admin client will be rebuilt"
+           safeLog(
+             logger.info(
+               s"cluster ${profile.id.value} moved to profile version ${profile.version.value}; " +
+                 "its admin client will be rebuilt"
+             )
            ) >> pool.evict(profile.id)
          else Async[F].unit) >> known
           .update(_.updated(profile.id, selected))
@@ -332,9 +338,11 @@ object ClusterAdminClients {
                   pool.evict(id).attempt.flatMap {
                     case Right(()) => Async[F].unit
                     case Left(failure) =>
-                      logger.warn(
-                        s"failed to evict admin client for cluster ${id.value} during shutdown " +
-                          s"(${failure.getClass.getName})"
+                      safeLog(
+                        logger.warn(
+                          s"failed to evict admin client for cluster ${id.value} during shutdown " +
+                            s"(${failure.getClass.getName})"
+                        )
                       )
                   }
                 else Async[F].unit

@@ -400,4 +400,58 @@ final class ConnectCapabilitiesSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test(
+    "a failing or synchronously throwing clusters.worker lookup degrades only that cluster without canceling sibling probes"
+  ) {
+    val asyncWorkerBoom = new RuntimeException("async worker lookup failed")
+    val syncWorkerBoom = new IllegalStateException("sync worker lookup threw")
+
+    val modes: List[(String, Boolean)] = List(
+      "async-failing worker lookup" -> false,
+      "sync-throwing worker lookup" -> true
+    )
+
+    modes.traverse_ { (label, throwSync) =>
+      for {
+        logger <- FakeStructuredLogger[IO]
+        siblingCanceled <- cats.effect.Ref.of[IO, Boolean](false)
+        healthySibling = new ConnectWorkerPort[IO] {
+          def connectors: IO[Either[KuiError, ConnectorFacts]] =
+            (IO.cede >> IO.pure(healthy)).onCancel(siblingCanceled.set(true))
+          def operate(connector: ConnectorName, operation: ConnectorOperation): IO[Either[KuiError, Unit]] =
+            IO.pure(Right(()))
+        }
+        // Custom source overriding only profileOf/all/worker (default resolveAll) where worker() fails.
+        failingLookupSource = new ClusterConnectSource[IO] {
+          private val views = List(profile(cluster, List(payments)), profile(readOnly, List(analytics)))
+          def profileOf(id: ClusterId): IO[Either[KuiError, ConnectProfileView]] =
+            IO.pure(views.find(_.cluster == id).toRight(ApplicationError.Conflict("no such cluster")))
+          def all: IO[List[ConnectProfileView]] = IO.pure(views)
+          def worker(id: ClusterId, connect: ConnectName): IO[Option[ConnectWorkerPort[IO]]] =
+            if id == cluster then if throwSync then throw syncWorkerBoom else IO.raiseError(asyncWorkerBoom)
+            else IO.pure(Some(healthySibling))
+        }
+        answer <- ConnectCapabilities.make[IO](failingLookupSource, logger).report
+        wasSiblingCanceled <- siblingCanceled.get
+        entries <- logger.entries
+      } yield {
+        assertEquals(wasSiblingCanceled, false, s"$label canceled sibling probe")
+        assertEquals(answer(cluster).status, degradedStatus, s"$label did not degrade broken cluster")
+        assert(
+          answer(cluster).reason.exists(_.contains("failed unexpectedly")),
+          s"$label: ${answer(cluster).reason}"
+        )
+        assertEquals(
+          answer(readOnly).status,
+          CapabilityState.Available.status,
+          s"$label wiped out healthy sibling cluster"
+        )
+        assert(
+          entries.exists(e => e.level == "error" && e.message.contains(cluster.value)),
+          s"$label did not log unexpected worker lookup failure"
+        )
+      }
+    }
+  }
 }

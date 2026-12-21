@@ -15,7 +15,7 @@ import kui.kernel.cluster.{
   ClusterSecurity
 }
 import kui.testkit.KuiIOSuite
-import kui.testkit.fakes.FakeStructuredLogger
+import kui.testkit.fakes.{FailingStructuredLogger, FakeStructuredLogger}
 
 final class ClusterCollectorsSuite extends KuiIOSuite {
   final private case class SampleProfile(
@@ -506,5 +506,64 @@ final class ClusterCollectorsSuite extends KuiIOSuite {
       totalAcquired <- acquired.get
       totalReleased <- released.get
     } yield assertEquals(totalReleased, totalAcquired)
+  }
+
+  test("watch continues reconciling after reconcile error even when logger fails or throws synchronously") {
+    val badProfile = sample("bad")
+    val goodProfile = sample("good")
+    val build = (p: SampleProfile) =>
+      if p.id.value == "bad" then Resource.eval(IO.raiseError[String](new RuntimeException("boom-bad")))
+      else Resource.pure[IO, String](s"res:${p.id.value}")
+
+    val throwingLogger = new org.typelevel.log4cats.StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    loggers.traverse_ { case (label, badLogger) =>
+      for {
+        queue <- Queue.synchronous[IO, List[SampleProfile]]
+        currentAfterRecovery <- ClusterCollectors
+          .resource[IO, SampleProfile, String](Nil, _.id)(build)
+          .use { live =>
+            live.watch(Stream.repeatEval(queue.take), badLogger).use { _ =>
+              for {
+                _ <- queue.offer(List(badProfile))
+                _ <- queue.offer(List(goodProfile))
+                _ <- queue.offer(List(goodProfile))
+                current <- live.current
+              } yield current
+            }
+          }
+      } yield assertEquals(
+        currentAfterRecovery,
+        Map(goodProfile.id -> (goodProfile, "res:good")),
+        label
+      )
+    }
   }
 }

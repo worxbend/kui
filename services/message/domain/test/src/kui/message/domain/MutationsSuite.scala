@@ -4,8 +4,8 @@ import munit.ScalaCheckSuite
 import org.scalacheck.Gen
 import org.scalacheck.Prop.forAll
 
-import kui.kernel.error.ErrorCode
-import kui.kernel.{ClusterId, Offset, OffsetRange, PartitionId, TopicName}
+import kui.kernel.error.{ErrorCode, KuiError}
+import kui.kernel.{ClusterId, Offset, OffsetRange, PartitionId, TopicName, ValidationError}
 
 /** The three things M3 does that change a cluster, and the rules that stop each of them being asked for by
   * accident.
@@ -46,6 +46,19 @@ final class MutationsSuite extends ScalaCheckSuite {
       destination: Destination = Destination(archive, None)
   ) = ResendRequest.of(cluster, source, destination, keepHeaders = true)
 
+  private def assertValidationField[A](
+      attempt: Either[KuiError, A],
+      expectedField: String,
+      clue: String = ""
+  ): Unit =
+    attempt match {
+      case Left(error) =>
+        assertEquals(error.code, ErrorCode.Validation, clue)
+        assertEquals(error.details.flatMap(_.field), List(expectedField), clue)
+      case Right(value) =>
+        fail(s"expected validation rejection on '$expectedField' ($clue), got $value")
+    }
+
   test("countDefaultsToOneAndIsBoundedRatherThanClamped") {
     assertEquals(produce(None).map(_.count), Right(1))
     assertEquals(produce(Some(1)).map(_.count), Right(1))
@@ -54,9 +67,9 @@ final class MutationsSuite extends ScalaCheckSuite {
       Right(ProduceRequest.DefaultMaxCount)
     )
 
-    assert(produce(Some(0)).isLeft)
-    assert(produce(Some(-1)).isLeft)
-    assert(produce(Some(ProduceRequest.DefaultMaxCount + 1)).isLeft)
+    assertValidationField(produce(Some(0)), "count", "zero count")
+    assertValidationField(produce(Some(-1)), "count", "negative count")
+    assertValidationField(produce(Some(ProduceRequest.DefaultMaxCount + 1)), "count", "above maxCount")
   }
 
   test("aRefusedCountNamesTheLimit") {
@@ -93,9 +106,17 @@ final class MutationsSuite extends ScalaCheckSuite {
   }
 
   test("aHeaderWithNoNameIsRefused") {
-    assert(produce(Some(1), headers = List("" -> Some("v"))).isLeft)
-    assert(produce(Some(1), headers = List("k" -> Some(""))).isRight, "an empty header value is legal")
-    assert(produce(Some(1), headers = List("k" -> None)).isRight, "a header with no value is legal")
+    assertValidationField(produce(Some(1), headers = List("" -> Some("v"))), "headers")
+    assertEquals(
+      produce(Some(1), headers = List("k" -> Some(""))).map(_.headers),
+      Right(List("k" -> Some(""))),
+      "an empty header value is legal"
+    )
+    assertEquals(
+      produce(Some(1), headers = List("k" -> None)).map(_.headers),
+      Right(List("k" -> None)),
+      "a header with no value is legal"
+    )
   }
 
   test("everyProduceCarriesItsMutationKind") {
@@ -108,27 +129,41 @@ final class MutationsSuite extends ScalaCheckSuite {
   }
 
   test("anEmptySourceRangeIsRefused") {
-    assert(resend(source = SourceRange(orders, p0, range(10, 10))).isLeft)
-    assert(resend(source = SourceRange(orders, p0, range(10, 11))).isRight)
+    assertValidationField(resend(source = SourceRange(orders, p0, range(10, 10))), "source.offsets")
+    assertEquals(
+      resend(source = SourceRange(orders, p0, range(10, 11))).map(_.source.offsets),
+      Right(range(10, 11))
+    )
   }
 
   test("copyingAPartitionOntoItselfIsRefused") {
     // It would append every record it reads and then read what it appended.
-    assert(resend(destination = Destination(orders, Some(p0))).isLeft)
+    assertValidationField(resend(destination = Destination(orders, Some(p0))), "destination")
     // The same topic, a different partition, is a legal (if unusual) request.
-    assert(resend(destination = Destination(orders, Some(PartitionId.unsafe(1)))).isRight)
-    assert(resend(destination = Destination(archive, Some(p0))).isRight)
+    val otherPartition = Destination(orders, Some(PartitionId.unsafe(1)))
+    val otherTopic = Destination(archive, Some(p0))
+    assertEquals(resend(destination = otherPartition).map(_.destination), Right(otherPartition))
+    assertEquals(resend(destination = otherTopic).map(_.destination), Right(otherTopic))
   }
 
   property("aWellFormedResendIsAcceptedForAnyNonEmptyWindow") {
     forAll(Gen.chooseNum(0L, 10000L), Gen.chooseNum(1L, 500L)) { (from, width) =>
-      assert(resend(source = SourceRange(orders, p0, range(from, from + width))).isRight)
+      val expected = range(from, from + width)
+      assertEquals(
+        resend(source = SourceRange(orders, p0, expected)).map(_.source.offsets),
+        Right(expected)
+      )
     }
   }
 
   test("anInvertedResendWindowIsNotEvenRepresentable") {
     // The range type refuses it, so no request can carry one and no use case has to check for it.
-    assert(OffsetRange.from(Offset.unsafe(10), Offset.unsafe(9)).isLeft)
+    OffsetRange.from(Offset.unsafe(10), Offset.unsafe(9)) match {
+      case Left(err: ValidationError.Invariant) =>
+        assertEquals(err.fieldName, "offsetRange")
+      case other =>
+        fail(s"expected ValidationError.Invariant on offsetRange, got $other")
+    }
   }
 
   test("resendFailureAndResendResultProvideCanEqualInstances") {

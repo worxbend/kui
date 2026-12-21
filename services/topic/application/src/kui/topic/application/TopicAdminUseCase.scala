@@ -1,6 +1,9 @@
 package kui.topic.application
 
 import java.time.Instant
+import java.util.Base64
+
+import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.data.EitherT
@@ -16,6 +19,31 @@ import kui.topic.domain.*
 
 /** A plan, and the token that authorises applying exactly it (ADR-045). */
 final case class Planned[A](plan: A, token: String, expiresAt: Instant)
+
+/** Outcome of a committed configuration change's post-write read-back.
+  *
+  * Separating read-back availability from the outer mutation `Either` keeps pre-write refusals and write
+  * failures (`Left`) distinct from a committed write whose follow-up `describeConfigs` failed
+  * (`Right(ReadBackUnavailable)`).
+  */
+enum ConfigAlterResult {
+
+  /** The configuration write succeeded and the updated configuration was read back from the broker. */
+  case ReadBack(view: TopicConfigView)
+
+  /** The configuration write succeeded, but the follow-up read-back failed. */
+  case ReadBackUnavailable(error: KuiError)
+
+  /** Compatibility projection to the legacy nested `Either` representation. */
+  def toEither: Either[KuiError, TopicConfigView] = this match {
+    case ReadBack(view) => Right(view)
+    case ReadBackUnavailable(error) => Left(error)
+  }
+}
+
+object ConfigAlterResult {
+  given CanEqual[ConfigAlterResult, ConfigAlterResult] = CanEqual.derived
+}
 
 /** Topic administration: create, configure, grow, delete.
   *
@@ -75,6 +103,22 @@ trait TopicAdminUseCase[F[_]] {
       change: TopicConfigChange
   )(using Functor[F]): F[Either[KuiError, Either[KuiError, TopicConfigView]]] =
     alterConfig(principal, cluster, topic, change).map(_.map(_.asRight[KuiError]))
+
+  /** Like [[alterConfig]], returning a typed [[ConfigAlterResult]] so callers distinguish pre-write failure
+    * (`Left`) from a committed write whose post-write read-back failed (`Right(ReadBackUnavailable)`).
+    */
+  def alterConfigResult(
+      principal: Principal,
+      cluster: ClusterId,
+      topic: TopicName,
+      change: TopicConfigChange
+  )(using Functor[F]): F[Either[KuiError, ConfigAlterResult]] =
+    alterConfigWithReadBack(principal, cluster, topic, change).map(
+      _.map {
+        case Right(view) => ConfigAlterResult.ReadBack(view)
+        case Left(error) => ConfigAlterResult.ReadBackUnavailable(error)
+      }
+    )
 
   /** What raising the partition count to `target` would do. Changes nothing. */
   def planPartitions(
@@ -229,8 +273,11 @@ object TopicAdminUseCase {
           topic: TopicName,
           change: TopicConfigChange
       ): F[Either[KuiError, TopicConfigView]] =
-        alterConfigWithReadBack(principal, cluster, topic, change).map(
-          _.map(_.getOrElse(TopicConfigView.Entries(Nil)))
+        alterConfigResult(principal, cluster, topic, change).map(
+          _.map {
+            case ConfigAlterResult.ReadBack(view) => view
+            case ConfigAlterResult.ReadBackUnavailable(_) => TopicConfigView.Entries(Nil)
+          }
         )
 
       override def alterConfigWithReadBack(
@@ -239,6 +286,14 @@ object TopicAdminUseCase {
           topic: TopicName,
           change: TopicConfigChange
       )(using Functor[F]): F[Either[KuiError, Either[KuiError, TopicConfigView]]] =
+        alterConfigResult(principal, cluster, topic, change).map(_.map(_.toEither))
+
+      override def alterConfigResult(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName,
+          change: TopicConfigChange
+      )(using Functor[F]): F[Either[KuiError, ConfigAlterResult]] =
         guard
           .guard(
             principal,
@@ -251,17 +306,18 @@ object TopicAdminUseCase {
             )
           )(writer.alterConfig(cluster, topic, change))
           .flatMap {
-            case Left(error) => error.asLeft[Either[KuiError, TopicConfigView]].pure[F]
+            case Left(error) => error.asLeft[ConfigAlterResult].pure[F]
             case Right(_) =>
               admin
                 .config(cluster, topic)
                 .attempt
                 .flatMap {
-                  case Right(Right(view)) => view.asRight[KuiError].asRight[KuiError].pure[F]
+                  case Right(Right(view)) =>
+                    ConfigAlterResult.ReadBack(TopicConfigUseCase.sorted(view)).asRight[KuiError].pure[F]
                   // The change was made. Failing the response now would tell the operator their edit did
                   // not happen, which is false and would have them make it a second time. Surface the
-                  // read-back failure inside `Right(Left(_))` so section-based routes can render
-                  // `Section.Unavailable` instead of fabricating an empty configuration view.
+                  // read-back failure inside `Right(ReadBackUnavailable(_))` so section-based routes can
+                  // render `Section.Unavailable` instead of fabricating an empty configuration view.
                   case Right(Left(error)) =>
                     MutationGuard
                       .safeLog(
@@ -270,7 +326,7 @@ object TopicAdminUseCase {
                             s"${error.message}); returning unavailable configuration view"
                         )
                       )
-                      .as(toKui(error).asLeft[TopicConfigView].asRight[KuiError])
+                      .as(ConfigAlterResult.ReadBackUnavailable(toKui(error)).asRight[KuiError])
                   case Left(failure) =>
                     val described = MutationAuditPolicy.describeThrowable(failure)
                     MutationGuard
@@ -281,9 +337,8 @@ object TopicAdminUseCase {
                         )
                       )
                       .as(
-                        InfrastructureError
-                          .Unreachable("kafka", described)
-                          .asLeft[TopicConfigView]
+                        ConfigAlterResult
+                          .ReadBackUnavailable(InfrastructureError.Unreachable("kafka", described))
                           .asRight[KuiError]
                       )
                 }
@@ -304,8 +359,9 @@ object TopicAdminUseCase {
             PartitionPlan.of(topic, detail.summary.partitionCount, target, now)
           )
           expiresAt = now.plus(TopicPlanToken.Ttl)
+          approval = PartitionApproval.of(detail, plan)
           token <- EitherT.liftF(
-            tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, plan.target.toString, expiresAt)
+            tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, approval.render, expiresAt)
           )
           _ <- EitherT.liftF(
             MutationGuard.safeLog(
@@ -325,26 +381,28 @@ object TopicAdminUseCase {
         (for {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
           signed <- EitherT(tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, now))
-          target <- EitherT.fromEither[F](
-            signed.toIntOption.toRight[KuiError](
-              ApplicationError.Invalid("this confirmation does not name a partition count", Nil)
-            )
+          // A token from before `partitions-v2` verifies (same key, same subject) and then fails to parse
+          // here, which is the same answer as a changed precondition: preview again.
+          approved <- EitherT.fromEither[F](
+            PartitionApproval.parse(signed).toRight(partitionPreconditionsChanged)
           )
           _ <- ensureWritable(
             principal,
             cluster,
             TopicMutation.IncreasePartitions,
             topic,
-            Map("to" -> target.toString)
+            Map("from" -> approved.current.toString, "to" -> approved.target.toString)
           )
           // Re-planned against the cluster as it is *now*, not as it was when the plan was rendered.
-          // The count can have moved in the five minutes the token is valid for, and a token that named
-          // twelve must not be applied to a topic that has since been grown to sixteen: the re-plan
-          // refuses that, because `PartitionPlan.of` requires a strict increase.
+          // Evaluating `PartitionPlan.of` first preserves `KUI-VALIDATION` when the topic was already grown
+          // to or beyond the target; checking `sameBinding` afterwards catches intermediate partition growth
+          // (e.g., 3 -> 5 before confirming 3 -> 6) and topic recreate (`topicId` drift) as `409`.
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
           plan <- EitherT.fromEither[F](
-            PartitionPlan.of(topic, detail.summary.partitionCount, target, now)
+            PartitionPlan.of(topic, detail.summary.partitionCount, approved.target, now)
           )
+          currentApproval = PartitionApproval.of(detail, plan)
+          _ <- EitherT.cond[F](currentApproval.sameBinding(approved), (), partitionPreconditionsChanged)
           _ <- EitherT(
             guard.guard(
               principal,
@@ -480,6 +538,88 @@ object TopicAdminUseCase {
     if raw == UnknownRecords then Some(None)
     else raw.toLongOption.filter(_ >= 0L).map(Some(_))
 
+  private val TopicIdLength: Int = 22
+  private val TopicIdBytes: Int = 16
+  private val UrlDecoder: Base64.Decoder = Base64.getUrlDecoder
+  private val UrlEncoder: Base64.Encoder = Base64.getUrlEncoder.withoutPadding
+
+  private def isBase64UrlChar(c: Char): Boolean =
+    (c >= 'A' && c <= 'Z') ||
+      (c >= 'a' && c <= 'z') ||
+      (c >= '0' && c <= '9') ||
+      c == '-' ||
+      c == '_'
+
+  /** Validates Kafka's canonical 22-character unpadded Base64URL 16-byte non-zero UUID format without pulling
+    * Kafka client classes into the application layer.
+    */
+  private[application] def isValidTopicId(raw: String): Boolean =
+    raw.length == TopicIdLength &&
+      raw.forall(isBase64UrlChar) &&
+      (try {
+        val bytes = UrlDecoder.decode(raw)
+        bytes.length == TopicIdBytes &&
+        bytes.exists(_ != 0) &&
+        UrlEncoder.encodeToString(bytes) == raw
+      } catch {
+        case NonFatal(_) => false
+      })
+
+  /** The detail a partition-increase token signs: `partitions-v2;<topicIdOrNone>;<current>;<target>`.
+    *
+    * Binds the topic incarnation (`topicId`, when reported by the broker) and the baseline partition count
+    * (`current`) alongside `target` so a token planned before a topic recreate or concurrent partial growth
+    * cannot execute an irreversible expansion against an altered topic.
+    */
+  final private case class PartitionApproval(
+      topicId: Option[String],
+      current: Int,
+      target: Int
+  ) {
+
+    def render: String =
+      List(
+        PartitionApproval.Version,
+        topicId.getOrElse(PartitionApproval.NoTopicId),
+        current.toString,
+        target.toString
+      ).mkString(PartitionApproval.Separator)
+
+    /** Whether `other` names the same topic incarnation, baseline count, and target count. */
+    def sameBinding(other: PartitionApproval): Boolean =
+      topicId == other.topicId && current == other.current && target == other.target
+  }
+
+  private object PartitionApproval {
+
+    val Version: String = "partitions-v2"
+    val Separator: String = ";"
+    val NoTopicId: String = "none"
+
+    def of(detail: TopicDetail, plan: PartitionPlan): PartitionApproval =
+      PartitionApproval(
+        topicId = detail.topicId.filter(isValidTopicId),
+        current = plan.current,
+        target = plan.target
+      )
+
+    /** The signed detail back as an approval. `None` for anything that is not a valid `partitions-v2` line,
+      * including legacy plain-integer tokens minted before it.
+      */
+    def parse(signed: String): Option[PartitionApproval] =
+      signed.split(Separator, -1).toList match {
+        case Version :: rawTopicId :: rawCurrent :: rawTarget :: Nil =>
+          for {
+            id <-
+              if rawTopicId == NoTopicId then Some(None)
+              else Option.when(isValidTopicId(rawTopicId))(Some(rawTopicId))
+            current <- rawCurrent.toIntOption.filter(_ >= 0)
+            target <- rawTarget.toIntOption.filter(t => t > current && t <= NewTopicSpec.MaxPartitions)
+          } yield PartitionApproval(id, current, target)
+        case _ => None
+      }
+  }
+
   /** The detail a delete token signs: `delete-v3;<topicId>;<partitions>;<autoCreate>;<plannedRecords>`.
     *
     * ==What binds and what is only carried==
@@ -529,14 +669,6 @@ object TopicAdminUseCase {
     val Version: String = "delete-v3"
     val Separator: String = ";"
 
-    /** Kafka's sentinel UUID (`Uuid.ZERO_UUID.toString`), representing an absent topic identity. */
-    private val ZeroTopicId: String = "AAAAAAAAAAAAAAAAAAAAAA"
-
-    private def isValidTopicId(raw: String): Boolean =
-      raw.nonEmpty &&
-        raw != ZeroTopicId &&
-        !raw.exists(c => c == ';' || c == '|' || Character.isISOControl(c))
-
     /** The approval for `plan` over `detail`, or a refusal when the topic cannot be safely identified. */
     def of(detail: TopicDetail, plan: DeletionPlan): Either[KuiError, DeleteApproval] =
       for {
@@ -575,6 +707,9 @@ object TopicAdminUseCase {
         case _ => None
       }
   }
+
+  private val partitionPreconditionsChanged: KuiError =
+    ApplicationError.InvalidState("topic partition increase preconditions changed; preview the change again")
 
   private val preconditionsChanged: KuiError =
     ApplicationError.InvalidState("topic deletion preconditions changed; preview the deletion again")

@@ -920,11 +920,10 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
   test("the string filter is case-insensitive independently of the host locale") {
     val records = List(raw(0, "invoice")).map(_.asRight[KuiError])
 
-    IO(Locale.getDefault)
-      .bracket { _ =>
-        IO(Locale.setDefault(Locale.forLanguageTag("tr-TR"))) *>
-          events(useCase(records), request(10, Some("I")))
-      }(previous => IO(Locale.setDefault(previous)))
+    BrowseUseCaseSuite
+      .withDefaultLocale(Locale.forLanguageTag("tr-TR"))(
+        events(useCase(records), request(10, Some("I")))
+      )
       .map { produced =>
         assertEquals(delivered(produced), List("invoice"))
       }
@@ -1752,4 +1751,17 @@ final class BrowseUseCaseSuite extends KuiIOSuite {
       })
     }
   }
+}
+
+private object BrowseUseCaseSuite {
+
+  private val localePermits = new java.util.concurrent.Semaphore(1, true)
+
+  def withDefaultLocale[A](locale: Locale)(effect: => IO[A]): IO[A] =
+    cats.effect.kernel.Resource
+      .make(IO.interruptible(localePermits.acquire()))(_ => IO(localePermits.release()))
+      .use { _ =>
+        IO(Locale.getDefault)
+          .bracket(_ => IO(Locale.setDefault(locale)) *> effect)(previous => IO(Locale.setDefault(previous)))
+      }
 }

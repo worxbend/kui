@@ -7,11 +7,13 @@ import scala.concurrent.duration.*
 import cats.effect.IO
 import cats.effect.testkit.TestControl
 import cats.syntax.all.*
+import org.typelevel.log4cats.StructuredLogger
 
 import kui.cache.{Snapshot, SnapshotStatus}
 import kui.cluster.domain.ClusterProfileFixtures
 import kui.kernel.ClusterId
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
+import kui.testkit.fakes.FailingStructuredLogger
 
 /** The staleness contract, and the one promise that makes the dashboard fast: a read never calls a broker.
   *
@@ -295,5 +297,46 @@ final class ClusterTopologyUseCaseSuite extends munit.CatsEffectSuite {
     }
 
     TestControl.executeEmbed(scenario)
+  }
+
+  test("forceRefreshSurvivesFailingAndThrowingLogger") {
+    val throwingLogger: StructuredLogger[IO] = new StructuredLogger[IO] {
+      private def boom: IO[Unit] = throw new IllegalStateException("logger threw synchronously")
+      def trace(message: => String): IO[Unit] = boom
+      def debug(message: => String): IO[Unit] = boom
+      def info(message: => String): IO[Unit] = boom
+      def warn(message: => String): IO[Unit] = boom
+      def error(message: => String): IO[Unit] = boom
+      def trace(t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(t: Throwable)(message: => String): IO[Unit] = boom
+      def info(t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(t: Throwable)(message: => String): IO[Unit] = boom
+      def error(t: Throwable)(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String])(message: => String): IO[Unit] = boom
+      def trace(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def debug(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def info(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def warn(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+      def error(ctx: Map[String, String], t: Throwable)(message: => String): IO[Unit] = boom
+    }
+
+    val loggers: List[(String, StructuredLogger[IO])] = List(
+      "raising-logger" -> new FailingStructuredLogger[IO](new RuntimeException("logger failed")),
+      "throwing-logger" -> throwingLogger
+    )
+
+    ClusterRig.resource(List(prod)).use { rig =>
+      for {
+        _ <- ClusterRig.settled(rig)
+        _ <- loggers.traverse_ { case (label, badLogger) =>
+          val useCase = ClusterTopologyUseCase.make[IO](rig.registry, rig.snapshots, badLogger)
+          useCase.forceRefresh(prod.id).map(result => assertEquals(result, Right(()), label))
+        }
+      } yield ()
+    }
   }
 }

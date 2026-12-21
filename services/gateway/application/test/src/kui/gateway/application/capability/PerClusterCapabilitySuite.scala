@@ -342,4 +342,45 @@ final class PerClusterCapabilitySuite extends CatsEffectSuite {
       }
     )
   }
+
+  test("renamingAnAvailableClusterUpdatesEntriesAndPublishesAnSseChange") {
+    val reported = Map(clusterId("prod-eu") -> capability("available", name = None))
+
+    afterOnePoll(reported) { (registry, signals, _) =>
+      registry.subscribe.use { stream =>
+        for {
+          seen <- cats.effect.kernel.Ref
+            .of[IO, Vector[kui.contracts.capability.CapabilityChange]](Vector.empty)
+          reader <- stream
+            .filter(_.entry.key == key("prod-eu"))
+            .evalMap(change => seen.update(_ :+ change))
+            .compile
+            .drain
+            .start
+          _ <- IO.sleep(10.milliseconds)
+          _ <- signals.update(key("prod-eu"))(
+            _.copy(serviceReport = Some(capability("available", name = Some("Production EU"))))
+          )
+          _ <- signals.update(key("prod-eu"))(
+            _.copy(serviceReport = Some(capability("available", name = Some("Production EU (Primary)"))))
+          )
+          _ <- IO.sleep(10.milliseconds)
+          entries <- registry.entries
+          changes <- seen.get
+          _ <- reader.cancel
+        } yield {
+          val entry = entries.find(_.key == key("prod-eu")).getOrElse(fail("missing prod-eu entry"))
+          assertEquals(entry.state, CapabilityState.Available)
+          assertEquals(entry.name, Some("Production EU (Primary)"))
+          assertEquals(
+            changes.toList.map(c => (c.entry.name, c.entry.state, c.previous)),
+            List(
+              (Some("Production EU"), CapabilityState.Available, Some(CapabilityState.Available)),
+              (Some("Production EU (Primary)"), CapabilityState.Available, Some(CapabilityState.Available))
+            )
+          )
+        }
+      }
+    }
+  }
 }

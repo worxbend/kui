@@ -48,76 +48,106 @@ final class ChangePasswordUseCase[F[_]: Sync](
       }
 
   private def redeem(challenge: Secret[String], newPassword: Secret[String]): F[Either[KuiError, Unit]] =
-    for {
-      now <- Clock[F].realTimeInstant
-      claimed <- challenges.redeem(challenge, now)
-      result <- claimed match {
-        case None =>
-          AuthAuditing
-            .recordBestEffort(
-              audit,
-              AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, "unknown")
-            )
-            .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
-        case Some(name) =>
-          users.find(name.value).flatMap {
-            // The account was there a moment ago and is not now — a configuration reload between the
-            // login and the change. Refused with the same sentence as an invalid challenge: the caller
-            // can do nothing different either way, and the two are not worth distinguishing to them.
-            case None =>
-              AuthAuditing
-                .recordBestEffort(
-                  audit,
-                  AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, name.value)
+    Sync[F].uncancelable { poll =>
+      for {
+        now <- Clock[F].realTimeInstant
+        claimed <- challenges.redeem(challenge, now)
+        result <- claimed match {
+          case None =>
+            AuthAuditing
+              .recordBestEffort(
+                audit,
+                AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, "unknown")
+              )
+              .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
+          case Some(name) =>
+            def writePrePersistAudit(principal: Principal, outcome: MutationOutcome): F[Unit] =
+              AuthAuditing.recordBestEffort(
+                audit,
+                AuthenticationRecord(
+                  now,
+                  AuthenticationEvent.PasswordChange,
+                  name.value,
+                  principal,
+                  outcome,
+                  Map.empty
                 )
-                .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
-            case Some(account) =>
-              hasher.hash(newPassword).flatMap { hashed =>
-                val principal = Principal(account.name, Set.empty, PrincipalKind.Session)
+              )
 
-                def writeAudit(outcome: MutationOutcome): F[Unit] =
-                  AuthAuditing.recordBestEffort(
-                    audit,
-                    AuthenticationRecord(
-                      now,
-                      AuthenticationEvent.PasswordChange,
-                      account.name.value,
-                      principal,
-                      outcome,
-                      Map.empty
+            poll(Sync[F].defer(users.find(name.value)))
+              .onCancel(writePrePersistAudit(Principal.Anonymous, MutationOutcome.Failed))
+              .attempt
+              .flatMap {
+                case Left(failure) =>
+                  writePrePersistAudit(Principal.Anonymous, MutationOutcome.Failed) >>
+                    Sync[F].raiseError[Either[KuiError, Unit]](failure)
+
+                // The account was there a moment ago and is not now — a configuration reload between the
+                // login and the change. Refused with the same sentence as an invalid challenge: the caller
+                // can do nothing different either way, and the two are not worth distinguishing to them.
+                case Right(None) =>
+                  AuthAuditing
+                    .recordBestEffort(
+                      audit,
+                      AuthenticationRecord.refused(now, AuthenticationEvent.PasswordChange, name.value)
                     )
-                  )
+                    .as(ChangePasswordUseCase.Refusal.asLeft[Unit])
 
-                Sync[F].uncancelable { poll =>
-                  // Only `poll(users.updateOutcome(...))` is cancelable. Once the directory may have
-                  // persisted the password — whether it returned Right(()), returned a typed failure, or
-                  // raised — the audit write runs uncancelably and never replaces the mutation's own
-                  // outcome. Cancellation in flight leaves persistence indeterminate, so we record Unknown.
-                  poll(users.updateOutcome(account.withPassword(hashed)))
-                    .onCancel(writeAudit(MutationOutcome.Unknown))
+                case Right(Some(account)) =>
+                  val principal = Principal(account.name, Set.empty, PrincipalKind.Session)
+
+                  def writeAudit(outcome: MutationOutcome): F[Unit] =
+                    AuthAuditing.recordBestEffort(
+                      audit,
+                      AuthenticationRecord(
+                        now,
+                        AuthenticationEvent.PasswordChange,
+                        account.name.value,
+                        principal,
+                        outcome,
+                        Map.empty
+                      )
+                    )
+
+                  poll(Sync[F].defer(hasher.hash(newPassword)))
+                    .onCancel(writeAudit(MutationOutcome.Failed))
                     .attempt
                     .flatMap {
                       case Left(failure) =>
                         writeAudit(MutationOutcome.Failed) >>
                           Sync[F].raiseError[Either[KuiError, Unit]](failure)
 
-                      case Right(Left(failure)) =>
-                        // The change could not be saved. The audit outcome and error code reflect why:
-                        // deployment configuration vs concurrent conflict vs indeterminate timeout
-                        // (ADR-047) vs transient store outage.
-                        classifyFailure(failure) match {
-                          case (outcome, error) =>
-                            writeAudit(outcome).as(error.asLeft[Unit])
-                        }
+                      case Right(hashed) =>
+                        // Only `poll(Sync[F].defer(users.updateOutcome(...)))` is cancelable. Once the
+                        // directory may have persisted the password — whether it returned Right(()),
+                        // returned a typed failure, or raised — the audit write runs uncancelably and never
+                        // replaces the mutation's own outcome. Cancellation in flight leaves persistence
+                        // indeterminate, so we record Unknown.
+                        poll(Sync[F].defer(users.updateOutcome(account.withPassword(hashed))))
+                          .onCancel(writeAudit(MutationOutcome.Unknown))
+                          .attempt
+                          .flatMap {
+                            case Left(failure) =>
+                              writeAudit(MutationOutcome.Failed) >>
+                                Sync[F].raiseError[Either[KuiError, Unit]](failure)
 
-                      case Right(Right(())) =>
-                        writeAudit(MutationOutcome.Succeeded).as(().asRight[KuiError])
+                            case Right(Left(failure)) =>
+                              // The change could not be saved. The audit outcome and error code reflect why:
+                              // deployment configuration vs concurrent conflict vs indeterminate timeout
+                              // (ADR-047) vs transient store outage.
+                              classifyFailure(failure) match {
+                                case (outcome, error) =>
+                                  writeAudit(outcome).as(error.asLeft[Unit])
+                              }
+
+                            case Right(Right(())) =>
+                              writeAudit(MutationOutcome.Succeeded).as(().asRight[KuiError])
+                          }
                     }
-                }
               }
-          }
-      }
-    } yield result
+        }
+      } yield result
+    }
 
   private def classifyFailure(failure: UpdateFailure): (MutationOutcome, KuiError) = failure match {
     case UpdateFailure.ReadOnly(message) =>

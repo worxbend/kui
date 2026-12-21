@@ -584,4 +584,36 @@ final class PrometheusExpositionSuite extends FunSuite {
       List(PurgatoryQueue("Fetch", 12L), PurgatoryQueue("Produce", 3L))
     )
   }
+
+  test(
+    "linear exposition line scanner handles colons, empty braces, timestamps, embedded braces, and malformed lines"
+  ) {
+    val body =
+      "  a:b:c_total\t1.0  1699999999999  \r\n" +
+        "empty_labels{} 2.5\r\n" +
+        "braced_value{a=\"x } y\",b=\"1\"} 4.5 1699999999999\n" +
+        "plain_metric 6.25\n" +
+        "# comment line\n" +
+        "too_many_tokens 1.0 2 3\n" +
+        "too_many_braced{a=\"1\"} 1.0 2 3\n" +
+        "no_space{a=\"1\"}1.0\n" +
+        "unclosed{a=\"1\" 1.0\n" +
+        "9bad_start 1.0\n" +
+        "missing_val{a=\"1\"}\n" +
+        "missing_plain\n" +
+        "kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate 42.0 1699999999999\r\n"
+
+    val parsed = PrometheusExposition.parse(body)
+    assertEquals(
+      parsed,
+      List(
+        PrometheusSample("a:b:c_total", Map.empty, 1.0),
+        PrometheusSample("empty_labels", Map.empty, 2.5),
+        PrometheusSample("braced_value", Map("a" -> "x } y", "b" -> "1"), 4.5),
+        PrometheusSample("plain_metric", Map.empty, 6.25),
+        PrometheusSample("kafka_server_brokertopicmetrics_bytesinpersec_oneminuterate", Map.empty, 42.0)
+      )
+    )
+    assertEquals(sampleOf(body).bytesInPerSecond, Some(42.0))
+  }
 }

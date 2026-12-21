@@ -111,7 +111,13 @@ object ConfigSource {
   given CanEqual[ConfigSource, ConfigSource] = CanEqual.derived
 }
 
-final case class ConfigSynonym(name: String, value: Option[String], source: ConfigSource)
+final case class ConfigSynonym(name: String, value: Option[String], source: ConfigSource) {
+
+  override def toString: String = {
+    val shownValue = if AdminConversions.isSensitiveConfigName(name) then None else value
+    s"ConfigSynonym($name, $shownValue, $source)"
+  }
+}
 
 /** One configuration entry.
   *
@@ -129,7 +135,15 @@ final case class ConfigEntry(
     isDefault: Boolean,
     documentation: Option[String],
     synonyms: List[ConfigSynonym]
-)
+) {
+
+  override def toString: String = {
+    val sensitive = isSensitive || AdminConversions.isSensitiveConfigName(name)
+    val shownValue = if sensitive then None else value
+    val shownSynonyms = if sensitive then synonyms.map(_.copy(value = None)) else synonyms
+    s"ConfigEntry($name, $shownValue, $source, $isSensitive, $isReadOnly, $isDefault, $documentation, $shownSynonyms)"
+  }
+}
 
 final case class ReplicaInfo(
     topic: TopicName,

@@ -184,6 +184,40 @@ final class OpenApiMergeSuite extends FunSuite {
     }
   }
 
+  test("contractsWithLeadingOrInterveningPathCapturesBeforeApiOrInternalPrefixFailTheMerge") {
+    val malformedEndpoints: List[(String, AnyEndpoint)] = List(
+      "gateway.leadingApi" ->
+        KuiEndpoint.internal.get
+          .in(path[String]("tenant") / "api" / "v1" / "foo")
+          .name("gateway.leadingApi")
+          .summary("s"),
+      "gateway.interveningApi" ->
+        KuiEndpoint.internal.get
+          .in("api" / path[String]("ver") / "v1" / "foo")
+          .name("gateway.interveningApi")
+          .summary("s"),
+      "topic.leadingInternal" ->
+        KuiEndpoint.internal.get
+          .in(path[String]("tenant") / "internal" / "v1" / "topics")
+          .name("topic.leadingInternal")
+          .summary("s"),
+      "topic.interveningInternal" ->
+        KuiEndpoint.internal.get
+          .in("internal" / path[String]("ver") / "v1" / "topics")
+          .name("topic.interveningInternal")
+          .summary("s")
+    )
+
+    malformedEndpoints.foreach { case (opId, ep) =>
+      OpenApiMerge.merge("KUI", "1.0", List("/"), List(ServiceDoc(topic, List(ep)))) match {
+        case Left(problems) =>
+          assert(problems.toList.exists(_.contains(opId)), s"$opId: ${problems.toList}")
+        case Right(_) =>
+          fail(s"malformed endpoint $opId (${ep.showPathTemplate()}) must fail OpenAPI merge")
+      }
+    }
+  }
+
   test("theRenderedDocumentIsStableAcrossRuns") {
     // The committed file itself is checked by `./mill services.gateway.api.openApiCheck`, which runs in
     // CI and can see the workspace; a test cannot, because Mill sandboxes each suite's working directory.

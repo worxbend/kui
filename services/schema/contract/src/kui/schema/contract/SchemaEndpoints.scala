@@ -6,7 +6,7 @@ import sttp.tapir.json.circe.jsonBody
 import kui.contracts.KernelSchemas.given
 import kui.contracts.paging.PageDto
 import kui.contracts.rbac.{EndpointAuthorization, ResourceRequirement}
-import kui.contracts.{ErrorEnvelope, KuiEndpoint}
+import kui.contracts.{ErrorEnvelope, KernelSchemas, KuiEndpoint}
 import kui.kernel.{ClusterId, SortOrder, Subject}
 import kui.schema.contract.dto.*
 import kui.schema.contract.dto.CompatibilityDto.given
@@ -109,11 +109,16 @@ object SchemaEndpoints {
     path[String](VersionParam)
       .description(s"A version number, or '$LatestVersion' for whichever version is current")
 
+  private val directionQuery: EndpointInput.Query[SortOrder] = {
+    given Codec.PlainCodec[SortOrder] = KernelSchemas.sortOrderCodec(DirectionParam)
+    query[SortOrder](DirectionParam).description("Which way to sort by name").default(SortOrder.Asc)
+  }
+
   /** The list parameters, as one input. Public because the browser's own endpoint value is built from it. */
   val listParams: EndpointInput[SubjectListParams] =
     query[Option[String]](QueryParam)
       .description("Case-insensitive substring match over the subject name. Not a regular expression")
-      .and(query[SortOrder](DirectionParam).description("Which way to sort by name").default(SortOrder.Asc))
+      .and(directionQuery)
       .and(query[Int](PageParam).description("Which page, numbered from one").default(DefaultPage))
       .and(
         query[Int](PageSizeParam)

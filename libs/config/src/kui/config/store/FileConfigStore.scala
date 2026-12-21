@@ -1,9 +1,9 @@
 package kui.config.store
 
-import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import scala.util.control.NonFatal
 
 import cats.effect.{Async, Resource}
@@ -11,7 +11,7 @@ import cats.syntax.all.*
 import io.circe.parser.parse
 import org.typelevel.log4cats.LoggerFactory
 
-import kui.config.StoreConfig
+import kui.config.{BoundedFileReader, StoreConfig}
 
 /** The read-only adapter over a directory: a mounted ConfigMap, a mounted Secret, a folder checked into a
   * GitOps repository.
@@ -55,9 +55,13 @@ object FileConfigStore {
     val logger = LoggerFactory[F].getLogger
     for {
       scanned <- Async[F].blocking(scan(root, maxFileBytes))
-      _ <- scanned.skipped.traverse_((path, why) => logger.warn(s"skipping store file $path: $why"))
-      _ <- logger.info(
-        s"metadata store read from $root: ${scanned.records.size} records, ${scanned.skipped.size} skipped"
+      _ <- scanned.skipped.traverse_((path, why) =>
+        StoreLogging.safe(logger.warn(s"skipping store file $path: $why"))
+      )
+      _ <- StoreLogging.safe(
+        logger.info(
+          s"metadata store read from $root: ${scanned.records.size} records, ${scanned.skipped.size} skipped"
+        )
       )
     } yield ConfigStore.readOnly(
       scanned.records,
@@ -92,14 +96,14 @@ object FileConfigStore {
           Scanned(Map.empty, List((root, why)), List(UnreadableRootKey))
         case Right(entries) =>
           val sectionDirs = entries.filter(Files.isDirectory(_)).sortBy(_.toString)
-          sectionDirs.foldLeft(Scanned(Map.empty, Nil, Nil)) { (acc, sectionDir) =>
+          val reversed = sectionDirs.foldLeft(Scanned(Map.empty, Nil, Nil)) { (acc, sectionDir) =>
             listing(sectionDir) match {
               case Left(why) =>
                 val sectionName = Option(sectionDir.getFileName).map(_.toString).getOrElse("section")
                 val marker = StoreKey(StoreSection.fromName(sectionName), "directory")
                 acc.copy(
-                  skipped = acc.skipped :+ (sectionDir, why),
-                  unreadable = acc.unreadable :+ marker
+                  skipped = (sectionDir, why) :: acc.skipped,
+                  unreadable = marker :: acc.unreadable
                 )
               case Right(sectionEntries) =>
                 val candidates = sectionEntries
@@ -107,24 +111,27 @@ object FileConfigStore {
                   .sortBy(_.toString)
                 candidates.foldLeft(acc) { (inner, path) =>
                   readOne(root, path, maxFileBytes) match {
-                    case Right(record) if SecretJson.cipherPaths(record.payload).nonEmpty =>
+                    case Right(record) if SecretJson.hasMarker(record.payload, SecretJson.CipherField) =>
                       // Decision 1's second half: a ciphertext in a file adapter is unusable, and pretending
                       // otherwise defers the failure to a connection attempt that cannot explain itself.
                       inner.copy(
-                        skipped = inner.skipped :+
-                          (path, "it holds an encrypted field, which the file adapter cannot decrypt"),
-                        unreadable = inner.unreadable :+ record.key
+                        skipped = (
+                          path,
+                          "it holds an encrypted field, which the file adapter cannot decrypt"
+                        ) :: inner.skipped,
+                        unreadable = record.key :: inner.unreadable
                       )
                     case Right(record) => inner.copy(records = inner.records.updated(record.key, record))
                     case Left((why, key)) =>
                       inner.copy(
-                        skipped = inner.skipped :+ (path, why),
-                        unreadable = inner.unreadable ++ key.toList
+                        skipped = (path, why) :: inner.skipped,
+                        unreadable = key.fold(inner.unreadable)(_ :: inner.unreadable)
                       )
                   }
                 }
             }
           }
+          reversed.copy(skipped = reversed.skipped.reverse, unreadable = reversed.unreadable.reverse)
       }
 
   /** Reads one file. The `Left` carries why it was skipped and, when the path named a usable key, that key,
@@ -152,30 +159,20 @@ object FileConfigStore {
   }
 
   private def readText(path: Path, maxBytes: Long): Either[String, String] =
-    if !Files.isRegularFile(path) then Left("it is not a regular file")
-    else
-      try {
-        val size = Files.size(path)
-        if size > maxBytes then Left(s"the file is $size bytes, exceeding the limit of $maxBytes bytes")
-        else {
-          val cap = math.min(maxBytes, Int.MaxValue.toLong - 1L).toInt
-          val in = Files.newInputStream(path)
-          try {
-            val bytes = in.readNBytes(cap + 1)
-            if bytes.length.toLong > maxBytes then Left(s"the file exceeds the limit of $maxBytes bytes")
-            else Right(new String(bytes, StandardCharsets.UTF_8))
-          } finally in.close()
-        }
-      } catch {
-        case NonFatal(error) => Left(s"the file could not be read (${error.getClass.getSimpleName})")
-      }
+    BoundedFileReader.readUtf8(path, maxBytes).left.map {
+      case BoundedFileReader.Failure.NotFound => "the file does not exist"
+      case BoundedFileReader.Failure.NotRegularFile => "it is not a regular file"
+      case BoundedFileReader.Failure.TooLarge(Some(size), limit) =>
+        s"the file is $size bytes, exceeding the limit of $limit bytes"
+      case BoundedFileReader.Failure.TooLarge(None, limit) =>
+        s"the file exceeds the limit of $limit bytes"
+      case BoundedFileReader.Failure.IoError(error) =>
+        s"the file could not be read (${error.getClass.getSimpleName})"
+    }
 
   private def listing(directory: Path): Either[String, List[Path]] =
-    try {
-      val stream = Files.list(directory)
-      try Right(stream.iterator().asScala.toList)
-      finally stream.close()
-    } catch {
+    try Right(Using.resource(Files.list(directory))(_.iterator().asScala.toList))
+    catch {
       case NonFatal(error) =>
         Left(s"the directory could not be listed (${error.getClass.getSimpleName})")
     }

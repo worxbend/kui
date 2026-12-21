@@ -85,7 +85,7 @@ object UrlBootstrapPolicy {
       resolve: String => Array[InetAddress],
       resolveTimeout: FiniteDuration = DefaultResolveTimeout
   ): BootstrapPolicy[F] =
-    withEffectResolver[F](urlPolicy, host => Async[F].blocking(resolve(host)), resolveTimeout)
+    withEffectResolver[F](urlPolicy, host => Async[F].interruptible(resolve(host)), resolveTimeout)
 
   private[infrastructure] def withEffectResolver[F[_]: Async](
       urlPolicy: UrlPolicy,
@@ -125,7 +125,7 @@ object UrlBootstrapPolicy {
       urlPolicy: UrlPolicy,
       resolve: String => F[Array[InetAddress]]
   ): F[PolicyVerdict] =
-    resolve(host).attempt.map {
+    Async[F].defer(resolve(host)).attempt.map {
       case Left(_) => PolicyVerdict.Unresolvable
       case Right(resolved) =>
         resolved.toList match {

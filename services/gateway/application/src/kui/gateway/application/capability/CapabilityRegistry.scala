@@ -399,12 +399,14 @@ object CapabilityRegistry {
             case true => Async[F].unit
             case false =>
               rememberName(key, name) *> Clock[F].realTimeInstant.flatMap { now =>
-                decide(key, next).flatMap {
+                decide(key, next, name).flatMap {
                   // Any report other than the outage itself cancels a pending outage and its timer fiber.
                   // Without this, a service that failed once and recovered inside the debounce window would
                   // still be published as down when the window closed -- or a stale timer could prematurely
                   // commit a subsequent transient outage before its own debounce window elapsed.
                   case Decision.Ignore => clearPending(key)
+                  case Decision.UpdateName(entry, resolvedName) =>
+                    commitNameUpdate(key, entry, resolvedName, now)
                   case Decision.Publish(previous) => commit(key, next, previous, now)
                   case Decision.Hold => hold(key, next)
                 }
@@ -420,12 +422,18 @@ object CapabilityRegistry {
       * which nobody notices against the outage itself. Recovery is the opposite: someone is staring at a
       * fallback panel waiting for exactly this, so it goes out immediately.
       */
-    private def decide(key: CapabilityKey, next: CapabilityState): F[Decision] =
-      states.get.map { current =>
-        val previous = current.get(key).map(_.state)
-        if previous.contains(next) then Decision.Ignore
-        else if isOutage(next) && previous.contains(CapabilityState.Available) then Decision.Hold
-        else Decision.Publish(previous)
+    private def decide(key: CapabilityKey, next: CapabilityState, name: Option[String]): F[Decision] =
+      (states.get, names.get).mapN { (current, known) =>
+        val resolvedName = name.orElse(known.get(key))
+        current.get(key) match {
+          case Some(entry) if entry.state == next =>
+            if entry.name == resolvedName then Decision.Ignore
+            else Decision.UpdateName(entry, resolvedName)
+          case Some(entry) if isOutage(next) && entry.state == CapabilityState.Available =>
+            Decision.Hold
+          case existing =>
+            Decision.Publish(existing.map(_.state))
+        }
       }
 
     private def isOutage(state: CapabilityState): Boolean =
@@ -522,6 +530,18 @@ object CapabilityRegistry {
     /** Keeps the last name anybody supplied for this key, and never unlearns one. */
     private def rememberName(key: CapabilityKey, name: Option[String]): F[Unit] =
       name.traverse_(value => names.update(_.updated(key, value)))
+
+    private def commitNameUpdate(
+        key: CapabilityKey,
+        entry: CapabilityEntry,
+        resolvedName: Option[String],
+        now: Instant
+    ): F[Unit] = {
+      val updatedEntry = entry.copy(name = resolvedName, updatedAt = now)
+      states.update(_.updated(key, updatedEntry)) *>
+        clearPending(key) *>
+        publish(CapabilityChange(updatedEntry, Some(entry.state)))
+    }
 
     private def commit(
         key: CapabilityKey,
@@ -666,6 +686,7 @@ object CapabilityRegistry {
   /** What to do with one report. */
   private enum Decision {
     case Ignore
+    case UpdateName(entry: CapabilityEntry, name: Option[String])
     case Publish(previous: Option[CapabilityState])
     case Hold
   }

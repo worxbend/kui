@@ -65,6 +65,38 @@ final class ThroughputSeriesSuite extends ScalaCheckSuite {
     assertEquals(Bucketing.mean(List(Double.NaN, Double.PositiveInfinity)), None)
     assertEquals(Bucketing.mean(List(Double.NaN, 2.0, 4.0)), Some(3.0))
     assertEquals(Bucketing.mean(Nil), None)
+
+    val bucketStart = at(step * 100)
+    val overflowSamples = List(
+      ThroughputSample(bucketStart, Some(1e308), None, Some(Double.NaN)),
+      ThroughputSample(
+        bucketStart.plusSeconds(10),
+        Some(1e308),
+        Some(Double.PositiveInfinity),
+        Some(Double.NaN)
+      ),
+      ThroughputSample(bucketStart.plusSeconds(20), None, Some(Double.NaN), None)
+    )
+    assertEquals(Bucketing.meanOf(overflowSamples)(_.bytesInPerSecond), Some(1e308))
+    assertEquals(Bucketing.meanOf(overflowSamples)(_.bytesOutPerSecond), None)
+    assertEquals(Bucketing.meanOf(overflowSamples)(_.recordsPerSecond), None)
+
+    val series = ThroughputSeries.over(ThroughputRange.Last24Hours, bucketStart, overflowSamples)
+    assertEquals(series.buckets.last.bytesInPerSecond, Some(1e308))
+    assertEquals(series.buckets.last.bytesOutPerSecond, None)
+    assertEquals(series.buckets.last.recordsPerSecond, None)
+  }
+
+  property("Bucketing.meanOf and Bucketing.worstOf match reference flatMap folds") {
+    val genOptDouble: Gen[Option[Double]] =
+      Gen.frequency(1 -> Gen.const(None), 4 -> genDoubleWithNonFinite.map(Some(_)))
+    val genList: Gen[List[Option[Double]]] =
+      Gen.listOfN(15, genOptDouble).flatMap(xs => Gen.chooseNum(0, xs.size).map(xs.take))
+
+    Prop.forAll(genList) { values =>
+      assertEquals(Bucketing.meanOf(values)(identity), Bucketing.mean(values.flatten))
+      assertEquals(Bucketing.worstOf(values)(identity), Bucketing.worst(values.flatten))
+    }
   }
 
   test("a bucket nothing was sampled in is absent, not zero") {

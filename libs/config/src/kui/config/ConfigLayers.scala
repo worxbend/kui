@@ -1,14 +1,13 @@
 package kui.config
 
 import java.net.URI
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import java.time.Instant
 import java.util.Locale
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
+import scala.util.Try
 import scala.util.matching.Regex
-import scala.util.{Try, Using}
 
 import cats.data.{NonEmptyList, Validated, ValidatedNel}
 import cats.effect.kernel.Async
@@ -86,16 +85,6 @@ private[config] object ConfigLayers {
       env: Map[String, String],
       files: List[Document]
   ) {
-
-    /** Every value supplied for `key`, highest precedence first. */
-    def candidates(key: String): List[(ConfigSourceName, String)] = {
-      val fromCli = cli.get(key).map(ConfigSourceName.Cli -> _)
-      val fromEnv = env.get(Layers.envName(key)).map(ConfigSourceName.Env -> _)
-      val fromFiles = files.reverse.flatMap(document =>
-        Layers.at(document.json, key).map(ConfigSourceName.File(document.path) -> _)
-      )
-      fromCli.toList ++ fromEnv.toList ++ fromFiles
-    }
 
     def first(key: String): Option[(ConfigSourceName, String)] =
       cli
@@ -334,13 +323,10 @@ private[config] object ConfigLayers {
       }
 
   private def readConfigFile(path: Path, maxBytes: Int): Either[String, String] =
-    if !Files.exists(path) then Left("could not be read")
-    else if !Files.isRegularFile(path) then Left("is not a regular file")
-    else if Files.size(path) > maxBytes.toLong then Left(s"exceeds the $maxBytes byte limit")
-    else {
-      val bytes = Using.resource(Files.newInputStream(path))(_.readNBytes(maxBytes + 1))
-      if bytes.length > maxBytes then Left(s"exceeds the $maxBytes byte limit")
-      else Right(new String(bytes, StandardCharsets.UTF_8))
+    BoundedFileReader.readUtf8(path, maxBytes.toLong).left.map {
+      case BoundedFileReader.Failure.NotFound | BoundedFileReader.Failure.IoError(_) => "could not be read"
+      case BoundedFileReader.Failure.NotRegularFile => "is not a regular file"
+      case BoundedFileReader.Failure.TooLarge(_, limit) => s"exceeds the $limit byte limit"
     }
 
   /** The first line of a parser message, and nothing after it, so a parse failure never echoes raw secret
@@ -453,6 +439,23 @@ private[config] object ConfigLayers {
       }
       .map(_.sequence.map(_.toMap))
   }
+
+  /** D-4: raw Kafka `properties` are file-only, and environment variables under them are rejected explicitly
+    * rather than ignored.
+    */
+  def rejectEnvironmentProperties(key: String, envNames: List[String]): Problems[Unit] =
+    envNames match {
+      case Nil => ().validNel
+      case names =>
+        ConfigProblem(
+          key,
+          s"cannot be set from the environment (${names.mkString(", ")}); a Kafka property name contains " +
+            "dots that the KUI_* mapping cannot round-trip, so raw properties are read from a YAML file " +
+            "only. A secret inside properties still uses env:NAME, which travels through the environment " +
+            "as a value rather than as a key",
+          ConfigSourceName.Env
+        ).invalidNel
+    }
 
   /** Classifies raw client properties consistently using [[ClientPropertyOverrides.isSecretKey]] so managed
     * clusters and metadata store clients never drift on redaction.

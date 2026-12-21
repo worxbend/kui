@@ -872,4 +872,87 @@ final class ClusterSerdeSourceSuite extends KuiIOSuite {
       assertEquals(callsAfterFailure, 1, "fallback deserializer must be acquired once on primary failure")
     }
   }
+
+  test("choices lists available and unavailable serdes for a known cluster and Nil for an unknown cluster") {
+    val unknown = ClusterId.unsafe("missing-cluster")
+    sourceOver { source =>
+      for {
+        knownRead <- source.choices(cluster, topic, Target.Value, kui.kernel.serde.SerdeUse.Deserialize)
+        knownWrite <- source.choices(cluster, topic, Target.Value, kui.kernel.serde.SerdeUse.Serialize)
+        unknownChoices <- source.choices(unknown, topic, Target.Value, kui.kernel.serde.SerdeUse.Deserialize)
+      } yield {
+        val readChoices = knownRead.getOrElse(fail(s"expected Right choices, got $knownRead"))
+        assert(readChoices.exists(c => c.name == SerdeName.Json && c.available), readChoices.toString)
+        val unavailableRow = readChoices.find(_.name == registry)
+        assertEquals(unavailableRow.map(_.available), Some(false))
+        assertEquals(unavailableRow.flatMap(_.unavailableReason), Some(Unreachable))
+
+        val writeChoices = knownWrite.getOrElse(fail(s"expected Right choices, got $knownWrite"))
+        assert(writeChoices.exists(c => c.name == SerdeName.String && c.available), writeChoices.toString)
+
+        assertEquals(unknownChoices, Right(Nil))
+      }
+    }
+  }
+
+  test("unknown cluster returns absent fallback on decodeWithError and Unsupported on serialize") {
+    val unknown = ClusterId.unsafe("missing-cluster")
+    sourceOver { source =>
+      for {
+        decoded <- source.decodeWithError(
+          unknown,
+          topic,
+          Target.Value,
+          requested = None,
+          bytes = Some("hello".getBytes("UTF-8"))
+        )
+        serialized <- source.serialize(
+          unknown,
+          topic,
+          Target.Value,
+          requested = None,
+          properties = Map.empty,
+          text = Some("hello")
+        )
+      } yield {
+        assertEquals(decoded._1.absent, true)
+        assertEquals(decoded._1.serde, SerdeName.Fallback)
+        assertEquals(decoded._2, None)
+        assertEquals(
+          serialized,
+          Left(ApplicationError.Unsupported("no serdes are configured for cluster 'missing-cluster'"))
+        )
+      }
+    }
+  }
+
+  test("serialize propagates serdes.resolve failures for unknown or unavailable explicit serdes") {
+    val nonexistent = SerdeName.unsafe("NoSuchSerde")
+    sourceOver { source =>
+      for {
+        unknownExplicit <- source.serialize(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(nonexistent),
+          properties = Map.empty,
+          text = Some("{}")
+        )
+        unavailableExplicit <- source.serialize(
+          cluster,
+          topic,
+          Target.Value,
+          requested = Some(registry),
+          properties = Map.empty,
+          text = Some("{}")
+        )
+      } yield {
+        assertEquals(unknownExplicit.left.map(_.code), Left(ErrorCode.Unsupported))
+        assertEquals(
+          unavailableExplicit,
+          Left(InfrastructureError.SerdeUnavailable(registry.value, Unreachable))
+        )
+      }
+    }
+  }
 }

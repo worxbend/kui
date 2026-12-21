@@ -58,6 +58,32 @@ object KernelSchemas {
   ): TapirCodec[String, A, TextPlain] =
     TapirCodec.long.mapDecode(raw => decodeResult(raw.toString, from(raw)))(encode)
 
+  private def relabelValidationError(field: String)(error: ValidationError): ValidationError = error match {
+    case ValidationError.Format(_, expected, got) => ValidationError.Format(field, expected, got)
+    case ValidationError.Range(_, min, max, got) => ValidationError.Range(field, min, max, got)
+    case ValidationError.Invariant(_, rule) => ValidationError.Invariant(field, rule)
+  }
+
+  /** Relabels the `ValidationError` field name emitted by a `TextPlain` Tapir codec when an endpoint binds a
+    * kernel type under a different wire parameter name (such as `direction` for `SortOrder`, `group` for
+    * `GroupId`, or `topic` for `TopicName`).
+    */
+  def forField[A](field: String)(
+      codec: TapirCodec[String, A, TextPlain]
+  ): TapirCodec[String, A, TextPlain] =
+    new TapirCodec[String, A, TextPlain] {
+      override def rawDecode(l: String): DecodeResult[A] =
+        codec.rawDecode(l) match {
+          case DecodeResult.Error(original, KernelDecodeFailure(error)) =>
+            DecodeResult.Error(original, KernelDecodeFailure(relabelValidationError(field)(error)))
+          case other => other
+        }
+
+      override def encode(h: A): String = codec.encode(h)
+      override def schema: Schema[A] = codec.schema
+      override def format: TextPlain = codec.format
+    }
+
   /** Appends a field to a product schema whose value is derived rather than stored. */
   def withComputedField[T, F](
       schema: Schema[T],
@@ -244,10 +270,14 @@ object KernelSchemas {
 
   given Schema[SortOrder] = Schema.string[SortOrder].description("asc or desc")
 
-  given TapirCodec[String, SortOrder, TextPlain] = stringCodec(
-    raw => SortOrder.fromWire(raw).toRight(ValidationError.Format("sort", "'asc' or 'desc'", raw)),
-    _.wire
-  )
+  /** Builds a `SortOrder` query or path codec whose `KernelDecodeFailure` blames `field`. */
+  def sortOrderCodec(field: String): TapirCodec[String, SortOrder, TextPlain] =
+    stringCodec(
+      raw => SortOrder.fromWire(raw).toRight(ValidationError.Format(field, "'asc' or 'desc'", raw)),
+      _.wire
+    )
+
+  given TapirCodec[String, SortOrder, TextPlain] = sortOrderCodec("sort")
 
   given [A: Schema] => Schema[Page[A]] = Schema
     .derived[Page[A]]

@@ -166,6 +166,10 @@ object EndpointAuthorization {
     case Capture(param: Option[String])
   }
 
+  final private case class ExtractedSlots(slots: Vector[Slot], hasWildcardPath: Boolean)
+
+  final private case class ParamIndexResult(indices: Map[String, Int], duplicates: Set[String])
+
   /** A precompiled path and authorization template for a single Tapir endpoint.
     *
     * Walking the Tapir `EndpointInput` AST once per endpoint eliminates repeated per-request traversals in
@@ -178,6 +182,7 @@ object EndpointAuthorization {
       val authorization: Option[EndpointAuthorization],
       private val declaredSlots: Vector[Slot],
       private val paramIndices: Map[String, Int],
+      private val hasWildcardPath: Boolean,
       private[rbac] val validatedDeclaration: Either[String, EndpointAuthorization],
       private[EndpointAuthorization] val cacheAlignedPath: Boolean
   ) {
@@ -244,14 +249,16 @@ object EndpointAuthorization {
       * `"api"`).
       */
     def pathValue(param: String, requestSegments: List[String]): Option[String] =
-      paramIndices.get(param) match {
-        case None => None
-        case Some(targetIndex) =>
-          val normalized = normalizeSegments(requestSegments)
-          val segLen = normalized.length
-          if segLen < pathLength then None
-          else extractAlignedAt(normalized.drop(segLen - pathLength), targetIndex)
-      }
+      if hasWildcardPath then None
+      else
+        paramIndices.get(param) match {
+          case None => None
+          case Some(targetIndex) =>
+            val normalized = normalizeSegments(requestSegments)
+            val segLen = normalized.length
+            if segLen < pathLength then None
+            else extractAlignedAt(normalized.drop(segLen - pathLength), targetIndex)
+        }
 
     private def extractAlignedAt(aligned: List[String], targetIndex: Int): Option[String] = {
       @tailrec
@@ -277,7 +284,8 @@ object EndpointAuthorization {
     }
 
     private[rbac] def align(requestSegments: List[String]): Option[Vector[String]] =
-      alignSegments(declaredSlots, normalizeSegments(requestSegments))
+      if hasWildcardPath then None
+      else alignSegments(declaredSlots, normalizeSegments(requestSegments))
 
     private[rbac] def captureFromAligned(aligned: Vector[String], param: String): Option[String] =
       paramIndices.get(param).flatMap(aligned.lift)
@@ -301,23 +309,42 @@ object EndpointAuthorization {
   /** Compiles an endpoint's path slots and authorization declaration once for reuse across requests. */
   def compile(endpoint: AnyEndpoint): Compiled = {
     val label = endpointLabel(endpoint)
-    val declared = slots(endpoint.input)
-    val indices = declared.zipWithIndex.foldLeft(Map.empty[String, Int]) {
-      case (acc, (Slot.Capture(Some(name)), idx)) if !acc.contains(name) => acc.updated(name, idx)
+    val extracted = extractSlots(endpoint)
+    val declared = extracted.slots
+    val hasWildcardPath = extracted.hasWildcardPath
+    val paramResult = declared.zipWithIndex.foldLeft(ParamIndexResult(Map.empty, Set.empty)) {
+      case (acc, (Slot.Capture(Some(name)), idx)) =>
+        if acc.duplicates.contains(name) then acc
+        else if acc.indices.contains(name) then ParamIndexResult(acc.indices - name, acc.duplicates + name)
+        else ParamIndexResult(acc.indices.updated(name, idx), acc.duplicates)
       case (acc, _) => acc
     }
+    val indices = paramResult.indices
+    val duplicateParams = paramResult.duplicates
     val auth = of(endpoint)
-    val validated = auth match {
-      case None =>
+    val validated =
+      if hasWildcardPath then
         Left(
-          s"$label declares no authorization requirement, " +
-            "so no permission check can be run for it"
+          s"$label declares a wildcard paths capture, " +
+            "which cannot be safely aligned for authorization"
         )
-      case Some(declaration) =>
-        declaration.requirements
-          .traverse_(validateRequirement(label, _))
-          .as(declaration)
-    }
+      else if duplicateParams.nonEmpty then
+        Left(
+          s"$label declares duplicate path parameters (${duplicateParams.toList.sorted.mkString(", ")}), " +
+            "which makes path-based authorization ambiguous"
+        )
+      else
+        auth match {
+          case None =>
+            Left(
+              s"$label declares no authorization requirement, " +
+                "so no permission check can be run for it"
+            )
+          case Some(declaration) =>
+            declaration.requirements
+              .traverse_(validateRequirement(label, _))
+              .as(declaration)
+        }
     val pathCaptureCount = auth.fold(0) { declaration =>
       declaration.requirements.foldLeft(0) { (count, req) =>
         req.name match {
@@ -327,47 +354,68 @@ object EndpointAuthorization {
         }
       }
     }
-    new Compiled(label, auth, declared, indices, validated, cacheAlignedPath = pathCaptureCount > 1)
+    new Compiled(
+      label,
+      auth,
+      declared,
+      indices,
+      hasWildcardPath,
+      validated,
+      cacheAlignedPath = pathCaptureCount > 1
+    )
   }
 
-  /** The endpoint's path, slot by slot, in the order a URL spells them.
+  /** The endpoint's path, slot by slot, in the order a URL spells them, following Tapir's concatenation of
+    * `securityInput` ahead of `input`.
     *
     * Both a fixed segment and a captured parameter consume exactly one segment of the request path, so the
     * position of a parameter in this list is its position in the request — which is the only fact needed to
-    * read its value back out of a concrete request.
+    * read its value back out of a concrete request. Empty `FixedPath` segments are ignored (matching
+    * `normalizeSegments`), `Auth` wrappers are unwrapped, and wildcard `PathsCapture` inputs are flagged so
+    * callers fail closed instead of shifting right-aligned captures.
     */
-  private def slots(input: EndpointInput[?]): Vector[Slot] = {
+  private def extractSlots(endpoint: AnyEndpoint): ExtractedSlots = {
     val acc = Vector.newBuilder[Slot]
 
     @tailrec
-    def collectSlots(worklist: List[EndpointInput[?]]): Vector[Slot] =
+    def collectSlots(worklist: List[EndpointInput[?]], hasWildcard: Boolean): ExtractedSlots =
       worklist match {
-        case Nil => acc.result()
+        case Nil => ExtractedSlots(acc.result(), hasWildcard)
         case head :: tail =>
           head match {
-            case EndpointInput.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
-            case EndpointIO.Pair(left, right, _, _) => collectSlots(left :: right :: tail)
-            case EndpointInput.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
-            case EndpointIO.MappedPair(wrapped, _) => collectSlots(wrapped :: tail)
+            case EndpointInput.Pair(left, right, _, _) =>
+              collectSlots(left :: right :: tail, hasWildcard)
+            case EndpointIO.Pair(left, right, _, _) =>
+              collectSlots(left :: right :: tail, hasWildcard)
+            case EndpointInput.MappedPair(wrapped, _) =>
+              collectSlots(wrapped :: tail, hasWildcard)
+            case EndpointIO.MappedPair(wrapped, _) =>
+              collectSlots(wrapped :: tail, hasWildcard)
+            case EndpointInput.Auth(wrapped, _, _, _) =>
+              collectSlots(wrapped :: tail, hasWildcard)
             case EndpointInput.FixedPath(segment, _, _) =>
-              val _ = acc.addOne(Slot.Fixed(segment))
-              collectSlots(tail)
+              if segment.nonEmpty then {
+                val _ = acc.addOne(Slot.Fixed(segment))
+              }
+              collectSlots(tail, hasWildcard)
             case EndpointInput.PathCapture(name, _, _) =>
               val _ = acc.addOne(Slot.Capture(name))
-              collectSlots(tail)
-            case _ => collectSlots(tail)
+              collectSlots(tail, hasWildcard)
+            case _: EndpointInput.PathsCapture[?] =>
+              collectSlots(tail, hasWildcard = true)
+            case _ =>
+              collectSlots(tail, hasWildcard)
           }
       }
 
-    collectSlots(List(input))
+    collectSlots(List(endpoint.securityInput, endpoint.input), hasWildcard = false)
   }
 
   /** How many path segments this endpoint's own path is made of. */
-  def pathLength(endpoint: AnyEndpoint): Int = slots(endpoint.input).length
+  def pathLength(endpoint: AnyEndpoint): Int = extractSlots(endpoint).slots.length
 
   /** The names of every path parameter this endpoint declares. */
-  def pathParameters(endpoint: AnyEndpoint): Set[String] =
-    slots(endpoint.input).collect { case Slot.Capture(Some(name)) => name }.toSet
+  def pathParameters(endpoint: AnyEndpoint): Set[String] = compile(endpoint).pathParameters
 
   private def endpointLabel(endpoint: AnyEndpoint): String =
     endpoint.info.name.getOrElse(endpoint.showShort)
@@ -607,7 +655,16 @@ object EndpointAuthorization {
   ): Either[String, ResourceAccess] =
     requirement.name match {
       case NameSource.Unnamed =>
-        Right(ResourceAccess(requirement.resource, None, requirement.actions, None))
+        // `SchemaModifyGlobalCompatibility` is the sole cluster-global action on a named resource
+        // (`Resource.Schema.isNamed == true`). Real RBAC configs require a `value` pattern on `SCHEMA`
+        // permissions (and `Rbac.UnrestrictedGrants` attaches `Some(ResourcePattern.Everything)`), so
+        // attach an `anyNamed` fallback while keeping strict `Permission.covers` for every other resource.
+        val fallback =
+          if requirement.resource == Resource.Schema &&
+            requirement.actions == Set(Action.SchemaModifyGlobalCompatibility)
+          then Some(ResourceAccess.anyNamedSet(requirement.resource, requirement.actions))
+          else None
+        Right(ResourceAccess(requirement.resource, None, requirement.actions, fallback))
 
       case NameSource.Fixed(value) =>
         if value.trim.isEmpty then

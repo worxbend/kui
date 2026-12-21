@@ -6,6 +6,7 @@ import java.util.Locale
 import java.util.concurrent.TimeoutException
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.util.control.NonFatal
 
 import cats.Functor
 import cats.data.NonEmptyList
@@ -15,7 +16,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import org.typelevel.log4cats.StructuredLogger
 import org.typelevel.otel4s.Attribute
-import org.typelevel.otel4s.metrics.Gauge
+import org.typelevel.otel4s.metrics.{Gauge, Meter}
 import sttp.attributes.AttributeKey
 import sttp.capabilities.{Effect, StreamMaxLengthExceededException}
 import sttp.client4.wrappers.DelegateBackend
@@ -134,15 +135,7 @@ object UpstreamClient {
       )
       bulkhead <- Resource.eval(Bulkhead.make[F](config.name, config.maxConcurrent))
       failover <- Resource.eval(Failover.make[F](config.urls, config.failoverGrace))
-      meter <- Resource.eval(
-        telemetry.meter(s"kui.${KuiInterceptors.contextOf(serviceName.value)}.upstream")
-      )
-      circuitStateGauge <- Resource.eval(
-        meter
-          .gauge[Long](MetricNames.UpstreamCircuitState)
-          .withDescription("Whether an upstream's circuit breaker is closed (0), open (1) or half-open (2)")
-          .create
-      )
+      circuitStateGauge <- Resource.eval(safeCircuitStateGauge[F](telemetry, serviceName))
       _ <- Resource.eval(recordCircuitState(circuitStateGauge, config.name, CircuitState.Closed))
       attempts <- Resource.eval(
         UpstreamInstrumentation.measureAttempts[F](underlying, telemetry, serviceName.value, config.name)
@@ -220,6 +213,26 @@ object UpstreamClient {
       .background
       .void
 
+  private def safeCircuitStateGauge[F[_]: Async](
+      telemetry: Telemetry[F],
+      serviceName: ServiceId
+  ): F[Gauge[F, Long]] =
+    Async[F]
+      .defer(
+        telemetry
+          .meter(s"kui.${KuiInterceptors.contextOf(serviceName.value)}.upstream")
+          .flatMap(
+            _.gauge[Long](MetricNames.UpstreamCircuitState)
+              .withDescription(
+                "Whether an upstream's circuit breaker is closed (0), open (1) or half-open (2)"
+              )
+              .create
+          )
+      )
+      .recoverWith { case NonFatal(_) =>
+        Meter.noop[F].gauge[Long](MetricNames.UpstreamCircuitState).create
+      }
+
   private def recordCircuitState[F[_]: Async](
       gauge: Gauge[F, Long],
       upstream: String,
@@ -227,7 +240,7 @@ object UpstreamClient {
   ): F[Unit] =
     Async[F]
       .defer(gauge.record(state.code, Attribute(MetricNames.Attr.Upstream, upstream)))
-      .handleError(_ => ())
+      .recover { case NonFatal(_) => () }
 
   /** Turns whatever went wrong into the `KuiError` the error table in HTTP-003 promises.
     *
@@ -331,6 +344,22 @@ object UpstreamClient {
     */
   def withExactEndpointPath[T](request: sttp.client4.Request[T]): sttp.client4.Request[T] =
     request.attribute(ExactEndpointPathTag, true)
+
+  /** Request tag opting a request into retries (on transient transport errors and configured
+    * `retryableStatuses`) even when its HTTP method is not generically idempotent — for example OAuth
+    * `client_credentials` token `POST` requests.
+    *
+    * Untagged `POST`, `PUT`, `PATCH`, and `DELETE` requests continue to follow [[RetryPolicy.shouldRetry]]
+    * strictly and are never retried.
+    */
+  val RepeatableRequestTag: AttributeKey[Boolean] =
+    new AttributeKey[Boolean]("kui.upstream.repeatableRequest")
+
+  /** Marks a request as safe to retry under the upstream's retry policy even when its HTTP method is not in
+    * [[RetryPolicy.IdempotentMethods]].
+    */
+  def withRepeatableRequest[T](request: sttp.client4.Request[T]): sttp.client4.Request[T] =
+    request.attribute(RepeatableRequestTag, true)
 
   /** Rebases a request tagged with [[ExactEndpointPathTag]] onto `base` without prepending `base`'s path a
     * second time when `uri` already starts with `base`'s path, while staying compatible with empty-path
@@ -499,6 +528,21 @@ object UpstreamClient {
       call.handleErrorWith(error => Async[F].raiseError(translate(error)))
     }
 
+    private def isRepeatable(request: GenericRequest[?, ?]): Boolean =
+      request.attribute(RepeatableRequestTag).contains(true)
+
+    private def isRetryable(
+        request: GenericRequest[?, ?],
+        outcome: Either[Throwable, Int]
+    ): Boolean =
+      if RetryPolicy.shouldRetry(request.method, outcome, config.retryableStatuses) then true
+      else if isRepeatable(request) then
+        outcome match {
+          case Left(_) => true
+          case Right(status) => config.retryableStatuses.contains(status)
+        }
+      else false
+
     /** One attempt over the healthy addresses, then a retry if the outcome allows it. */
     private def attempt[T](request: GenericRequest[T, Any & Effect[F]], retries: Int): F[Response[T]] =
       failover.candidates
@@ -507,13 +551,12 @@ object UpstreamClient {
         .flatMap {
           case Right(response) =>
             val outcome = Right(response.code.code)
-            if RetryPolicy.shouldRetry(request.method, outcome, config.retryableStatuses) &&
-              retries < config.maxRetries
-            then waitThen(retries) *> attempt(request, retries + 1)
+            if isRetryable(request, outcome) && retries < config.maxRetries then
+              waitThen(retries) *> attempt(request, retries + 1)
             else Async[F].pure(response)
 
           case Left(error) =>
-            val retryable = RetryPolicy.shouldRetry(request.method, Left(error), config.retryableStatuses)
+            val retryable = isRetryable(request, Left(error))
             // Circuit, bulkhead, local transport pool/shutdown, and URL/DNS policy refusals are never
             // retried: each exists to stop calls immediately, and retrying around them would either defeat
             // backpressure or stall on pointless backoff sleeps.
@@ -554,7 +597,9 @@ object UpstreamClient {
               if !isPolicyRefusalCause(error) &&
                 !isTransportRefusalCause(error) &&
                 Failover.isConnectionFailure(error) &&
-                (RetryPolicy.isIdempotent(request.method) || Failover.isBeforeTransmission(error)) =>
+                (RetryPolicy.isIdempotent(request.method) ||
+                  isRepeatable(request) ||
+                  Failover.isBeforeTransmission(error)) =>
             sendTo(request, url)
           case other => Async[F].raiseError(other)
         }
