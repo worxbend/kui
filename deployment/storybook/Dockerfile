@@ -31,7 +31,7 @@ FROM node:22.22.0-bookworm-slim AS build
 # to run when the running version disagrees with the manifest, which is what stops the two drifting
 # silently.
 ARG PNPM_VERSION=11.25.0
-RUN npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}"
+RUN npm install --global --ignore-scripts --no-fund --no-audit "pnpm@${PNPM_VERSION}"
 
 WORKDIR /build
 

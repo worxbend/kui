@@ -150,9 +150,6 @@ if [ ! -s "${MILL}" ] || [ "$MILL_TEST_DRY_RUN_LAUNCHER_SCRIPT" = "1" ] ; then
       ;;
   esac
 
-  MILL_TEMP_DOWNLOAD_FILE="${MILL_OUTPUT_DIR:-out}/mill-temp-download"
-  mkdir -p "$(dirname "${MILL_TEMP_DOWNLOAD_FILE}")"
-
   if [ "$MILL_DOWNLOAD_FROM_MAVEN" = "1" ] ; then
     MILL_DOWNLOAD_URL="https://repo1.maven.org/maven2/com/lihaoyi/mill-dist${ARTIFACT_SUFFIX}/${MILL_VERSION}/mill-dist${ARTIFACT_SUFFIX}-${MILL_VERSION}.${MILL_DOWNLOAD_EXT}"
   else
@@ -168,16 +165,60 @@ if [ ! -s "${MILL}" ] || [ "$MILL_TEST_DRY_RUN_LAUNCHER_SCRIPT" = "1" ] ; then
     exit 0
   fi
 
+  # Security (SEC-05): download into an unpredictable temporary file under the cache directory and verify
+  # the pinned SHA-256 digest before making the launcher executable.
+  mkdir -p "${MILL_FINAL_DOWNLOAD_FOLDER}"
+  MILL_TEMP_DOWNLOAD_FILE="$(mktemp "${MILL_FINAL_DOWNLOAD_FOLDER}/.mill-download.XXXXXX")"
+  cleanup_mill_temp() {
+    rm -f "${MILL_TEMP_DOWNLOAD_FILE}"
+  }
+  trap cleanup_mill_temp EXIT INT TERM
+
   echo "Downloading mill ${MILL_VERSION} from ${MILL_DOWNLOAD_URL} ..." 1>&2
   curl -f -L -o "${MILL_TEMP_DOWNLOAD_FILE}" "${MILL_DOWNLOAD_URL}"
 
-  chmod +x "${MILL_TEMP_DOWNLOAD_FILE}"
+  EXPECTED_MILL_SHA256=""
+  case "${MILL_VERSION}${ARTIFACT_SUFFIX}" in
+    "1.1.8")
+      EXPECTED_MILL_SHA256="19d92383f50b373502d94ceb9b1f14280224ee508632641157aad5f4fa66866d" ;;
+    "1.1.8-native-linux-amd64")
+      EXPECTED_MILL_SHA256="ba60d03577380a906c2273cca7656828705e25fef519a1e927656ae167e8f644" ;;
+    "1.1.8-native-linux-aarch64")
+      EXPECTED_MILL_SHA256="773206f1b3b4bd6b42ffbf7c2c8d168c6210e4f075ae06089ddcf6e0fe5d7db8" ;;
+    "1.1.8-native-mac-amd64")
+      EXPECTED_MILL_SHA256="a80f0557967c40ef4e81c54d1d700b8f6697fb937e8944b0037116f99ba1b0e4" ;;
+    "1.1.8-native-mac-aarch64")
+      EXPECTED_MILL_SHA256="cecb09810598e1023482260f19ebe251b819db3f17b48caf90fd01a2a71f45b7" ;;
+  esac
 
-  mkdir -p "${MILL_FINAL_DOWNLOAD_FOLDER}"
+  if [ -n "${EXPECTED_MILL_SHA256}" ] ; then
+    if command -v sha256sum >/dev/null 2>&1 ; then
+      ACTUAL_MILL_SHA256="$(sha256sum "${MILL_TEMP_DOWNLOAD_FILE}" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1 ; then
+      ACTUAL_MILL_SHA256="$(shasum -a 256 "${MILL_TEMP_DOWNLOAD_FILE}" | awk '{print $1}')"
+    else
+      echo "ERROR: neither sha256sum nor shasum is available to verify mill ${MILL_VERSION}" 1>&2
+      exit 1
+    fi
+    if [ "${ACTUAL_MILL_SHA256}" != "${EXPECTED_MILL_SHA256}" ] ; then
+      echo "ERROR: SHA-256 mismatch for mill ${MILL_VERSION}${ARTIFACT_SUFFIX}" 1>&2
+      echo "  expected: ${EXPECTED_MILL_SHA256}" 1>&2
+      echo "  actual:   ${ACTUAL_MILL_SHA256}" 1>&2
+      exit 1
+    fi
+  elif [ "${MILL_ALLOW_UNPINNED_VERSION:-0}" != "1" ] ; then
+    echo "ERROR: no pinned SHA-256 checksum for mill ${MILL_VERSION}${ARTIFACT_SUFFIX}; update ./mill or set MILL_ALLOW_UNPINNED_VERSION=1" 1>&2
+    exit 1
+  fi
+
+  chmod +x "${MILL_TEMP_DOWNLOAD_FILE}"
   mv "${MILL_TEMP_DOWNLOAD_FILE}" "${MILL}"
+  trap - EXIT INT TERM
 
   unset MILL_TEMP_DOWNLOAD_FILE
   unset MILL_DOWNLOAD_SUFFIX
+  unset EXPECTED_MILL_SHA256
+  unset ACTUAL_MILL_SHA256
 fi
 
 MILL_FIRST_ARG=""
