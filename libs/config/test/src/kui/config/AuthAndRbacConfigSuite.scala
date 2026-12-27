@@ -96,6 +96,8 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
         |      - name: bob
         |        passwordHash: "pbkdf2-sha256$210000$c2FsdA$aGFzaA"
         |        mustChangePassword: true
+        |  rbac:
+        |    allowUnrestrictedWhenEmpty: true
         |""".stripMargin,
       env = Map("KUI_ADA_HASH" -> "pbkdf2-sha256$210000$c2FsdA$b3RoZXI")
     )
@@ -163,6 +165,8 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
         |      usernameClaim: email
         |      groupsClaim: groups
         |      label: Example
+        |  rbac:
+        |    allowUnrestrictedWhenEmpty: true
         |""".stripMargin,
       env = Map("KUI_OIDC_SECRET" -> "s3cret")
     )
@@ -238,6 +242,8 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
          |      clientId: kui
          |      clientSecret: "env:KUI_OIDC_SECRET"
          |      redirectUri: $redirectUri
+         |  rbac:
+         |    allowUnrestrictedWhenEmpty: true
          |""".stripMargin
 
     List(
@@ -275,6 +281,8 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
          |      clientId: kui
          |      clientSecret: "env:KUI_OIDC_SECRET"
          |      redirectUri: $redirectUri
+         |  rbac:
+         |    allowUnrestrictedWhenEmpty: true
          |""".stripMargin
 
     val env = Map("KUI_OIDC_SECRET" -> "s3cret")
@@ -381,6 +389,8 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
          |      clientId: kui
          |      clientSecret: "env:KUI_OIDC_SECRET"
          |      redirectUri: $redirectUri
+         |  rbac:
+         |    allowUnrestrictedWhenEmpty: true
          |""".stripMargin
 
     val env = Map("KUI_OIDC_SECRET" -> "s3cret")
@@ -897,5 +907,28 @@ final class AuthAndRbacConfigSuite extends KuiSuite {
     val found = problems(oneClusterAndTwoRolesOn("local", "no-such-cluster"))
 
     assertEquals(found.map(_.key), List("kui.rbac.roles.1.clusters"))
+  }
+
+  test("SEC-15: auth enabled with empty rbac fails closed unless allowUnrestrictedWhenEmpty is true") {
+    val formWithoutRbac =
+      """kui:
+        |  auth:
+        |    type: form
+        |    users:
+        |      - name: ada
+        |        passwordHash: "pbkdf2-sha256$210000$c2FsdA$aGFzaA"
+        |""".stripMargin
+    val refused = problems(formWithoutRbac)
+    assertEquals(refused.map(_.key), List("kui.rbac"))
+    assert(refused.head.problem.contains("allowUnrestrictedWhenEmpty"), refused.head.problem)
+
+    val optedIn = loaded(
+      s"""$formWithoutRbac
+         |  rbac:
+         |    allowUnrestrictedWhenEmpty: true
+         |""".stripMargin
+    )
+    assertEquals(optedIn.auth.authType, AuthType.Form)
+    assertEquals(optedIn.rbac.enabled, false)
   }
 }

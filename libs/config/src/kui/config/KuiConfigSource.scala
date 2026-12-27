@@ -150,8 +150,9 @@ object KuiConfigSource {
     ).andThen(config =>
       (
         rolesNameConfiguredClusters(config),
-        devInsecureCookiesMatchesScheme(config, layers)
-      ).mapN((_, _) => config)
+        devInsecureCookiesMatchesScheme(config, layers),
+        rbacRequiredWhenAuthEnabled(config, layers)
+      ).mapN((_, _, _) => config)
     )
   }
 
@@ -188,6 +189,26 @@ object KuiConfigSource {
       ).invalidNel
     else ().validNel
   }
+
+  /** Security (SEC-15): fail closed when authentication is enabled (`form` or `oidc`) and `kui.rbac` defines
+    * neither roles nor a defaultRole, unless the operator explicitly opts in with
+    * `kui.rbac.allowUnrestrictedWhenEmpty: true`.
+    */
+  private def rbacRequiredWhenAuthEnabled(config: KuiConfig, layers: Layers): Problems[Unit] =
+    readPure(
+      field("kui.rbac.allowUnrestrictedWhenEmpty", "true or false", readBoolean, false),
+      layers
+    ).andThen { allowUnrestricted =>
+      if config.auth.authType != AuthType.Disabled && !config.rbac.enabled && !allowUnrestricted then
+        ConfigProblem(
+          "kui.rbac",
+          "is required when kui.auth.type is enabled; configure at least one role or defaultRole, or " +
+            "explicitly set kui.rbac.allowUnrestrictedWhenEmpty: true to grant unrestricted access to " +
+            "all signed-in users",
+          sourceOf(layers, "kui.auth.type")
+        ).invalidNel
+      else ().validNel
+    }
 
   /** A role may only name a cluster this deployment has, when this file is the whole list of them. */
   private def rolesNameConfiguredClusters(config: KuiConfig): Problems[Unit] = {

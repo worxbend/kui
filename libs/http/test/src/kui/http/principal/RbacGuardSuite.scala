@@ -824,7 +824,7 @@ final class RbacGuardSuite extends CatsEffectSuite {
     }
   }
 
-  test("live authorizeResources refuses an unauthorized access, where the trait default fails open") {
+  test("live authorizeResources enforces policy and read-only flags while the trait default fails closed") {
     val rbac = patternPolicy("payments\\..*", Action.TopicMessagesRead, Action.TopicMessagesProduce)
     val secrets = List(ResourceAccess.named(Resource.Topic, "secrets", Action.TopicMessagesRead))
     val produce = List(ResourceAccess.named(Resource.Topic, "payments.orders", Action.TopicMessagesProduce))
@@ -836,13 +836,14 @@ final class RbacGuardSuite extends CatsEffectSuite {
       live = RbacGuard.live[IO](rbac, flags, logger)
       naive = authorizeOnlyDecorator(rbac, flags, logger)
       refused <- live.authorizeResources(principal(reader), Cluster, "track", secrets)
-      naiveAllowed <- naive.authorizeResources(principal(reader), Cluster, "track", secrets)
+      naiveRefused <- naive.authorizeResources(principal(reader), Cluster, "track", secrets)
       produceWhileWritable <- live.authorizeResources(principal(reader), Cluster, "resend", produce)
       _ <- readOnly.set(true)
       produceOnceReadOnly <- live.authorizeResources(principal(reader), Cluster, "resend", produce)
     } yield {
       assertEquals(refused.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
-      assertEquals(naiveAllowed, Right(()), "the control: the trait default allows what live refuses")
+      // Security (SEC-15): trait default now fails closed instead of failing open.
+      assertEquals(naiveRefused.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
       assertEquals(produceWhileWritable, Right(()))
       assertEquals(produceOnceReadOnly.left.map(_.code.wire), Left("KUI-FORBIDDEN"))
     }
@@ -1411,6 +1412,29 @@ final class RbacGuardSuite extends CatsEffectSuite {
       assertEquals(fromReadOnly(staticReadOnly), ClusterFlags.Writable)
       assertEquals(fromReadOnly(staticWritable), ClusterFlags.Writable)
       assertEquals(fromReadOnly(unknown), ClusterFlags(readOnly = true))
+    }
+  }
+
+  test("SEC-15: minimal custom RbacGuard fails closed on authorizeResources and visibilityFilter defaults") {
+    val minimal = new RbacGuard[IO] {
+      def authorize(
+          principal: Principal,
+          endpoint: AnyEndpoint,
+          requestPath: String
+      ): IO[Either[kui.kernel.error.KuiError, Unit]] = IO.pure(Right(()))
+    }
+
+    for {
+      res <- minimal.authorizeResources(
+        principal(reader),
+        Cluster,
+        "topic.track",
+        List(ResourceAccess(Resource.Topic, Some("orders"), Set(Action.TopicMessagesRead), None, false))
+      )
+    } yield {
+      assertEquals(res.left.map(_.code), Left(kui.kernel.error.ErrorCode.Forbidden))
+      val filter = minimal.visibilityFilter(principal(reader), Cluster, Resource.Topic, Action.TopicView)
+      assertEquals(filter("orders"), false)
     }
   }
 }

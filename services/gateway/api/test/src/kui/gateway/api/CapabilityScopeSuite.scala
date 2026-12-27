@@ -166,4 +166,35 @@ final class CapabilityScopeSuite extends munit.CatsEffectSuite {
     )
     assert(CapabilityRoutes.mayProbe(policy.copy(defaultRole = Some(DefaultRole(Nil))), Principal.Anonymous))
   }
+
+  test("SEC-15: service-level capability entries are hidden from zero-role principals when RBAC is enabled") {
+    val serviceKey = CapabilityKey(service, None)
+    assert(CapabilityRoutes.visible(RbacPolicy.Disabled, Principal.Anonymous)(serviceKey))
+    assert(CapabilityRoutes.visible(policy, reader)(serviceKey))
+    assert(!CapabilityRoutes.visible(policy, Principal.Anonymous)(serviceKey))
+    assert(
+      !CapabilityRoutes.visible(
+        policy,
+        Principal(UserName.unsafe("mallory"), Set(RoleName.unsafe("unmapped")), PrincipalKind.Session)
+      )(serviceKey)
+    )
+  }
+
+  test("SEC-15: capability probe endpoint rate-limits excessive requests per principal") {
+    probing(policy).use { (server, probed) =>
+      for {
+        responses <- (1 to (CapabilityRoutes.MaxProbesPerPrincipalPerWindow + 1)).toList
+          .traverse(_ => probeAs(server, reader))
+        asked <- probed.get
+      } yield {
+        assertEquals(
+          responses.take(CapabilityRoutes.MaxProbesPerPrincipalPerWindow).map(_.code.code),
+          List.fill(CapabilityRoutes.MaxProbesPerPrincipalPerWindow)(202)
+        )
+        assertEquals(responses.last.code.code, 429, responses.last.body)
+        assertEquals(decode[ErrorEnvelope](responses.last.body).map(_.code), Right("KUI-AUTH-RATE-LIMITED"))
+        assertEquals(asked.size, CapabilityRoutes.MaxProbesPerPrincipalPerWindow)
+      }
+    }
+  }
 }

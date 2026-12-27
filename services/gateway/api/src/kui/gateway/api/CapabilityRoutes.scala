@@ -1,5 +1,7 @@
 package kui.gateway.api
 
+import scala.concurrent.duration.{DurationInt, FiniteDuration}
+
 import cats.effect.kernel.{Async, Clock}
 import cats.syntax.all.*
 import fs2.Stream
@@ -14,7 +16,7 @@ import sttp.tapir.server.ServerEndpoint
 import kui.contracts.ErrorEnvelope
 import kui.contracts.capability.{CapabilityChange, CapabilityEntry, CapabilityKey, CapabilitySnapshot}
 import kui.contracts.sse.SseEventName
-import kui.gateway.api.auth.SessionMiddleware
+import kui.gateway.api.auth.{EdgeRateLimiter, SessionMiddleware}
 import kui.gateway.application.capability.{CapabilityRegistry, Trigger}
 import kui.gateway.contract.{CapabilityEndpoints, GatewayEndpoints}
 import kui.http.ErrorInterceptor
@@ -111,10 +113,21 @@ object CapabilityRoutes {
     request.attribute(SessionMiddleware.Attribute).map(_.principal).getOrElse(Principal.Anonymous)
   )
 
+  /** Per-principal rate limit on `POST /api/v1/capabilities/{service}/probe` (SEC-15) so an admitted user
+    * cannot trigger unbounded synchronous upstream readiness checks.
+    */
+  val MaxProbesPerPrincipalPerWindow: Int = 10
+  val ProbeRateLimitWindow: FiniteDuration = 1.minute
+
   private[api] def visible(policy: RbacPolicy, principal: Principal)(key: CapabilityKey): Boolean =
-    key.cluster.forall(id =>
-      Rbac.decide(policy, principal, ClusterFlags.Writable, AccessRequest(id, "capabilities.read")).isAllowed
-    )
+    key.cluster match {
+      // Security (SEC-15): hide service-level topology/health entries from zero-role principals under RBAC.
+      case None => mayProbe(policy, principal)
+      case Some(id) =>
+        Rbac
+          .decide(policy, principal, ClusterFlags.Writable, AccessRequest(id, "capabilities.read"))
+          .isAllowed
+    }
 
   /** The snapshot as an event, followed by one event per change.
     *
@@ -231,18 +244,39 @@ object CapabilityRoutes {
       registry: CapabilityRegistry[F],
       trigger: Trigger[F],
       rbac: RbacPolicy
-  ): ServerEndpoint[Any, F] =
+  ): ServerEndpoint[Any, F] = {
+    val limiter = EdgeRateLimiter.unsafe[F]()
     CapabilityEndpoints.probe
       .in(serverRequest)
       .errorOut(statusCode)
       .serverLogic[F] { (raw, request) =>
-        if mayProbe(rbac, principalOf(request)) then
-          probeTyped(registry, trigger, raw).flatMap {
-            case Right(entry) => Async[F].pure(Right(entry))
-            case Left(error) => renderError[F](request, error)
-          }
-        else renderError[F](request, ApplicationError.Forbidden("You do not have permission to do that"))
+        val principal = principalOf(request)
+        if !mayProbe(rbac, principal) then
+          renderError[F](request, ApplicationError.Forbidden("You do not have permission to do that"))
+        else
+          limiter
+            .tryAcquireWithRetryAfter(
+              s"probe:${principal.name.value}",
+              MaxProbesPerPrincipalPerWindow,
+              ProbeRateLimitWindow
+            )
+            .flatMap {
+              case Some(_) =>
+                renderError[F](
+                  request,
+                  ApplicationError.Refused(
+                    ErrorCode.AuthRateLimited,
+                    "too many capability probe requests; wait before trying again"
+                  )
+                )
+              case None =>
+                probeTyped(registry, trigger, raw).flatMap {
+                  case Right(entry) => Async[F].pure(Right(entry))
+                  case Left(error) => renderError[F](request, error)
+                }
+            }
       }
+  }
 
   /** Whether a principal may make the gateway re-check a service on its behalf.
     *

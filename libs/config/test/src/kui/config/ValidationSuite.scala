@@ -431,6 +431,8 @@ final class ValidationSuite extends KuiSuite {
         |      clientId: kui
         |      clientSecret: "env:KUI_OIDC_SECRET"
         |      redirectUri: https://kui.example.com/api/v1/auth/oidc/callback
+        |  rbac:
+        |    allowUnrestrictedWhenEmpty: true
         |""".stripMargin
     val env = Map("KUI_OIDC_SECRET" -> "s3cret")
 

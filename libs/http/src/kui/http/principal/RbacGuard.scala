@@ -129,10 +129,9 @@ trait RbacGuard[F[_]] {
   /** Authorizes an explicit list of resource accesses on `cluster`, used by endpoints whose target resources
     * are carried inside a decoded request body rather than path parameters (for example multi-topic track).
     *
-    * Defaults to `Right(())` for compatibility with custom implementations. The default **fails open**: a
-    * guard that does not override it allows every access it is asked about. [[RbacGuard.fromPolicy]] and
-    * [[RbacGuard.live]] override it to evaluate `Rbac.decide` and refuse unauthorized accesses uniformly with
-    * 403.
+    * Security (SEC-15): defaults fail closed (`403 Forbidden`) so a custom partial guard cannot silently
+    * authorize body-carried resource lists. [[RbacGuard.fromPolicy]], [[RbacGuard.live]], and
+    * [[RbacGuard.allowAll]] override it explicitly.
     */
   def authorizeResources(
       @unused principal: Principal,
@@ -140,14 +139,16 @@ trait RbacGuard[F[_]] {
       @unused operation: String,
       @unused resources: List[ResourceAccess]
   )(using Applicative[F]): F[Either[KuiError, Unit]] =
-    ().asRight[KuiError].pure[F]
+    ApplicationError
+      .Forbidden("RBAC guard does not implement resource-list authorization")
+      .asLeft[Unit]
+      .pure[F]
 
   /** Returns a per-resource visibility predicate for list/index endpoints on `cluster`.
     *
-    * List endpoints filter rather than refusing with 403 (ADR-021): a denial would leak the existence of
-    * unauthorized resources. Defaults to `_ => true` for compatibility with custom implementations, which
-    * **shows everything**; [[RbacGuard.fromPolicy]] and [[RbacGuard.live]] override it to compile the
-    * predicate once via [[Rbac.visibilityPredicate]].
+    * Security (SEC-15): defaults fail closed (`_ => false`, hiding every resource) so a custom partial guard
+    * cannot silently expose unauthorized resources. [[RbacGuard.fromPolicy]], [[RbacGuard.live]], and
+    * [[RbacGuard.allowAll]] override it explicitly.
     */
   def visibilityFilter(
       @unused principal: Principal,
@@ -155,7 +156,7 @@ trait RbacGuard[F[_]] {
       @unused resource: Resource,
       @unused action: Action
   ): String => Boolean =
-    _ => true
+    _ => false
 
   /** Silently checks whether `principal` may see `cluster` through `endpoint` when filtering lists or change
     * streams (ADR-021).
@@ -195,6 +196,22 @@ object RbacGuard {
           endpoint: AnyEndpoint,
           requestPath: String
       ): F[Either[KuiError, Unit]] = ().asRight[KuiError].pure[F]
+
+      override def authorizeResources(
+          @unused principal: Principal,
+          @unused cluster: ClusterId,
+          @unused operation: String,
+          @unused resources: List[ResourceAccess]
+      )(using Applicative[F]): F[Either[KuiError, Unit]] =
+        ().asRight[KuiError].pure[F]
+
+      override def visibilityFilter(
+          @unused principal: Principal,
+          @unused cluster: ClusterId,
+          @unused resource: Resource,
+          @unused action: Action
+      ): String => Boolean =
+        _ => true
 
       override def isClusterVisible(
           principal: Principal,

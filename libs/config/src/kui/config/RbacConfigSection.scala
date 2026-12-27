@@ -64,6 +64,7 @@ object RbacConfigSection {
     */
   val keys: List[List[String]] =
     List(
+      List("kui", "rbac", "allowUnrestrictedWhenEmpty"),
       List("kui", "rbac", "roles", "*", "name"),
       List("kui", "rbac", "roles", "*", "clusters"),
       List("kui", "rbac", "roles", "*", "clusters", "*"),
