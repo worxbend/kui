@@ -112,7 +112,7 @@ services:
     container_name: kui-secured-kui
     command: ["--config", "/etc/kui/kui.yaml"]
     ports:
-      - "18081:8080"
+      - "${KUI_BIND_ADDRESS:-127.0.0.1}:18081:8080"
     environment:
       # Local demo only: allow private-network integrations; TLS verification is unchanged.
       KUI_ALLOW_PRIVATE_UPSTREAMS: "true"
@@ -125,7 +125,12 @@ services:
       - ./kui-secured.yaml:/etc/kui/kui.yaml:ro
       - ./certs/kafka-ca.p12:/etc/kui/certs/kafka-ca.p12:ro
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       kafka-secured:
         condition: service_healthy
@@ -158,9 +163,8 @@ services:
       dockerfile: deployment/frontend/Dockerfile
     container_name: kui-secured-frontend
     ports:
-      # 18091, beside KUI's 18081. Neither is a variable in this file, which is deliberate: this
-      # stack is run by hand, once, by somebody changing `kui.clusters[].security`.
-      - "18091:8082"
+      # 18091, beside KUI's 18081. Bound to loopback by default (SEC-23).
+      - "${KUI_BIND_ADDRESS:-127.0.0.1}:18091:8082"
     environment:
       KUI_GATEWAY_URL: http://kui:8080
       KUI_BUILD_VERSION: 0.1.0
@@ -171,7 +175,8 @@ services:
         condition: service_healthy
     networks: [kui-secured]
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
     volumes:
       # A mode is needed: the tmpfs is mounted root-owned, this image runs as uid 101, and the
       # entrypoint's write would otherwise fail on a directory that plainly exists.

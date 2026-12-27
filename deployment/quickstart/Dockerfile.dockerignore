@@ -21,3 +21,12 @@ out/
 .metals/
 .bloop/
 **/*.log
+.env
+.env.*
+deployment/secured/certs/
+*.p12
+*.jks
+*.pem
+*.key
+.grok/
+.review/

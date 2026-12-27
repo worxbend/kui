@@ -490,7 +490,11 @@ services:
       - ./kui-quickstart.yaml:/etc/kui/kui-quickstart.yaml:ro
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       kafka:
         condition: service_healthy

@@ -23,7 +23,7 @@ password="kui-secured-demo"
 rm -rf "$here/certs"
 mkdir -p "$here/certs"
 
-docker run --rm -v "$here/certs:/certs" -w /certs eclipse-temurin:21-jdk bash -c "
+docker run --rm --user "$(id -u):$(id -g)" -v "$here/certs:/certs" -w /certs eclipse-temurin:21-jdk bash -c "
 set -e
 P='$password'
 
@@ -48,7 +48,8 @@ keytool -importcert -alias ca -keystore kafka-ca.p12 -storetype PKCS12 -storepas
   -file ca.pem -noprompt >/dev/null
 
 rm -f broker.csr ca.p12 broker.pem
-chmod 644 kafka-ca.p12 broker.keystore.p12 ca.pem
+chmod 600 broker.keystore.p12
+chmod 644 kafka-ca.p12 ca.pem
 "
 
 echo "wrote $here/certs: $(ls "$here/certs" | tr '\n' ' ')"

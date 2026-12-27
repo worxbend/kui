@@ -103,6 +103,7 @@ final class ShippedConfigurationSuite extends KuiSuite {
         "KUI_ANALYTICS_PASSWORD" -> "an-analytics-password",
         "KUI_ANALYTICS_TRUSTSTORE_PASSWORD" -> "a-truststore-password",
         "KUI_CURSOR_KEY" -> "a-cursor-key-long-enough-to-be-accepted",
+        "KUI_OIDC_CLIENT_SECRET" -> "an-oidc-client-secret",
         "KUI_STORE_ENCRYPTION_KEY" -> "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
         "KUI_STORE_PASSWORD" -> "a-store-password"
       )
@@ -561,6 +562,7 @@ final class ShippedConfigurationSuite extends KuiSuite {
       "KUI_ANALYTICS_PASSWORD" -> "an-analytics-password",
       "KUI_ANALYTICS_TRUSTSTORE_PASSWORD" -> "a-truststore-password",
       "KUI_CURSOR_KEY" -> "a-cursor-key-long-enough-to-be-accepted",
+      "KUI_OIDC_CLIENT_SECRET" -> "an-oidc-client-secret",
       "KUI_STORE_ENCRYPTION_KEY" -> "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
       "KUI_STORE_PASSWORD" -> "a-store-password"
     )
@@ -569,6 +571,13 @@ final class ShippedConfigurationSuite extends KuiSuite {
       .loadFrom[IO](Nil, List(resolve("deployment/examples/production.yaml")), environment, UrlPolicy.Strict)
       .unsafeRunSync()
       .fold(errors => fail(errors.render), identity)
+
+    // Security (SEC-07): production example must demonstrate enabled auth + explicit RBAC, never disabled.
+    assert(
+      loaded.auth.authType != AuthType.Disabled,
+      "production.yaml must not ship with auth.type: disabled"
+    )
+    assert(loaded.rbac.enabled, "production.yaml must define explicit RBAC roles")
 
     val analytics = loaded.clusters
       .find(_.id.value == "analytics")

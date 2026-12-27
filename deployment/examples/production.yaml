@@ -74,6 +74,10 @@ kui:
     # Leave KUI_ALLOW_PRIVATE_UPSTREAMS unset for strict defaults; the demos' true setting broadly
     # permits non-public destinations and must not be copied into production without a security
     # review and egress controls. It is deliberately not enabled in this example.
+    # Internal gateway -> service traffic carries signed `X-Kui-Principal` headers and Kafka
+    # payloads. Keep domain services on a private network (Kubernetes NetworkPolicy / VPC security
+    # group) and wrap east-west traffic in mTLS (e.g., via service mesh or TLS ingress) in
+    # multi-tenant environments.
     services:
       cluster:
         url: "http://kui-cluster.kui.svc.cluster.local:8080"
@@ -150,14 +154,22 @@ kui:
     refreshInterval: 30s
 
   auth:
-    # The only value KUI accepts today. Real authentication arrives with the identity service in
-    # M6. Anything else here fails the load with a message saying so, rather than being ignored --
-    # so a file that asks for authentication can never start a deployment that has none.
-    type: disabled
+    # Security (SEC-07): production deployments must enable authentication (`oidc` or `form`) and
+    # explicit least-privilege RBAC below. Leaving `type: disabled` exposes an unauthenticated admin
+    # console. Prefer `file:/run/secrets/...` mounted secret files where your platform supports them.
+    type: oidc
+    oidc:
+      issuer: "https://idp.example.com"
+      clientId: "kui"
+      clientSecret: "env:KUI_OIDC_CLIENT_SECRET"
+      redirectUri: "https://kui.example.com/api/v1/auth/oidc/callback"
+      scopes: ["openid", "profile", "email", "groups"]
+      usernameClaim: "sub"
+      groupsClaim: "groups"
 
   telemetry:
-    # Where traces and metrics go. If the collector is down or this is wrong, KUI still starts and
-    # still serves: a monitoring outage must never take the product down.
+    # Where traces and metrics go. Keep OTLP collectors on a private network (or use HTTPS). If the
+    # collector is down or this is wrong, KUI still starts and still serves.
     otlpEndpoint: "http://otel-collector.observability.svc.cluster.local:4318"
 
     # An extra port exposing THIS PROCESS'S OWN telemetry in Prometheus format. This is not the
@@ -267,10 +279,48 @@ kui:
         username: "kui"
         password: "env:KUI_STORE_PASSWORD"
         ssl:
+          verifyHostname: true
           truststore:
             location: "/etc/kui/certs/kafka-ca.p12"
             password: "env:KUI_ANALYTICS_TRUSTSTORE_PASSWORD"
             type: PKCS12
 
-  # Declared so the shape exists; read by nothing yet. The authorization model is M6.
-  rbac: {}
+  # Explicit least-privilege RBAC roles (SEC-07). Define roles for every cluster and test each role
+  # through the real login flow before exposing KUI to operators.
+  rbac:
+    roles:
+      - name: operators
+        clusters: [staging, analytics]
+        subjects:
+          - provider: OAUTH
+            kind: group
+            value: kafka-operators
+        permissions:
+          - resource: TOPIC
+            value: ".*"
+            actions: [ALL]
+          - resource: CONSUMER
+            value: ".*"
+            actions: [ALL]
+          - resource: CLUSTERCONFIG
+            actions: [VIEW, EDIT]
+          - resource: SCHEMA
+            value: ".*"
+            actions: [ALL]
+
+      - name: readers
+        clusters: [staging, analytics]
+        subjects:
+          - provider: OAUTH
+            kind: group
+            value: kafka-readers
+        permissions:
+          - resource: TOPIC
+            value: ".*"
+            actions: [VIEW, MESSAGES_READ]
+          - resource: CONSUMER
+            value: ".*"
+            actions: [VIEW]
+          - resource: SCHEMA
+            value: ".*"
+            actions: [VIEW]
