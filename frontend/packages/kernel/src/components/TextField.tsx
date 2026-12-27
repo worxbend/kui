@@ -51,6 +51,7 @@ export interface TextFieldProps {
   /** Offsets, keys and payload fragments are compared character by character; they get the mono face. */
   readonly mono?: boolean | undefined;
   readonly type?: "text" | "search" | "number" | "password" | undefined;
+  readonly autocomplete?: string | undefined;
   readonly name?: string | undefined;
   readonly id?: string | undefined;
   readonly class?: string | undefined;

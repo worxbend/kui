@@ -256,7 +256,30 @@ export function App() {
     };
   };
   const alertCache = createAlertFeedCache({ scope: alertCacheScope });
-  clearPrivateBrowserState = () => alertCache.clear();
+  // Security (SEC-13): clear both IndexedDB alert snapshots and user-specific localStorage entries
+  // (saved message filter presets and last-visited cluster) on sign-out and session expiry so a
+  // shared browser never leaks one operator's queries/context to the next.
+  clearPrivateBrowserState = () => {
+    const storage = safeLocalStorage();
+    if (storage !== undefined) {
+      try {
+        storage.removeItem("kui.cluster.current");
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < storage.length; i += 1) {
+          const key = storage.key(i);
+          if (key !== null && key.startsWith("kui.messages.presets.")) {
+            keysToRemove.push(key);
+          }
+        }
+        for (const key of keysToRemove) {
+          storage.removeItem(key);
+        }
+      } catch {
+        // Storage unavailable; proceed with IndexedDB cleanup.
+      }
+    }
+    return alertCache.clear();
+  };
 
   const appearance = createAppearanceSync({
     api,
@@ -881,6 +904,10 @@ export function App() {
 
     return (
       <>
+        {/* Security (SEC-13): unmount the application tree whenever sign-in is required or the
+            session has expired so previously rendered records, alerts, and configs do not remain
+            mounted in the DOM behind the SignIn screen on a shared workstation. */}
+        <Show when={!session.mustSignIn()}>
         <AppFrame
           rail={
             <EnvRail
@@ -910,7 +937,7 @@ export function App() {
                         // Only on success. Reloading after a refusal would redraw a signed-in
                         // shell, which is indistinguishable from a sign-out that worked.
                         if (outcome.kind === "done")
-                          void alertCache.clear().finally(() => window.location.reload());
+                          void clearPrivateBrowserState().finally(() => window.location.reload());
                       });
                     }}
                   />
@@ -1022,6 +1049,7 @@ export function App() {
 
           {props.route.children}
         </AppFrame>
+        </Show>
 
         <ToastRegion />
 

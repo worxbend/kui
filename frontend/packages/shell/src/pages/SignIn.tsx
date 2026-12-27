@@ -132,6 +132,8 @@ export function SignIn(props: SignInProps): JSX.Element {
     });
 
     if (!answer.ok) {
+      // Security (SEC-13): clear entered secret from reactive memory on failure as well as success.
+      setPassword("");
       fail(REFUSED);
       return;
     }
@@ -177,6 +179,8 @@ export function SignIn(props: SignInProps): JSX.Element {
     });
 
     if (!answer.ok) {
+      setFresh("");
+      setConfirmation("");
       fail(userMessage(answer.error));
       return;
     }
@@ -251,6 +255,7 @@ export function SignIn(props: SignInProps): JSX.Element {
                   <TextField
                     label="New password"
                     type="password"
+                    autocomplete="new-password"
                     value={fresh()}
                     onInput={setFresh}
                     required
@@ -259,6 +264,7 @@ export function SignIn(props: SignInProps): JSX.Element {
                   <TextField
                     label="New password again"
                     type="password"
+                    autocomplete="new-password"
                     value={confirmation()}
                     onInput={setConfirmation}
                     required
@@ -269,6 +275,7 @@ export function SignIn(props: SignInProps): JSX.Element {
             >
               <TextField
                 label="Username"
+                autocomplete="username"
                 value={username()}
                 onInput={setUsername}
                 required
@@ -277,6 +284,7 @@ export function SignIn(props: SignInProps): JSX.Element {
               <TextField
                 label="Password"
                 type="password"
+                autocomplete="current-password"
                 value={password()}
                 onInput={setPassword}
                 required

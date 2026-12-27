@@ -383,6 +383,9 @@ describe("the application, mounted", () => {
       await settle();
       await settle();
       expect(app.host.querySelector("[data-testid='login-page']")).not.toBeNull();
+      // Security (SEC-13): the application frame must unmount when sign-in is required so stale
+      // records/alerts do not remain in the DOM behind the sign-in screen.
+      expect(app.host.querySelector(".kui-frame")).toBeNull();
       releaseSettings();
       await settle();
       expect(reads).toBe(2);
@@ -390,8 +393,43 @@ describe("the application, mounted", () => {
       await settle();
       await settle();
       expect(app.host.querySelector("[data-testid='login-page']")).not.toBeNull();
+      expect(app.host.querySelector(".kui-frame")).toBeNull();
       expect(reads).toBe(2);
     } finally { releaseSettings(); release(); app.dispose(); }
+  });
+
+  it("clears localStorage filter presets and active cluster on 401 session expiry (SEC-13)", async () => {
+    vi.stubGlobal("EventSource", SilentEventSource);
+    window.localStorage.setItem("kui.cluster.current", "prod-kyiv-01");
+    window.localStorage.setItem("kui.messages.presets.prod-kyiv-01", JSON.stringify([{ name: "PII" }]));
+    let reads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (request: Request) => {
+      if (request.url.includes("/auth/me")) {
+        reads += 1;
+        return Response.json({
+          ...SESSION,
+          authType: "form",
+          csrfToken: "fresh",
+          principal: reads === 1 ? { kind: "session", name: "ada" } : { kind: "anonymous", name: "anonymous" },
+        });
+      }
+      if (request.url.includes("/auth/settings")) {
+        return Response.json({ authType: "form", rbacEnabled: true });
+      }
+      return Response.json({ code: "KUI-UNAUTHENTICATED", message: "expired" }, { status: 401 });
+    }));
+    const app = mountApp();
+    try {
+      await settle();
+      announce(healthy("prod-kyiv-01"));
+      await settle();
+      await settle();
+      expect(window.localStorage.getItem("kui.cluster.current")).toBeNull();
+      expect(window.localStorage.getItem("kui.messages.presets.prod-kyiv-01")).toBeNull();
+      expect(app.host.querySelector(".kui-frame")).toBeNull();
+    } finally {
+      app.dispose();
+    }
   });
 
   it("draws its frame", () => {

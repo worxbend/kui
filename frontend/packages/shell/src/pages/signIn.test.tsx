@@ -225,4 +225,28 @@ describe("signing in", () => {
     expect(host.textContent).toMatch(/invalid|unsupported|unsafe|sign-in/i);
     dispose();
   });
+
+  test("clears password input on failed sign-in and sets standard autocomplete attributes (SEC-13)", async () => {
+    const { api } = client([refused]);
+    const { host, dispose } = mount(() => (
+      <SignIn authType="form" api={api} onSignedIn={() => undefined} />
+    ));
+    await flush();
+
+    const userInput = host.querySelector<HTMLInputElement>('input[name="username"]');
+    const passInput = host.querySelector<HTMLInputElement>('input[name="password"]');
+    expect(userInput?.getAttribute("autocomplete")).toBe("username");
+    expect(passInput?.getAttribute("autocomplete")).toBe("current-password");
+
+    await type(host, /username/i, "ada");
+    await type(host, /^password/i, "wrong-secret");
+    host
+      .querySelector("form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flush();
+
+    expect(passInput?.value).toBe("");
+    dispose();
+  });
 });
