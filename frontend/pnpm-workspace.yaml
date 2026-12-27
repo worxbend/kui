@@ -22,9 +22,16 @@ dedupePeerDependents: true
 # pinned prerelease Solid moves past rc.6 (see package.json kui.pinnedPrereleaseDependencies).
 overrides:
   js-yaml: 4.3.2
-  seroval: 1.6.10
-  seroval-plugins: 1.6.10
+  # SEC-02: patched releases closing GHSA-f86p-h4j2-7qgj, GHSA-37g9-w4hg-h9qr,
+  # GHSA-wp8c-jm64-5g84, and GHSA-rfgr-cjwv-66j6.
+  seroval: 1.6.12
+  seroval-plugins: 1.6.12
+  ws: 8.23.4
+  parse5: 8.1.1
+  "semver@>=6.0.0 <6.3.2": 6.3.2
+  "semver@>=7.0.0 <7.8.6": 7.8.6
 
+minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - playwright-core@1.63.0
   - playwright@1.63.0
