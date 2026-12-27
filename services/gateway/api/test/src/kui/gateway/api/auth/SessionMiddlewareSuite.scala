@@ -466,12 +466,32 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
 
   test("theStaticShellKeepsItsOwnRevalidationPolicy") {
     // `no-store` is for the API. The shell and the assets are served `no-cache` with a strong `ETag`, which
-    // is what lets a browser revalidate them with a `304` instead of downloading them again.
+    // is what lets a browser revalidate them with a `304` instead of downloading them again, while still
+    // carrying baseline browser security headers (SEC-08).
     GatewayTestServer.resource().use { server =>
       server.get("/ui/").map { index =>
         assertEquals(index.header("Cache-Control"), Some("no-cache"), index.headers.toString)
         assert(index.header("ETag").isDefined, s"the shell lost its ETag: ${index.headers}")
-        assertEquals(index.header("X-Content-Type-Options"), None)
+        assertEquals(index.header("X-Content-Type-Options"), Some("nosniff"))
+        assertEquals(index.header("Referrer-Policy"), Some("no-referrer"))
+        assertEquals(index.header("X-Frame-Options"), Some("DENY"))
+        assertEquals(index.header("Cross-Origin-Opener-Policy"), Some("same-origin"))
+        assert(index.header("Content-Security-Policy").exists(_.contains("frame-ancestors 'none'")))
+        assert(index.header("Permissions-Policy").isDefined)
+      }
+    }
+  }
+
+  test("HSTS is emitted only when secure cookies are enabled (SEC-08)") {
+    GatewayTestServer.resource(devInsecureCookies = false).use { secureServer =>
+      GatewayTestServer.resource(devInsecureCookies = true).use { insecureServer =>
+        for {
+          secureResp <- secureServer.get("/ui/")
+          insecureResp <- insecureServer.get("/ui/")
+        } yield {
+          assertEquals(secureResp.header("Strict-Transport-Security"), Some("max-age=300"))
+          assertEquals(insecureResp.header("Strict-Transport-Security"), None)
+        }
       }
     }
   }
@@ -521,10 +541,19 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
       cacheControl(SessionMiddleware.withCachePolicy(response(public, cookie), api = false)),
       List("no-store")
     )
-    // Off the API, with no credential, nothing is touched: the static routes own their policy.
+    // Off the API, with no credential, the static route's Cache-Control and ETag are preserved while
+    // baseline browser security headers are applied without duplicating any existing header (SEC-08).
     val static = response(Header("Cache-Control", "no-cache"), Header("ETag", "\"abc\""))
-    assertEquals(SessionMiddleware.withCachePolicy(static, api = false), static)
-    // `nosniff` rides along on the API only, and is never duplicated.
+    val staticOut = SessionMiddleware.withCachePolicy(static, api = false)
+    assertEquals(cacheControl(staticOut), List("no-cache"))
+    assertEquals(staticOut.headers.filter(_.is("ETag")).map(_.value).toList, List("\"abc\""))
+    assertEquals(
+      staticOut.headers.filter(_.is("X-Content-Type-Options")).map(_.value).toList,
+      List("nosniff")
+    )
+    assertEquals(staticOut.headers.filter(_.is("X-Frame-Options")).map(_.value).toList, List("DENY"))
+    assertEquals(staticOut.headers.filter(_.is("Referrer-Policy")).map(_.value).toList, List("no-referrer"))
+    // Security headers are never duplicated when already present.
     val sniffed =
       SessionMiddleware.withCachePolicy(response(Header("X-Content-Type-Options", "nosniff")), api = true)
     assertEquals(sniffed.headers.count(_.is("X-Content-Type-Options")), 1)

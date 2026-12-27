@@ -724,12 +724,38 @@ object SessionMiddleware {
   private[auth] val NoStore: String = "no-store"
   private val ContentTypeOptions: String = "X-Content-Type-Options"
   private val NoSniff: String = "nosniff"
+  private val ReferrerPolicy: String = "Referrer-Policy"
+  private val FrameOptions: String = "X-Frame-Options"
+  private val PermissionsPolicy: String = "Permissions-Policy"
+  private val CrossOriginOpenerPolicy: String = "Cross-Origin-Opener-Policy"
+  private val ContentSecurityPolicy: String = "Content-Security-Policy"
+  private val StrictTransportSecurity: String = "Strict-Transport-Security"
   private val CookiePrefix: String = s"$CookieName="
   private val NoStoreHeader: Header = Header(CacheControl, NoStore)
   private val NoSniffHeader: Header = Header(ContentTypeOptions, NoSniff)
+  private val ReferrerPolicyHeader: Header = Header(ReferrerPolicy, "no-referrer")
+  private val FrameOptionsHeader: Header = Header(FrameOptions, "DENY")
+  private val PermissionsPolicyHeader: Header =
+    Header(PermissionsPolicy, "camera=(), microphone=(), geolocation=()")
+  private val CoopHeader: Header = Header(CrossOriginOpenerPolicy, "same-origin")
 
-  /** Applies minted session cookie stamping, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`
-    * in a single header inspection pass and at most one header sequence allocation.
+  /** Matches `deployment/frontend/entrypoint.sh` so standalone gateway / all-in-one deployments enforce the
+    * same strict same-origin browser CSP (SEC-08).
+    */
+  private[auth] val BrowserCspHeader: Header = Header(
+    ContentSecurityPolicy,
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+      "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  )
+
+  /** Conservative initial HSTS rollout (`max-age=300`, no `includeSubDomains`/`preload`) emitted only when
+    * secure cookies are active (i.e. not `devInsecureCookies`) per RFC 6797 and security-best-practices.
+    */
+  private[auth] val HstsHeader: Header = Header(StrictTransportSecurity, "max-age=300")
+
+  /** Applies minted session cookie stamping, `Cache-Control: no-store`, and baseline browser security headers
+    * (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Permissions-Policy`, `COOP`, `CSP`,
+    * and opt-in `HSTS` when `secure` is true) in a single header inspection pass (SEC-08).
     *
     * Sign-in routes declare their rotated cookie as an endpoint output, so when the response already carries
     * a `kui_session` cookie this step stands aside rather than emitting a duplicate `Set-Cookie`.
@@ -744,6 +770,12 @@ object SessionMiddleware {
     var hasSessionCookie = false
     var hasCacheControl = false
     var hasContentTypeOptions = false
+    var hasReferrerPolicy = false
+    var hasFrameOptions = false
+    var hasPermissionsPolicy = false
+    var hasCoop = false
+    var hasCsp = false
+    var hasHsts = false
 
     val iter = response.headers.iterator
     while iter.hasNext do {
@@ -751,15 +783,29 @@ object SessionMiddleware {
       if !hasSessionCookie && isSessionCookieHeader(header) then hasSessionCookie = true
       if !hasCacheControl && header.is(CacheControl) then hasCacheControl = true
       if !hasContentTypeOptions && header.is(ContentTypeOptions) then hasContentTypeOptions = true
+      if !hasReferrerPolicy && header.is(ReferrerPolicy) then hasReferrerPolicy = true
+      if !hasFrameOptions && header.is(FrameOptions) then hasFrameOptions = true
+      if !hasPermissionsPolicy && header.is(PermissionsPolicy) then hasPermissionsPolicy = true
+      if !hasCoop && header.is(CrossOriginOpenerPolicy) then hasCoop = true
+      if !hasCsp && header.is(ContentSecurityPolicy) then hasCsp = true
+      if !hasHsts && header.is(StrictTransportSecurity) then hasHsts = true
     }
 
     val needsCookie = mintedSession.isDefined && !hasSessionCookie
     val carriesSessionCookie = hasSessionCookie || needsCookie
     val replaceCacheControl = carriesSessionCookie && hasCacheControl
     val addCacheControl = !hasCacheControl && (carriesSessionCookie || api)
-    val addNoSniff = api && !hasContentTypeOptions
+    val addNoSniff = !hasContentTypeOptions
+    val addReferrer = !hasReferrerPolicy
+    val addFrame = !hasFrameOptions
+    val addPermissions = !hasPermissionsPolicy
+    val addCoop = !hasCoop
+    val addCsp = !hasCsp
+    val addHsts = secure && !hasHsts
 
-    if !needsCookie && !replaceCacheControl && !addCacheControl && !addNoSniff then response
+    if !needsCookie && !replaceCacheControl && !addCacheControl && !addNoSniff && !addReferrer &&
+      !addFrame && !addPermissions && !addCoop && !addCsp && !addHsts
+    then response
     else {
       val builder = Vector.newBuilder[Header]
       if replaceCacheControl then {
@@ -776,6 +822,12 @@ object SessionMiddleware {
         )
       if replaceCacheControl || addCacheControl then builder += NoStoreHeader
       if addNoSniff then builder += NoSniffHeader
+      if addReferrer then builder += ReferrerPolicyHeader
+      if addFrame then builder += FrameOptionsHeader
+      if addPermissions then builder += PermissionsPolicyHeader
+      if addCoop then builder += CoopHeader
+      if addCsp then builder += BrowserCspHeader
+      if addHsts then builder += HstsHeader
 
       response.copy(headers = builder.result())
     }
