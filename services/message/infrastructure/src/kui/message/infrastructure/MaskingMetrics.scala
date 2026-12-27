@@ -8,7 +8,7 @@ import org.typelevel.otel4s.metrics.{Counter, Meter}
 
 import kui.kernel.serde.Target
 import kui.kernel.{ClusterId, TopicName}
-import kui.observability.MetricNames
+import kui.observability.{BoundedMetricLabels, MetricNames}
 
 /** What the masking wiring reports: `kui.masking.applied` (DM-001, ADR-023).
   *
@@ -54,16 +54,19 @@ object MaskingMetrics {
   private[infrastructure] def fromCounter[F[_]: Async](
       applications: Counter[F, Long]
   ): MaskingMetrics[F] =
-    new Otel[F](applications)
+    new Otel[F](applications, BoundedMetricLabels.forTopics())
 
-  final private class Otel[F[_]: Async](applications: Counter[F, Long]) extends MaskingMetrics[F] {
+  final private class Otel[F[_]: Async](
+      applications: Counter[F, Long],
+      topicLabels: BoundedMetricLabels
+  ) extends MaskingMetrics[F] {
 
     def applied(cluster: ClusterId, topic: TopicName, target: Target): F[Unit] =
       Async[F]
         .defer(
           applications.inc(
             Attribute(MetricNames.Attr.Cluster, cluster.value),
-            Attribute(MetricNames.Attr.Topic, topic.value),
+            Attribute(MetricNames.Attr.Topic, topicLabels.bound(topic.value)),
             Attribute(MetricNames.Attr.Target, target.label)
           )
         )

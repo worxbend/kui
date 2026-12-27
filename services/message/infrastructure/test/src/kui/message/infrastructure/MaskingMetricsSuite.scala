@@ -14,7 +14,7 @@ import kui.kernel.cluster.{AdminTuning, BootstrapServers, ClientProperties, Clus
 import kui.kernel.serde.{PayloadKind, SerdeName, Target}
 import kui.kernel.{ClusterId, Offset, PartitionId, TopicName}
 import kui.message.domain.{Decoded, DecodedRecord, TimestampType}
-import kui.observability.MetricNames
+import kui.observability.{BoundedMetricLabels, MetricNames}
 import kui.security.masking.{MaskingKind, MaskingRule}
 import kui.testkit.KuiIOSuite
 
@@ -244,6 +244,25 @@ final class MaskingMetricsSuite extends KuiIOSuite {
       val masked = mask(sampleRecord)
       assertEquals(masked.key.text, "***")
       assertEquals(masked.value.text, "***")
+    }
+  }
+
+  test("distinct topic labels are capped to prevent unbounded metric cardinality DoS (SEC-04)") {
+    val totalTopics = BoundedMetricLabels.DefaultMaxTopics + 120
+    recorded { metrics =>
+      (0 until totalTopics).toList.foldLeft(IO.unit) { (acc, idx) =>
+        acc *> metrics.applied(prod, TopicName.unsafe(s"random-topic-$idx"), Target.Value)
+      }
+    }.map { points =>
+      val topics = points.flatMap(_._1.get(MetricNames.Attr.Topic)).toSet
+      assertEquals(topics.size, BoundedMetricLabels.DefaultMaxTopics + 1)
+      assert(topics.contains(BoundedMetricLabels.OverflowLabel))
+      val overflowCount = points.collectFirst {
+        case (attrs, count)
+            if attrs.get(MetricNames.Attr.Topic).contains(BoundedMetricLabels.OverflowLabel) =>
+          count
+      }
+      assertEquals(overflowCount, Some(120L))
     }
   }
 }

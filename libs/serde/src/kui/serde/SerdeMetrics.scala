@@ -7,7 +7,7 @@ import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.metrics.{Counter, Meter}
 
 import kui.kernel.TopicName
-import kui.observability.MetricNames
+import kui.observability.{BoundedMetricLabels, MetricNames}
 
 /** What the serde layer reports about itself.
   *
@@ -75,12 +75,13 @@ object SerdeMetrics {
         .counter[Long](MetricNames.SerdeSerializeFailures)
         .withDescription("Produce payloads that could not be turned into bytes")
         .create
-    } yield new Otel[F](failures, detected, serializeFailures)
+    } yield new Otel[F](failures, detected, serializeFailures, BoundedMetricLabels.forTopics())
 
   final private class Otel[F[_]: Async](
       failures: Counter[F, Long],
       detected: Counter[F, Long],
-      serializeFailures: Counter[F, Long]
+      serializeFailures: Counter[F, Long],
+      topicLabels: BoundedMetricLabels
   ) extends SerdeMetrics[F] {
 
     def deserializeFailed(serde: SerdeName, target: Target, topic: TopicName): F[Unit] =
@@ -88,7 +89,7 @@ object SerdeMetrics {
         failures.inc(
           Attribute(MetricNames.Attr.Serde, serde.value),
           Attribute(MetricNames.Attr.Target, target.label),
-          Attribute(MetricNames.Attr.Topic, topic.value)
+          Attribute(MetricNames.Attr.Topic, topicLabels.bound(topic.value))
         )
       )
 
@@ -99,7 +100,7 @@ object SerdeMetrics {
       bestEffort(
         serializeFailures.inc(
           Attribute(MetricNames.Attr.Serde, serde.value),
-          Attribute(MetricNames.Attr.Topic, topic.value),
+          Attribute(MetricNames.Attr.Topic, topicLabels.bound(topic.value)),
           Attribute(MetricNames.Attr.Reason, reason.label)
         )
       )

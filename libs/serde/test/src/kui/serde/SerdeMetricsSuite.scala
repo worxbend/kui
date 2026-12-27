@@ -9,7 +9,7 @@ import org.typelevel.otel4s.metrics.KuiTestFailingCounterMeter
 import org.typelevel.otel4s.oteljava.testkit.OtelJavaTestkit
 
 import kui.kernel.TopicName
-import kui.observability.MetricNames
+import kui.observability.{BoundedMetricLabels, MetricNames}
 import kui.testkit.KuiIOSuite
 
 /** Behavioral coverage of [[SerdeMetrics.otel4s]] and [[SerdeMetrics.noop]]. */
@@ -132,5 +132,24 @@ final class SerdeMetricsSuite extends KuiIOSuite {
       _ <- thrown.autodetected(SerdeName.String)
       _ <- thrown.serializeFailed(SerdeName.Json, topicOrders, SerializeFailureReason.Registry)
     } yield ()
+  }
+
+  test("otel4s bounds distinct topic labels on serde failure counters to prevent cardinality DoS (SEC-04)") {
+    val totalTopics = BoundedMetricLabels.DefaultMaxTopics + 50
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      for {
+        meter <- testkit.meterProvider.get("kui.serde")
+        metrics <- SerdeMetrics.otel4s[IO](meter)
+        _ <- (0 until totalTopics).toList.foldLeft(IO.unit) { (acc, idx) =>
+          acc *> metrics.deserializeFailed(SerdeName.Json, Target.Value, TopicName.unsafe(s"t-$idx"))
+        }
+        collected <- testkit.collectMetrics
+      } yield {
+        val points = longSumPoints(collected, MetricNames.SerdeDeserializeFailures)
+        val distinctTopics = points.map(_.getAttributes.get(TopicKey)).toSet
+        assertEquals(distinctTopics.size, BoundedMetricLabels.DefaultMaxTopics + 1)
+        assert(distinctTopics.contains(BoundedMetricLabels.OverflowLabel))
+      }
+    }
   }
 }
