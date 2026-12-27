@@ -39,8 +39,17 @@ object Deserializers {
     bytes match {
       case None => Sync[F].pure(Right(NullPayload))
       case Some(payload) =>
+        // Security (SEC-01): explicitly catch StackOverflowError alongside NonFatal errors because
+        // Cats Effect's `handleError` excludes JVM VirtualMachineError, allowing a single malformed
+        // deeply-nested record to fatally crash the IORuntime fiber pool.
         Sync[F]
-          .defer(d.deserialize(headers, payload))
+          .defer {
+            try d.deserialize(headers, payload)
+            catch {
+              case e: StackOverflowError =>
+                Sync[F].pure(Left(DeserializeFailure(d.serde, exceptionName(e))))
+            }
+          }
           .handleError(t => Left(DeserializeFailure(d.serde, exceptionName(t))))
     }
 

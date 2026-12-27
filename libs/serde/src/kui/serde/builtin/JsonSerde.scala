@@ -3,9 +3,10 @@ package kui.serde.builtin
 import java.nio.charset.StandardCharsets
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 
 import cats.Applicative
-import io.circe.parser
+import io.circe.{parser, Json, JsonNumber, JsonObject}
 
 import kui.serde.*
 
@@ -37,6 +38,18 @@ object JsonSerde {
   private val OpenBraceByte: Byte = '{'.toByte
   private val OpenBracketByte: Byte = '['.toByte
 
+  /** Security bound (SEC-01): rejects excessively large JSON payloads before parsing. Matches Confluent
+    * Avro/Protobuf decoded JSON ceilings (16 MiB).
+    */
+  val MaxJsonBytes: Int = 16 * 1024 * 1024
+
+  /** Security bound (SEC-01): rejects deeply nested JSON containers before Circe/Jawn parsing or printing can
+    * exhaust the JVM stack with `StackOverflowError`. Matches `CelEnvironment.MaxJsonDepth`.
+    */
+  val MaxJsonDepth: Int = 500
+
+  private val HexDigits: String = "0123456789abcdef"
+
   /** Fast O(leading whitespace) pre-check used by `claims`: every valid JSON object or array starts with `{`
     * or `[` after optional RFC 8259 whitespace. `SerdeAutodetect` follows up with an authoritative `decode`,
     * so malformed payloads like `{broken` are still rejected without parsing every valid document twice.
@@ -55,26 +68,202 @@ object JsonSerde {
     loop(0)
   }
 
-  /** Whether these bytes parse as a JSON object or array. */
-  private def parseDocument(bytes: Array[Byte]): Either[String, io.circe.Json] =
-    Payloads.asUtf8(bytes) match {
-      case None => Left("the payload is not valid UTF-8, so it cannot be JSON")
-      case Some(text) => parseDocumentText(text)
+  /** Pure, zero-allocation pre-parse scan that checks whether JSON container nesting exceeds `maxDepth`.
+    * Brackets inside string literals are ignored so string data never triggers false rejections.
+    */
+  private def exceedsMaxDepth(text: String, maxDepth: Int): Boolean = {
+    val len = text.length
+
+    @tailrec
+    def scan(index: Int, depth: Int, inString: Boolean, escaped: Boolean): Boolean =
+      if index >= len then false
+      else {
+        val c = text.charAt(index)
+        if inString then
+          if escaped then scan(index + 1, depth, inString = true, escaped = false)
+          else if c == '\\' then scan(index + 1, depth, inString = true, escaped = true)
+          else if c == '"' then scan(index + 1, depth, inString = false, escaped = false)
+          else scan(index + 1, depth, inString = true, escaped = false)
+        else if c == '"' then scan(index + 1, depth, inString = true, escaped = false)
+        else if c == '{' || c == '[' then {
+          val next = depth + 1
+          if next > maxDepth then true
+          else scan(index + 1, next, inString = false, escaped = false)
+        } else if c == '}' || c == ']' then
+          scan(index + 1, math.max(0, depth - 1), inString = false, escaped = false)
+        else scan(index + 1, depth, inString = false, escaped = false)
+      }
+
+    scan(0, 0, inString = false, escaped = false)
+  }
+
+  /** Whether these bytes parse as a JSON object or array within safety size and depth bounds. */
+  private def parseDocument(bytes: Array[Byte]): Either[String, Json] =
+    if bytes.length > MaxJsonBytes then
+      Left(s"the JSON payload exceeds the maximum supported size of $MaxJsonBytes bytes")
+    else
+      Payloads.asUtf8(bytes) match {
+        case None => Left("the payload is not valid UTF-8, so it cannot be JSON")
+        case Some(text) => parseDocumentText(text)
+      }
+
+  private def parseDocumentText(text: String): Either[String, Json] =
+    if text.length > MaxJsonBytes then
+      Left(s"the JSON payload exceeds the maximum supported size of $MaxJsonBytes characters")
+    else if exceedsMaxDepth(text, MaxJsonDepth) then
+      Left(s"the JSON payload exceeds the maximum supported nesting depth of $MaxJsonDepth levels")
+    else
+      try
+        parser.parse(text) match {
+          case Left(failure) => Left(explain(text, failure))
+          case Right(json) =>
+            if json.isObject || json.isArray then Right(json)
+            else
+              Left(
+                "this is valid JSON but not a JSON document: it is a single value, and this serde accepts " +
+                  "only an object (starting with `{`) or an array (starting with `[`). To send a bare " +
+                  "number or a bare piece of text, choose a different serde - String, or one of the number " +
+                  "formats"
+              )
+        }
+      catch {
+        case _: StackOverflowError =>
+          Left(s"the JSON payload exceeds the maximum supported nesting depth of $MaxJsonDepth levels")
+      }
+
+  private enum RenderStep {
+    case Emit(json: Json)
+    case ArrayNext(iter: Iterator[Json])
+    case ObjectNext(iter: Iterator[(String, Json)])
+    case CloseArray
+    case CloseObject
+  }
+
+  /** Stack-safe compact JSON serializer matching Circe's `Json.noSpaces` without JVM call-stack recursion.
+    * Circe 0.14's `Printer.noSpaces` recurses per nesting level and can throw `StackOverflowError`.
+    */
+  private def renderNoSpaces(root: Json): String = {
+    val sb = new java.lang.StringBuilder(64)
+    val stack = new mutable.ArrayDeque[RenderStep](8)
+
+    val folder: Json.Folder[Unit] = new Json.Folder[Unit] {
+      def onNull: Unit = { val _ = sb.append("null") }
+      def onBoolean(value: Boolean): Unit = { val _ = sb.append(if value then "true" else "false") }
+      def onNumber(value: JsonNumber): Unit = { val _ = sb.append(value.toString) }
+      def onString(value: String): Unit = appendJsonString(sb, value)
+
+      def onArray(values: Vector[Json]): Unit =
+        if values.isEmpty then { val _ = sb.append("[]") }
+        else {
+          val _ = sb.append('[')
+          val iter = values.iterator
+          val first = iter.next()
+          val _ = stack.append(if iter.hasNext then RenderStep.ArrayNext(iter) else RenderStep.CloseArray)
+          if first.isArray || first.isObject then { val _ = stack.append(RenderStep.Emit(first)) }
+          else first.foldWith(this)
+        }
+
+      def onObject(obj: JsonObject): Unit = {
+        val entries = obj.toIterable.iterator
+        if !entries.hasNext then { val _ = sb.append("{}") }
+        else {
+          val first = entries.next()
+          val _ = sb.append('{')
+          appendJsonString(sb, first._1)
+          val _ = sb.append(':')
+          val _ =
+            stack.append(if entries.hasNext then RenderStep.ObjectNext(entries) else RenderStep.CloseObject)
+          if first._2.isArray || first._2.isObject then { val _ = stack.append(RenderStep.Emit(first._2)) }
+          else first._2.foldWith(this)
+        }
+      }
     }
 
-  private def parseDocumentText(text: String): Either[String, io.circe.Json] =
-    parser.parse(text) match {
-      case Left(failure) => Left(explain(text, failure))
-      case Right(json) =>
-        if json.isObject || json.isArray then Right(json)
-        else
-          Left(
-            "this is valid JSON but not a JSON document: it is a single value, and this serde accepts " +
-              "only an object (starting with `{`) or an array (starting with `[`). To send a bare " +
-              "number or a bare piece of text, choose a different serde - String, or one of the number " +
-              "formats"
-          )
-    }
+    @tailrec
+    def loop(): Unit =
+      if stack.isEmpty then ()
+      else {
+        stack.last match {
+          case RenderStep.Emit(json) =>
+            val _ = stack.removeLast()
+            json.foldWith(folder)
+          case RenderStep.ArrayNext(iter) =>
+            if iter.hasNext then {
+              val _ = sb.append(',')
+              iter.next().foldWith(folder)
+            } else {
+              val _ = stack.removeLast()
+              val _ = sb.append(']')
+            }
+          case RenderStep.ObjectNext(iter) =>
+            if iter.hasNext then {
+              val entry = iter.next()
+              val _ = sb.append(',')
+              appendJsonString(sb, entry._1)
+              val _ = sb.append(':')
+              entry._2.foldWith(folder)
+            } else {
+              val _ = stack.removeLast()
+              val _ = sb.append('}')
+            }
+          case RenderStep.CloseArray =>
+            val _ = stack.removeLast()
+            val _ = sb.append(']')
+          case RenderStep.CloseObject =>
+            val _ = stack.removeLast()
+            val _ = sb.append('}')
+        }
+        loop()
+      }
+
+    root.foldWith(folder)
+    loop()
+    sb.toString
+  }
+
+  private def appendJsonString(sb: java.lang.StringBuilder, value: String): Unit = {
+    val _ = sb.append('"')
+    val len = value.length
+
+    @tailrec
+    def loop(index: Int, chunkStart: Int): Unit =
+      if index >= len then {
+        if chunkStart < len then { val _ = sb.append(value, chunkStart, len) }
+        val _ = sb.append('"')
+      } else {
+        val ch = value.charAt(index)
+        val escaped: Char = ch match {
+          case '"' => '"'
+          case '\\' => '\\'
+          case '\b' => 'b'
+          case '\f' => 'f'
+          case '\n' => 'n'
+          case '\r' => 'r'
+          case '\t' => 't'
+          case c if Character.isISOControl(c) => '\u0001'
+          case _ => '\u0000'
+        }
+        if escaped == '\u0000' then loop(index + 1, chunkStart)
+        else {
+          if chunkStart < index then { val _ = sb.append(value, chunkStart, index) }
+          val _ = sb.append('\\')
+          if escaped == '\u0001' then {
+            val code = ch.toInt
+            val _ = sb
+              .append('u')
+              .append(HexDigits.charAt((code >>> 12) & 0xf))
+              .append(HexDigits.charAt((code >>> 8) & 0xf))
+              .append(HexDigits.charAt((code >>> 4) & 0xf))
+              .append(HexDigits.charAt(code & 0xf))
+          } else {
+            val _ = sb.append(escaped)
+          }
+          loop(index + 1, index + 1)
+        }
+      }
+
+    loop(0, 0)
+  }
 
   /** What to tell a person when their text is not JSON.
     *
@@ -140,7 +329,7 @@ object JsonSerde {
     def decode(headers: List[RawHeader], bytes: Array[Byte]): Either[DeserializeFailure, DeserializeResult] =
       parseDocument(bytes) match {
         case Left(reason) => failure(reason)
-        case Right(json) => Right(DeserializeResult.json(json.noSpaces))
+        case Right(json) => Right(DeserializeResult.json(renderNoSpaces(json)))
       }
 
     def encode(input: String, headers: List[RawHeader]): Either[SerializeFailure, Array[Byte]] =
@@ -149,7 +338,7 @@ object JsonSerde {
       // their own message rendered through the fallback a second after sending it.
       parseDocumentText(input) match {
         case Left(reason) => encodeFailure(reason)
-        case Right(json) => Right(json.noSpaces.getBytes(StandardCharsets.UTF_8))
+        case Right(json) => Right(renderNoSpaces(json).getBytes(StandardCharsets.UTF_8))
       }
 
     def claims(sample: Array[Byte]): Boolean = looksLikeJsonDocument(sample)

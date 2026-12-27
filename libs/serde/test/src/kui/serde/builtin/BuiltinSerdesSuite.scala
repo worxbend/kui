@@ -244,6 +244,33 @@ final class BuiltinSerdesSuite extends KuiSuite {
     assert(nelControl.contains("choose the String serde instead"), nelControl)
   }
 
+  test("deeply nested JSON fails safely on decode and encode instead of crashing with StackOverflowError") {
+    val deepArray = "[" * 20000 + "]" * 20000
+    val deepObject = "{\"a\":" * 20000 + "1" + "}" * 20000
+
+    val decodedArray = decode(JsonSerde[IO], deepArray.getBytes(StandardCharsets.UTF_8))
+    assert(decodedArray.left.exists(_.cause.contains("nesting depth")), s"got $decodedArray")
+
+    val encodedArray = encode(JsonSerde[IO], deepArray)
+    assert(encodedArray.left.exists(_.cause.contains("nesting depth")), s"got $encodedArray")
+
+    val decodedObject = decode(JsonSerde[IO], deepObject.getBytes(StandardCharsets.UTF_8))
+    assert(decodedObject.left.exists(_.cause.contains("nesting depth")), s"got $decodedObject")
+
+    val encodedObject = encode(JsonSerde[IO], deepObject)
+    assert(encodedObject.left.exists(_.cause.contains("nesting depth")), s"got $encodedObject")
+  }
+
+  test("brackets inside JSON string literals do not trigger the nesting depth guard") {
+    val manyBracketsInString = """{"note":"""" + ("[" * 2000) + """"}"""
+    assertEquals(roundTrip(JsonSerde[IO], manyBracketsInString), Right(manyBracketsInString))
+  }
+
+  test("JSON nested within the safety depth limit still round-trips compactly") {
+    val nested = "[" * 100 + "{\"k\":\"v\"}" + "]" * 100
+    assertEquals(roundTrip(JsonSerde[IO], nested), Right(nested))
+  }
+
   // ---------------------------------------------------------------- UUID
 
   test("sixteen bytes with no RFC 4122 version and variant are refused") {

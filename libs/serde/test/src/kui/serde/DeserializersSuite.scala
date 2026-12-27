@@ -53,6 +53,14 @@ final class DeserializersSuite extends KuiSuite {
     assert(result.isLeft, result.toString)
   }
 
+  test(
+    "a StackOverflowError from a misbehaving deserializer is converted into a failure rather than crashing"
+  ) {
+    val overflows = deserializer((_, _) => throw new StackOverflowError("deep recursion"))
+    val result = Deserializers.attempt(overflows, Nil, Some(Array[Byte](1))).unsafeRunSync()
+    assertEquals(result, Left(DeserializeFailure(name, "StackOverflowError")))
+  }
+
   test("an exception with no message is described by its class rather than by an empty string") {
     val silent = deserializer((_, _) => IO.raiseError(new NoSuchElementException()))
     assertEquals(
