@@ -682,13 +682,16 @@ final class PlanTokenPropertiesSuite extends KuiSuite {
       val plan1 = buildPlan(group, topic, spec, shuffle(offsets.toList, seed1))
       val plan2 = buildPlan(group, topic, spec, shuffle(offsets.toList, seed2))
 
-      val token1 = primaryTokens.mint(cluster, plan1, expiresAt).unsafeRunSync()
-      val token2 = primaryTokens.mint(cluster, plan2, expiresAt).unsafeRunSync()
+      val fresh1 = PlanToken.make[SyncIO](Secret("primary-property-key-for-plan-token".getBytes("UTF-8")))
+      val fresh2 = PlanToken.make[SyncIO](Secret("primary-property-key-for-plan-token".getBytes("UTF-8")))
+
+      val token1 = fresh1.mint(cluster, plan1, expiresAt).unsafeRunSync()
+      val token2 = fresh2.mint(cluster, plan2, expiresAt).unsafeRunSync()
       assertEquals(token1, token2, "identical plans in different partition orders must mint equal tokens")
 
-      val verifiedAtBoundary = primaryTokens.verify(cluster, group, token1, expiresAt).unsafeRunSync()
+      val verifiedAtBoundary = fresh1.verify(cluster, group, token1, expiresAt).unsafeRunSync()
       val verifiedBefore =
-        primaryTokens.verify(cluster, group, token1, expiresAt.minusMillis(1L)).unsafeRunSync()
+        fresh2.verify(cluster, group, token1, expiresAt.minusMillis(1L)).unsafeRunSync()
 
       val expectedOffsets = offsets.map((pid, off) => TopicPartition(topic, pid) -> off)
       val expectedPartitionOrder = offsets.keys.map(_.value).toList.sorted

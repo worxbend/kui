@@ -157,7 +157,10 @@ object PrincipalCodec {
     // tokens whose lifetime exceeds MaxTokenLifetimeSeconds.
     if expiresAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then true
     else if issuedAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then true
-    else if issuedAt.isAfter(now.plusSeconds(skewSeconds)) then true
+    else if now.getEpochSecond <= Instant.MAX.getEpochSecond - skewSeconds && issuedAt.isAfter(
+        now.plusSeconds(skewSeconds)
+      )
+    then true
     else if expiresAt.getEpochSecond - issuedAt.getEpochSecond > MaxTokenLifetimeSeconds then true
     else now.isAfter(expiresAt.plusSeconds(skewSeconds))
   }

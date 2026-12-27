@@ -83,20 +83,25 @@ final class PrincipalCodecSuite extends FunSuite {
   }
 
   test("checkClaims handles expiresAt near Instant.MAX without DateTimeException overflow") {
+    // Security (SEC-10): Instant.MAX and near-Instant.MAX expiries must fail closed as Expired without
+    // throwing DateTimeException on clock-skew arithmetic.
     val atMax = claims(expiresAt = Instant.MAX)
     assertEquals(
       PrincipalCodec.checkClaims(atMax, service, digest, Instant.MAX),
-      Right(atMax.principal)
+      Left(PrincipalError.Expired(atMax.expiresAt))
     )
 
     val nearMax = claims(expiresAt = Instant.MAX.minusSeconds(2))
     assertEquals(
       PrincipalCodec.checkClaims(nearMax, service, digest, Instant.MAX),
-      Right(nearMax.principal)
+      Left(PrincipalError.Expired(nearMax.expiresAt))
     )
 
     val token = codec.sign(atMax)
-    assertEquals(codec.verify(token, service, digest, Instant.MAX), Right(atMax.principal))
+    assertEquals(
+      codec.verify(token, service, digest, Instant.MAX),
+      Left(PrincipalError.Expired(Instant.ofEpochSecond(Instant.MAX.getEpochSecond)))
+    )
 
     val expiredBeforeMax = claims(expiresAt = Instant.MAX.minusSeconds(6))
     assertEquals(

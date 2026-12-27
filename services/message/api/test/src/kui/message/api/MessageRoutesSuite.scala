@@ -24,7 +24,7 @@ import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 import kui.contracts.message.DecodedPayloadDto
 import kui.contracts.sse.SseEventName
 import kui.contracts.{ErrorEnvelope, KuiEndpoint}
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.http.sse.{Sse, SseConfig}
 import kui.kernel.browse.{Direction, PollBudget, SeekMode}
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError, KuiError}
@@ -106,7 +106,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(60),
           audience = MessageApi.Id,
-          requestDigest = RequestDigests.of("GET", pathWithQuery, Array.emptyByteArray)
+          requestDigest = SecuredRoutes.requestDigest("GET", pathWithQuery)
         )
       )
     } yield signed.value
@@ -116,7 +116,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
       logger <- FakeStructuredLogger[IO]
       backend <- backendFor(unusedBrowse, logger)
       pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
-      principal <- principalFor(basePath)
+      principal <- principalFor(pathWithQuery)
       response <- basicRequest
         .get(uri"${s"http://message$pathWithQuery"}")
         .header(KuiEndpoint.PrincipalHeader, principal)
@@ -474,7 +474,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
         logger <- FakeStructuredLogger[IO]
         backend <- backendFor(useCase, logger)
         pathWithQuery = s"$basePath?$query"
-        principal <- principalFor(basePath)
+        principal <- principalFor(pathWithQuery)
         response <- basicRequest
           .get(uri"${s"http://message$pathWithQuery"}")
           .header(KuiEndpoint.PrincipalHeader, principal)
@@ -766,7 +766,7 @@ final class MessageRoutesSuite extends KuiIOSuite {
         }
         logger <- FakeStructuredLogger[IO]
         backend <- backendFor(useCase, logger)
-        principal <- principalFor(basePath)
+        principal <- principalFor(s"$basePath?cursor=tok")
         response <- basicRequest
           .get(uri"${s"http://message$basePath?cursor=tok"}")
           .header(KuiEndpoint.PrincipalHeader, principal)
@@ -844,8 +844,8 @@ final class MessageRoutesSuite extends KuiIOSuite {
       for {
         logger <- FakeStructuredLogger[IO]
         backend <- backendFor(burstBrowse(phaseEvents), logger, sse)
-        principal <- principalFor(basePath)
         pathWithQuery = if query.isEmpty then basePath else s"$basePath?$query"
+        principal <- principalFor(pathWithQuery)
         started <- IO.monotonic
         response <- basicRequest
           .get(uri"${s"http://message$pathWithQuery"}")

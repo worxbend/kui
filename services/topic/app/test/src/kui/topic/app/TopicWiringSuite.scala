@@ -44,7 +44,7 @@ import kui.kernel.{ClusterId, PageSize, PositiveInt, Secret, ServiceId, UserName
 import kui.observability.Telemetry
 import kui.security.audit.{AuditSink, MutationOutcome, MutationRecord}
 import kui.security.rbac.{ClusterFlags, RbacPolicy}
-import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind, RequestDigest}
+import kui.security.{Principal, PrincipalClaims, PrincipalCodec, PrincipalKind}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.api.{TopicApi, TopicListDefaults}
@@ -326,7 +326,7 @@ final class TopicWiringSuite extends KuiIOSuite {
             issuedAt = now,
             expiresAt = now.plusSeconds(60L),
             audience = TopicApi.Id,
-            requestDigest = RequestDigest.ofRequestLine(method, path)
+            requestDigest = kui.http.principal.SecuredRoutes.requestDigest(method, path)
           )
         )
         .map(_.value)
@@ -490,7 +490,7 @@ final class TopicWiringSuite extends KuiIOSuite {
               .get(uri"http://topic/capabilities")
               .response(asStringAlways)
               .send(backend)
-            oversizedToken <- signedHeader(codec, "GET", topicsPath)
+            oversizedToken <- signedHeader(codec, "GET", s"$topicsPath?pageSize=26")
             oversized <- basicRequest
               .get(Uri.unsafeParse(s"http://topic$topicsPath?pageSize=26"))
               .header(KuiEndpoint.PrincipalHeader, oversizedToken)
@@ -548,13 +548,13 @@ final class TopicWiringSuite extends KuiIOSuite {
           val backend = backendFor(server)
           val path = "/internal/v1/clusters/local/topics"
           for {
-            tooBigToken <- signedHeader(codec, "GET", path)
+            tooBigToken <- signedHeader(codec, "GET", s"$path?pageSize=51")
             tooBig <- basicRequest
               .get(Uri.unsafeParse(s"http://topic$path?pageSize=51"))
               .header(KuiEndpoint.PrincipalHeader, tooBigToken)
               .response(asStringAlways)
               .send(backend)
-            withinMaxToken <- signedHeader(codec, "GET", path)
+            withinMaxToken <- signedHeader(codec, "GET", s"$path?pageSize=50")
             withinMax <- basicRequest
               .get(Uri.unsafeParse(s"http://topic$path?pageSize=50"))
               .header(KuiEndpoint.PrincipalHeader, withinMaxToken)
@@ -614,7 +614,7 @@ final class TopicWiringSuite extends KuiIOSuite {
             val backend = backendFor(server)
             val path = "/internal/v1/clusters/local/topics"
             for {
-              token <- signedHeader(codec, "GET", path)
+              token <- signedHeader(codec, "GET", s"$path?pageSize=31")
               oversized <- basicRequest
                 .get(Uri.unsafeParse(s"http://topic$path?pageSize=31"))
                 .header(KuiEndpoint.PrincipalHeader, token)

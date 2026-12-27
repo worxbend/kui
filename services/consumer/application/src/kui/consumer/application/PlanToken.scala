@@ -158,8 +158,12 @@ object PlanToken {
   private def encodeUtf8(raw: String): String = encode(raw.getBytes(StandardCharsets.UTF_8))
 
   private def decode(raw: String): Option[Array[Byte]] =
-    try Some(UrlDecoder.decode(raw))
-    catch { case NonFatal(_) => None }
+    try {
+      val bytes = UrlDecoder.decode(raw)
+      // Security (SEC-11): reject non-canonical trailing Base64URL bits so callers cannot forge an alternate
+      // string representation of the same MAC to bypass single-use RedeemedTokenCache.
+      Option.when(encode(bytes) == raw)(bytes)
+    } catch { case NonFatal(_) => None }
 
   private def decodeUtf8(raw: String): Option[String] =
     decode(raw).map(new String(_, StandardCharsets.UTF_8))

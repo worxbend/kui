@@ -146,7 +146,8 @@ final class AlertsPermissionsSuite extends KuiIOSuite {
     } yield {
       assertEquals(forbidden(refused), Left("KUI-FORBIDDEN"))
       assertEquals(allowed, Right(()))
-      assertEquals(control, Right(()), "the replaced decorator allowed every resource access it was asked")
+      // Security (SEC-15): trait default now fails closed instead of failing open.
+      assertEquals(forbidden(control), Left("KUI-FORBIDDEN"))
     }
   }
 

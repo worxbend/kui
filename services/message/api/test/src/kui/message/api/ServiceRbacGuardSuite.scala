@@ -226,7 +226,7 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
       val at = path("payments.orders")
       val requestUri = uri"${s"http://message$at"}?filterId=not-a-kui-filter-id"
 
-      token(at, Set(reader))
+      token(s"$at?filterId=not-a-kui-filter-id", Set(reader))
         .flatMap(principal =>
           basicRequest
             .get(requestUri)

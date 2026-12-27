@@ -250,7 +250,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
                 .backend()
 
               def openOnce: IO[(Int, String)] =
-                signedFor("GET", streamPath).flatMap(principal =>
+                signedFor("GET", pathWithQuery).flatMap(principal =>
                   basicRequest
                     .get(Uri.unsafeParse(s"http://ksql$pathWithQuery"))
                     .header(KuiEndpoint.PrincipalHeader, principal.value)
@@ -581,7 +581,7 @@ final class KsqlWiringSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(60L),
           audience = KsqlApi.Id,
-          requestDigest = RequestDigest.ofRequestLine(method, path)
+          requestDigest = kui.http.principal.SecuredRoutes.requestDigest(method, path)
         )
       )
     )

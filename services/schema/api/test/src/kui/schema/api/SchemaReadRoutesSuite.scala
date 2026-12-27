@@ -17,7 +17,7 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, RoleName, SchemaId, Secret, Subject, UserName}
 import kui.observability.Telemetry
@@ -157,7 +157,6 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
       roles: Set[RoleName] = Set.empty
   ): IO[Response[String]] = {
     val uri = Uri.unsafeParse(s"http://schema$path")
-    val digestPath = uri.path.mkString("/", "/", "")
     IO.realTimeInstant
       .flatMap(now =>
         codec.sign(
@@ -169,7 +168,7 @@ final class SchemaReadRoutesSuite extends KuiIOSuite {
             issuedAt = now,
             expiresAt = now.plusSeconds(60.seconds.toSeconds),
             audience = SchemaApi.Id,
-            requestDigest = RequestDigest.ofRequestLine("GET", digestPath)
+            requestDigest = SecuredRoutes.requestDigest("GET", path)
           )
         )
       )
