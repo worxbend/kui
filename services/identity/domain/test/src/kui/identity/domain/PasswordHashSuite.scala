@@ -29,7 +29,7 @@ final class PasswordHashSuite extends KuiSuite {
   private val hashes: Gen[PasswordHash] =
     for {
       algorithm <- Gen.oneOf(PasswordAlgorithm.values.toList)
-      iterations <- Gen.chooseNum(1, Int.MaxValue)
+      iterations <- Gen.chooseNum(PasswordHash.MinIterations, Int.MaxValue)
       salt <- segment(1, 64)
       key <- segment(1, 64)
     } yield PasswordHash(algorithm, iterations, salt, key)
@@ -117,8 +117,14 @@ final class PasswordHashSuite extends KuiSuite {
     assert(problem.message.contains("pbkdf2-sha256"), problem.message)
   }
 
-  test("an iteration count that is not a positive number is refused") {
-    List("pbkdf2-sha256$0$c2FsdA$aGFzaA", "pbkdf2-sha256$many$c2FsdA$aGFzaA").foreach { bad =>
+  test("an iteration count below the minimum floor or non-numeric is refused (SEC-09)") {
+    List(
+      "pbkdf2-sha256$0$c2FsdA$aGFzaA",
+      "pbkdf2-sha256$1$c2FsdA$aGFzaA",
+      "pbkdf2-sha256$10000$c2FsdA$aGFzaA",
+      "pbkdf2-sha256$209999$c2FsdA$aGFzaA",
+      "pbkdf2-sha256$many$c2FsdA$aGFzaA"
+    ).foreach { bad =>
       assert(PasswordHash.parse(Secret(bad)).isLeft, bad)
     }
   }

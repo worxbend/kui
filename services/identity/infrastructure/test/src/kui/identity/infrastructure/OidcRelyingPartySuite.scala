@@ -89,15 +89,17 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       expiresAt: Instant = Instant.now().plusSeconds(300),
       subject: String = "ada@example.com",
       groups: Option[AnyRef] = Some(java.util.List.of("platform", "oncall")),
+      emailVerified: Option[AnyRef] = Some(java.lang.Boolean.TRUE),
       extraClaims: Map[String, AnyRef] = Map.empty
   ): String = {
-    val builder = new JWTClaimsSet.Builder()
+    val base = new JWTClaimsSet.Builder()
       .issuer(tokenIssuer)
       .audience(audiences.getOrElse(List(audience)).asJava)
       .subject(subject)
       .claim("email", subject)
       .claim("nonce", nonce)
       .expirationTime(Date.from(expiresAt))
+    val builder = emailVerified.fold(base)(base.claim("email_verified", _))
     // Applied last, so a case can replace `email` or `nonce` with a value of another shape.
     val withExtras = extraClaims.foldLeft(groups.fold(builder)(builder.claim("groups", _))) { (claims, entry) =>
       claims.claim(entry._1, entry._2)
@@ -727,9 +729,12 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
   /** Signs in with a token carrying `extras`, and keeps a raised error apart from a typed refusal. */
   private def signInWith(
       extras: Map[String, AnyRef],
-      configured: OidcConfig = config
+      configured: OidcConfig = config,
+      emailVerified: Option[AnyRef] = Some(java.lang.Boolean.TRUE)
   ): IO[Either[Throwable, Either[kui.kernel.error.KuiError, kui.identity.domain.Identity]]] =
-    party(provider(idToken(extraClaims = extras)), configured).use(_.complete("the-code", pending)).attempt
+    party(provider(idToken(emailVerified = emailVerified, extraClaims = extras)), configured)
+      .use(_.complete("the-code", pending))
+      .attempt
 
   /** Shapes a provider's mapper can emit where a string was expected. */
   private val nonStrings: List[AnyRef] = List(
@@ -818,21 +823,30 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
       })
   }
 
-  test("an email username the provider verified, or did not report on, signs in as before") {
-    val accepted: List[Option[AnyRef]] =
-      List(Some(java.lang.Boolean.TRUE), Some("true"), Some(" True "), None)
+  test(
+    "an email username with an absent email_verified claim is refused by default, allowed only with opt-in (SEC-12)"
+  ) {
+    val accepted: List[AnyRef] = List(java.lang.Boolean.TRUE, "true", " True ")
 
-    accepted
-      .traverse(flag =>
-        signInWith(flag.fold(Map.empty[String, AnyRef])(v => Map("email_verified" -> v))).map(flag -> _)
+    for {
+      verifiedOutcomes <- accepted.traverse(v => signInWith(Map("email_verified" -> v)).map(v -> _))
+      absentDefault <- signInWith(Map.empty[String, AnyRef], emailVerified = None)
+      absentOptIn <- signInWith(
+        Map.empty[String, AnyRef],
+        config.copy(allowUnverifiedEmailWhenAbsent = true),
+        emailVerified = None
       )
-      .map(_.foreach { (flag, outcome) =>
+    } yield {
+      verifiedOutcomes.foreach { (flag, outcome) =>
         assertEquals(
           outcome.map(_.map(_.name.value)),
           Right(Right("ada@example.com")),
           s"email_verified = $flag"
         )
-      })
+      }
+      assertEquals(absentDefault, Right(Left(OidcRelyingParty.UnverifiedEmail)))
+      assertEquals(absentOptIn.map(_.map(_.name.value)), Right(Right("ada@example.com")))
+    }
   }
 
   test("a username claim other than email ignores email_verified entirely") {
@@ -855,7 +869,13 @@ final class OidcRelyingPartySuite extends KuiIOSuite {
     def claims(flag: Option[AnyRef]): JWTClaimsSet =
       flag.fold(new JWTClaimsSet.Builder())(new JWTClaimsSet.Builder().claim("email_verified", _)).build()
 
-    assert(OidcRelyingParty.emailVerificationAllows(config, claims(None)))
+    assert(!OidcRelyingParty.emailVerificationAllows(config, claims(None)))
+    assert(
+      OidcRelyingParty.emailVerificationAllows(
+        config.copy(allowUnverifiedEmailWhenAbsent = true),
+        claims(None)
+      )
+    )
     assert(OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Boolean.TRUE))))
     assert(!OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Boolean.FALSE))))
     assert(!OidcRelyingParty.emailVerificationAllows(config, claims(Some(java.lang.Long.valueOf(1L)))))

@@ -105,7 +105,8 @@ final case class OidcConfig(
     scopes: List[String],
     usernameClaim: String,
     groupsClaim: Option[String],
-    label: String
+    label: String,
+    allowUnverifiedEmailWhenAbsent: Boolean = false
 )
 
 object OidcConfig {

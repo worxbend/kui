@@ -53,7 +53,8 @@ object AuthConfigSection {
       List("kui", "auth", "oidc", "scopes", "*"),
       List("kui", "auth", "oidc", "usernameClaim"),
       List("kui", "auth", "oidc", "groupsClaim"),
-      List("kui", "auth", "oidc", "label")
+      List("kui", "auth", "oidc", "label"),
+      List("kui", "auth", "oidc", "allowUnverifiedEmailWhenAbsent")
     )
 
   /** `kui.auth` with its secrets still unresolved. */
@@ -79,7 +80,8 @@ object AuthConfigSection {
       scopes: List[String],
       usernameClaim: String,
       groupsClaim: Option[String],
-      label: String
+      label: String,
+      allowUnverifiedEmailWhenAbsent: Boolean = false
   )
 
   /** Reads the section, reporting every problem in it. */
@@ -231,7 +233,8 @@ object AuthConfigSection {
       "scopes",
       "usernameClaim",
       "groupsClaim",
-      "label"
+      "label",
+      "allowUnverifiedEmailWhenAbsent"
     )
 
   /** The OIDC block, which is absent for most deployments and complete for the rest.
@@ -270,8 +273,9 @@ object AuthConfigSection {
             s"$OidcPrefix.redirectUri",
             "the address this deployment serves the callback on, registered with the provider"
           )
-          .andThen(validateRedirectUri(lookup, _))
-      ).mapN { (issuer, clientId, clientSecret, redirectUri) =>
+          .andThen(validateRedirectUri(lookup, _)),
+        ConfigReader.boolean(lookup, s"$OidcPrefix.allowUnverifiedEmailWhenAbsent", fallback = false)
+      ).mapN { (issuer, clientId, clientSecret, redirectUri, allowUnverifiedEmailWhenAbsent) =>
         val configuredScopes = ConfigReader.list(lookup, s"$OidcPrefix.scopes") match {
           case Nil => OidcConfig.DefaultScopes
           case listed => listed
@@ -290,7 +294,8 @@ object AuthConfigSection {
           usernameClaim =
             ConfigReader.withDefault(lookup, s"$OidcPrefix.usernameClaim", OidcConfig.DefaultUsernameClaim),
           groupsClaim = ConfigReader.optional(lookup, s"$OidcPrefix.groupsClaim"),
-          label = ConfigReader.withDefault(lookup, s"$OidcPrefix.label", "your identity provider")
+          label = ConfigReader.withDefault(lookup, s"$OidcPrefix.label", "your identity provider"),
+          allowUnverifiedEmailWhenAbsent = allowUnverifiedEmailWhenAbsent
         )
       }.map(_.some)
   }
@@ -387,7 +392,8 @@ object AuthConfigSection {
                 scopes = provider.scopes,
                 usernameClaim = provider.usernameClaim,
                 groupsClaim = provider.groupsClaim,
-                label = provider.label
+                label = provider.label,
+                allowUnverifiedEmailWhenAbsent = provider.allowUnverifiedEmailWhenAbsent
               ).validNel
             case Left(reason) =>
               ConfigProblem(

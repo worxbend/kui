@@ -56,6 +56,11 @@ object PasswordHash {
 
   private val Field: String = "passwordHash"
 
+  /** Security (SEC-09): minimum accepted PBKDF2-HMAC-SHA256 iteration floor so misconfigured or weakened
+    * hashes (such as `iterations=1`) are refused at startup rather than silently verified.
+    */
+  val MinIterations: Int = 210_000
+
   private val Decoder: Base64.Decoder = Base64.getUrlDecoder
 
   private def isValidBase64Url(segment: String): Boolean =
@@ -86,9 +91,13 @@ object PasswordHash {
               )
             )
           cost <- iterations.toIntOption
-            .filter(_ > 0)
+            .filter(_ >= MinIterations)
             .toRight(
-              ValidationError.Format(Field, "an iteration count above zero", "an invalid iteration count")
+              ValidationError.Format(
+                Field,
+                s"an iteration count of at least $MinIterations",
+                "an iteration count below the minimum floor"
+              )
             )
           _ <- Either.cond(
             salt.nonEmpty && hash.nonEmpty,

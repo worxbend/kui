@@ -169,20 +169,19 @@ private[infrastructure] object OidcTokenValidator {
   def usernameIsEmail(config: OidcConfig): Boolean =
     config.usernameClaim.trim.toLowerCase(Locale.ROOT) == OidcRelyingParty.EmailClaim
 
-  /** Whether `claims` may sign in as far as `email_verified` is concerned.
+  /** Whether `claims` may sign in as far as `email_verified` is concerned (SEC-12).
     *
     * Always, unless the username is the `email` claim. When it is, the token's own `email_verified` decides,
     * read from the raw value rather than with a typed getter (which throws for the wrong shape):
     *
-    *   - absent — accepted, as before this check existed. A provider that does not publish the claim cannot
-    *     be held to it, and refusing would lock out every deployment built on one;
+    *   - absent — refused by default (fail closed), permitted only when `allowUnverifiedEmailWhenAbsent` is
+    *     explicitly enabled by the operator;
     *   - JSON `true`, or the string `"true"` some providers emit in its place — accepted;
-    *   - anything else — `false`, `"false"`, a number, an array — refused. Only an affirmative answer is a
-    *     verification; a value this process cannot read as one is not.
+    *   - anything else — `false`, `"false"`, a number, an array — refused.
     */
   def emailVerificationAllows(config: OidcConfig, claims: JWTClaimsSet): Boolean =
     !usernameIsEmail(config) || (Option(claims.getClaim(OidcRelyingParty.EmailVerifiedClaim)) match {
-      case None => true
+      case None => config.allowUnverifiedEmailWhenAbsent
       case Some(flag: java.lang.Boolean) => flag.booleanValue
       case Some(flag: String) => flag.trim.equalsIgnoreCase("true")
       case Some(_) => false
