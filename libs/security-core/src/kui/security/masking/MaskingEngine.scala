@@ -98,9 +98,9 @@ object MaskingEngine {
       if scopeMatches(rule, topic, target) then apply(rule, document) else document
     )
 
-  /** The first matching rule's string form, for a payload that is not JSON. */
+  /** Masks a payload that is not JSON, failing closed when field-scoped rules cannot isolate fields. */
   def maskText(rules: List[MaskingRule], topic: TopicName, target: Target, text: String): String =
-    rules.find(scopeMatches(_, topic, target)).fold(text)(rule => maskString(rule.kind, text))
+    maskTextApplicable(rules.filter(scopeMatches(_, topic, target)), text)
 
   /** One decoded payload's text, masked, whichever of the two forms the serde said it is in.
     *
@@ -162,7 +162,13 @@ object MaskingEngine {
     applicable.foldLeft(json)((document, rule) => apply(rule, document))
 
   private def maskTextApplicable(applicable: List[MaskingRule], text: String): String =
-    applicable.headOption.fold(text)(rule => maskString(rule.kind, text))
+    // Security (SEC-18): if any applicable rule is field-scoped (`fields` or `fieldsNamePattern`),
+    // a caller who overrode the serde to String/Base64/Hex (`PayloadKind.Text`) cannot isolate fields
+    // and must fail closed with `KeepEnds.none` and `Remove` precedence (matching unparseable JSON),
+    // rather than revealing raw leading/trailing JSON characters via `keep.prefix`/`keep.suffix`.
+    if applicable.exists(rule => rule.fields.isDefined || rule.fieldsNamePattern.isDefined) then
+      maskUnparseableJson(applicable, text)
+    else applicable.headOption.fold(text)(rule => maskString(rule.kind, text))
 
   private def maskUnparseableJson(applicable: List[MaskingRule], text: String): String =
     if applicable.exists(_.kind == MaskingKind.Remove) then ""

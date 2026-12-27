@@ -2952,6 +2952,22 @@ describe("the export, and the sentence above the list", () => {
     expect(csv.split("\r\n")[1]?.split('","')).toHaveLength(9);
   });
 
+  test("neutralizes leading spreadsheet formula characters in exported CSV cells (SEC-24)", () => {
+    const csv = topicsCsv([
+      {
+        name: "-2+3+cmd|' /C calc'!A0",
+        internal: false,
+        partitions: 1,
+        replicationFactor: 1,
+        health: "in-sync",
+        cleanupPolicy: "=HYPERLINK(\"https://evil.example\")",
+      },
+    ]);
+    const row = csv.split("\r\n")[1] ?? "";
+    expect(row).toContain(`"'-2+3+cmd|' /C calc'!A0"`);
+    expect(row).toContain(`"'=HYPERLINK(""https://evil.example"")"`);
+  });
+
   test("the Export control hands the browser the rows it is showing", async () => {
     /*
      * The seam, rather than the formatter: the button is wired to the *page's* rows and to

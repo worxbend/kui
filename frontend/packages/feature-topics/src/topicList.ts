@@ -170,8 +170,15 @@ export function topicsVoice(
  * Windows expects.
  */
 export function topicsCsv(topics: readonly TopicRow[]): string {
-  const cell = (value: string | number | undefined): string =>
-    value === undefined ? '""' : `"${String(value).replaceAll('"', '""')}"`;
+  // Security (SEC-24): neutralize CSV/spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`)
+  // on string cells before RFC 4180 quoting so Kafka topic names (which may start with `-`) or
+  // config values cannot execute formulas when opened in Excel/Sheets/Calc.
+  const cell = (value: string | number | undefined): string => {
+    if (value === undefined) return '""';
+    const raw =
+      typeof value === "string" && /^[=+\-@\t\r]/.test(value) ? `'${value}` : String(value);
+    return `"${raw.replaceAll('"', '""')}"`;
+  };
 
   const header = [
     "topic",

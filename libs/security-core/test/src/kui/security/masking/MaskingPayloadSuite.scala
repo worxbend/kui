@@ -213,4 +213,17 @@ final class MaskingPayloadSuite extends FunSuite {
     assert(!maskedWithRemove.contains("999-88-7777"), "deep JSON must never leak removed ssn field")
     assert(maskedWithRemove == expectedParsedRemove || maskedWithRemove == "")
   }
+
+  test("field-scoped rules fail closed on PayloadKind.Text so serde override cannot leak raw ends (SEC-18)") {
+    val keepEndsRule = onField(MaskingKind.Mask("*", KeepEnds(8, 8)), "card")
+    val removeSecond = onField(MaskingKind.Remove, "ssn")
+    val rawJson = """{"ssn":"123-45-6789","card":"4111111111111234"}"""
+
+    val masked = mask(List(keepEndsRule), PayloadKind.Text, rawJson)
+    assertEquals(masked, "*" * rawJson.length)
+    assert(!masked.contains("123-45-6789"), masked)
+    assert(!masked.contains("1234"), masked)
+
+    assertEquals(mask(List(keepEndsRule, removeSecond), PayloadKind.Text, rawJson), "")
+  }
 }
