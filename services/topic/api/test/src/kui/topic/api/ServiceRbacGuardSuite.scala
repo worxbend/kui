@@ -16,7 +16,7 @@ import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.http.principal.SecuredRoutes
 import kui.kernel.{ClusterId, RoleName, TopicName, UserName}
 import kui.security.rbac.*
-import kui.security.{PrincipalClaims, PrincipalKind, RequestDigests}
+import kui.security.{PrincipalClaims, PrincipalKind}
 import kui.topic.application.Fresh
 import kui.topic.contract.dto.CreateTopicRequest
 import kui.topic.domain.{CreatedTopic, TopicDetail, TopicSnapshot, TopicSummary}
@@ -124,7 +124,7 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(60.seconds.toSeconds),
           audience = TopicApi.Id,
-          requestDigest = RequestDigests.of("POST", at.takeWhile(_ != '?'), bytes)
+          requestDigest = SecuredRoutes.requestDigest("POST", at, bytes)
         )
       )
       response <- basicRequest

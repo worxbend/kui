@@ -18,7 +18,7 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, RoleName, Secret, UserName}
 import kui.ksql.application.*
@@ -192,9 +192,9 @@ object KsqlTestServer {
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = KsqlApi.Id,
           requestDigest = body match {
-            case None => RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?'))
+            case None => SecuredRoutes.requestDigest(method, path)
             case Some(bytes) =>
-              RequestDigests.of(method, path.takeWhile(_ != '?'), bytes.getBytes("UTF-8"))
+              SecuredRoutes.requestDigest(method, path, bytes.getBytes("UTF-8"))
           }
         )
       )

@@ -19,7 +19,7 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, UserName}
 import kui.metrics.application.{ClusterSources, MetricsUseCases, SourceProfile}
@@ -251,7 +251,7 @@ final class MetricsRoutesSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = MetricsApi.Id,
-          requestDigest = RequestDigest.ofRequestLine("GET", path.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest("GET", path)
         )
       )
     )

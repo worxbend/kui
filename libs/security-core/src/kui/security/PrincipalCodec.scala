@@ -132,6 +132,12 @@ object PrincipalCodec {
     * and reporting the first failure rather than the most interesting one keeps the answer independent of the
     * caller.
     */
+  /** Security (SEC-10): maximum lifetime permitted between `iat` and `exp` on an internal principal token
+    * (gateway mints 30s tokens; 300s leaves headroom for tests and rolling configs while rejecting forged
+    * multi-hour/year tokens).
+    */
+  val MaxTokenLifetimeSeconds: Long = 300L
+
   def checkClaims(
       claims: PrincipalClaims,
       expected: ServiceId,
@@ -140,13 +146,19 @@ object PrincipalCodec {
   ): Either[PrincipalError, Principal] =
     if claims.audience.value != expected.value then
       Left(PrincipalError.WrongAudience(expected, claims.audience))
-    else if isExpired(claims.expiresAt, now) then Left(PrincipalError.Expired(claims.expiresAt))
+    else if isExpired(claims.issuedAt, claims.expiresAt, now) then
+      Left(PrincipalError.Expired(claims.expiresAt))
     else if claims.requestDigest != request then Left(PrincipalError.RequestMismatch)
     else Right(claims.principal)
 
-  private def isExpired(expiresAt: Instant, now: Instant): Boolean = {
+  private def isExpired(issuedAt: Instant, expiresAt: Instant, now: Instant): Boolean = {
     val skewSeconds = ClockSkew.toSeconds
-    if expiresAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then false
+    // Security (SEC-10): reject Instant.MAX/overflow expiries, future-issued tokens beyond skew, and
+    // tokens whose lifetime exceeds MaxTokenLifetimeSeconds.
+    if expiresAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then true
+    else if issuedAt.getEpochSecond > Instant.MAX.getEpochSecond - skewSeconds then true
+    else if issuedAt.isAfter(now.plusSeconds(skewSeconds)) then true
+    else if expiresAt.getEpochSecond - issuedAt.getEpochSecond > MaxTokenLifetimeSeconds then true
     else now.isAfter(expiresAt.plusSeconds(skewSeconds))
   }
 }

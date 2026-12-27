@@ -127,7 +127,8 @@ object ContractRouting {
       correlationId: CorrelationId,
       cluster: Option[ClusterId],
       requestSegments: List[String],
-      presentQueryKeys: Set[String]
+      presentQueryKeys: Set[String],
+      sessionRef: Option[kui.security.SessionRef]
   )
 
   final private case class RewriteState[A](
@@ -270,7 +271,8 @@ object ContractRouting {
               caller.principal,
               caller.correlationId,
               caller.cluster,
-              Some(caller.presentQueryKeys)
+              Some(caller.presentQueryKeys),
+              caller.sessionRef
             )
           )
       }
@@ -359,6 +361,16 @@ object ContractRouting {
       _.map(ctx => (ctx.principal, ctx.correlationId, ctx.cluster, ctx.requestSegments))
     )
 
+  private def sessionRefOf(request: ServerRequest): Option[kui.security.SessionRef] =
+    request.attribute(SessionMiddleware.Attribute).map { session =>
+      // Security (SEC-10): propagate a pseudonymous digest of the session ID for gateway-to-service
+      // audit correlation without ever exposing the raw session cookie secret downstream.
+      val digest = java.security.MessageDigest
+        .getInstance("SHA-256")
+        .digest(session.id.value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+      kui.security.SessionRef(java.util.HexFormat.of().formatHex(digest, 0, 8))
+    }
+
   private def callerContextOf[F[_]: Async](
       request: ServerRequest,
       scopeFor: List[String] => ClusterScope.Scope
@@ -390,7 +402,8 @@ object ContractRouting {
                 correlationId,
                 ClusterScope.clusterOf(scope),
                 segments,
-                request.uri.paramsMap.keySet
+                request.uri.paramsMap.keySet,
+                sessionRefOf(request)
               )
             )
           )

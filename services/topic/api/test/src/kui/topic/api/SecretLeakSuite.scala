@@ -13,7 +13,7 @@ import sttp.model.Method
 import kui.contracts.{HttpHeaders, KuiEndpoint}
 import kui.http.principal.SecuredRoutes
 import kui.kernel.{BrokerId, PartitionId, TopicName, UserName}
-import kui.security.{PrincipalClaims, PrincipalKind, RequestDigests}
+import kui.security.{PrincipalClaims, PrincipalKind}
 import kui.topic.application.{Fresh, TopicCapability}
 import kui.topic.contract.dto.{
   ConfirmRequest,
@@ -147,7 +147,7 @@ final class SecretLeakSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(60L),
           audience = TopicApi.Id,
-          requestDigest = RequestDigests.of(method.method, requestPath.takeWhile(_ != '?'), bodyBytes)
+          requestDigest = SecuredRoutes.requestDigest(method.method, requestPath, bodyBytes)
         )
       )
       response <- basicRequest

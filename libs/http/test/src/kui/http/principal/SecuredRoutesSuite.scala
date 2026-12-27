@@ -330,10 +330,10 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
   // apply: request-line digest, query-string handling, authn, RBAC 403, domain errors
   // -----------------------------------------------------------------------------------------------
 
-  test("theRequestLineDigestIgnoresTheQueryString") {
-    // Exercised through a real stub request to `/internal/v1/topics?limit=50` via `SecuredRoutes.apply`:
-    // a token bound to the path without the query string succeeds, while a token that includes the query
-    // string is refused as `request_mismatch`.
+  test("theRequestLineDigestBindsTheCanonicalQueryString") {
+    // Security (SEC-10): `SecuredRoutes.apply` binds the canonical query string into `RequestDigest` so a
+    // token minted for `/internal/v1/topics?limit=50` succeeds, while a path-only token or a token minted
+    // for a different query (`?limit=500`) is refused as `request_mismatch`.
     withTestkit { (testkit, counter, logger) =>
       val secured = new SecuredRoutes[IO](PrincipalCodec.inProcess[IO], Service, counter, logger)
       val backend = stubBackend(
@@ -344,25 +344,33 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
         )
       )
       for {
+        matchingToken <- token(SecuredRoutes.requestDigest("GET", "/internal/v1/topics?limit=50"))
         pathOnlyToken <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/topics"))
-        withQueryToken <- token(RequestDigest.ofRequestLine("GET", "/internal/v1/topics?limit=50"))
+        tamperedQueryToken <- token(SecuredRoutes.requestDigest("GET", "/internal/v1/topics?limit=500"))
         accepted <- basicRequest
+          .get(uri"http://message/internal/v1/topics?limit=50")
+          .header(KuiEndpoint.PrincipalHeader, matchingToken.value)
+          .response(asStringAlways)
+          .send(backend)
+        rejectedPathOnly <- basicRequest
           .get(uri"http://message/internal/v1/topics?limit=50")
           .header(KuiEndpoint.PrincipalHeader, pathOnlyToken.value)
           .response(asStringAlways)
           .send(backend)
-        rejected <- basicRequest
+        rejectedTampered <- basicRequest
           .get(uri"http://message/internal/v1/topics?limit=50")
-          .header(KuiEndpoint.PrincipalHeader, withQueryToken.value)
+          .header(KuiEndpoint.PrincipalHeader, tamperedQueryToken.value)
           .response(asStringAlways)
           .send(backend)
         rejections <- rejectionCounts(testkit)
       } yield {
         assertEquals(accepted.code.code, 200)
         assertEquals(accepted.body, "operator:50")
-        assertEquals(rejected.code.code, 401)
-        assertEquals(code(rejected), Some("KUI-UNAUTHENTICATED"))
-        assertEquals(rejections, Map("request_mismatch" -> 1L))
+        assertEquals(rejectedPathOnly.code.code, 401)
+        assertEquals(code(rejectedPathOnly), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(rejectedTampered.code.code, 401)
+        assertEquals(code(rejectedTampered), Some("KUI-UNAUTHENTICATED"))
+        assertEquals(rejections, Map("request_mismatch" -> 2L))
       }
     }
   }
@@ -395,7 +403,7 @@ final class SecuredRoutesSuite extends CatsEffectSuite {
         digest = RequestDigest.ofRequestLine("GET", "/internal/v1/topics")
         wrongAud <- token(digest, audience = ServiceId.unsafe("topic"))
         unprivileged <- token(digest, roles = Set(RoleName.unsafe("Guest")))
-        authorized <- token(digest)
+        authorized <- token(SecuredRoutes.requestDigest("GET", "/internal/v1/topics?limit=-1"))
         resp401 <- basicRequest
           .get(uri"http://message/internal/v1/topics")
           .header(KuiEndpoint.PrincipalHeader, wrongAud.value)

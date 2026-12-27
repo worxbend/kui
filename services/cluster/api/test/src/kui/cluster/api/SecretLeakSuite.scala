@@ -36,10 +36,10 @@ import kui.cluster.contract.dto.{
 }
 import kui.cluster.contract.{ClusterEndpoints, ClusterWriteEndpoints, ProfileEndpoints}
 import kui.contracts.KuiEndpoint
-import kui.http.principal.RbacGuard
+import kui.http.principal.{RbacGuard, SecuredRoutes}
 import kui.kernel.{BrokerId, Secret}
 import kui.observability.Telemetry
-import kui.security.{Principal, PrincipalClaims, PrincipalKind, RequestDigest, RequestDigests}
+import kui.security.{Principal, PrincipalClaims, PrincipalKind}
 import kui.testkit.fakes.FakeStructuredLogger
 
 /** One endpoint of this service can emit a credential, and it is the profile.
@@ -244,8 +244,8 @@ final class SecretLeakSuite extends CatsEffectSuite {
             issuedAt = now,
             expiresAt = now.plusSeconds(60L),
             audience = ClusterService.Id,
-            requestDigest = body.fold(RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?')))(value =>
-              RequestDigests.of(method, path.takeWhile(_ != '?'), value.getBytes(StandardCharsets.UTF_8))
+            requestDigest = body.fold(SecuredRoutes.requestDigest(method, path))(value =>
+              SecuredRoutes.requestDigest(method, path, value.getBytes(StandardCharsets.UTF_8))
             )
           )
         )

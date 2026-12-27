@@ -18,7 +18,7 @@ import kui.cache.{Snapshot, SnapshotCell, SnapshotStatus}
 import kui.consumer.application.*
 import kui.consumer.domain.*
 import kui.contracts.capability.ClusterCapability
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.{ApplicationError, ErrorCode, InfrastructureError, KuiError}
 import kui.kernel.group.{GroupProtocol, GroupState}
 import kui.kernel.{ClusterId, GroupId, Page, RoleName, Secret, ServiceId, TopicName, UserName}
@@ -87,7 +87,7 @@ object ConsumerTestServer {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = audience,
-          requestDigest = RequestDigests.of(method, requestPath.takeWhile(_ != '?'), body)
+          requestDigest = SecuredRoutes.requestDigest(method, requestPath, body)
         )
       )
     )

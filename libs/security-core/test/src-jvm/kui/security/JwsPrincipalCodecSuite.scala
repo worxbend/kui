@@ -275,6 +275,28 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     assertEquals(codec.verify(token, service, digest, now), Right(Left(PrincipalError.RequestMismatch)))
   }
 
+  test("query parameters are bound into RequestDigest so query tampering is refused (SEC-10)") {
+    val q1 = RequestDigest.canonicalQuery(List("statement" -> "SELECT * FROM ORDERS EMIT CHANGES;"))
+    val q2 = RequestDigest.canonicalQuery(List("statement" -> "SELECT * FROM SECRETS EMIT CHANGES;"))
+    val signedReq = RequestDigest.ofRequestLine("GET", "/internal/v1/clusters/prod/ksql/stream", q1)
+    val tamperedReq = RequestDigest.ofRequestLine("GET", "/internal/v1/clusters/prod/ksql/stream", q2)
+    val token = sign(claims(request = signedReq))
+
+    assertEquals(codec.verify(token, service, signedReq, now), Right(Right(claims().principal)))
+    assertEquals(codec.verify(token, service, tamperedReq, now), Right(Left(PrincipalError.RequestMismatch)))
+  }
+
+  test("Instant.MAX expiry, future issuedAt, and excessive token TTL are rejected (SEC-10)") {
+    val maxExpiryToken = sign(claims(expiresAt = Instant.MAX))
+    assert(codec.verify(maxExpiryToken, service, digest, now).exists(_.isLeft))
+
+    val futureIssued = sign(claims().copy(issuedAt = now.plusSeconds(30), expiresAt = now.plusSeconds(60)))
+    assert(codec.verify(futureIssued, service, digest, now).exists(_.isLeft))
+
+    val overlongTtl = sign(claims().copy(issuedAt = now, expiresAt = now.plusSeconds(600)))
+    assert(codec.verify(overlongTtl, service, digest, now).exists(_.isLeft))
+  }
+
   test("a token from another issuer is refused even when it is correctly signed") {
     val elsewhere = JwsPrincipalCodec
       .make[Attempt](NonEmptyList.of(newKey), "someone-else")
@@ -667,7 +689,11 @@ final class JwsPrincipalCodecSuite extends ScalaCheckSuite {
     val maxExpiryClaims = claims(expiresAt = Instant.MAX)
     val token = sign(maxExpiryClaims)
 
-    assertEquals(codec.verify(token, service, digest, Instant.MAX), Right(Right(maxExpiryClaims.principal)))
+    // Security (SEC-10): Instant.MAX cannot cause overflow AND fails closed as Expired.
+    assertEquals(
+      codec.verify(token, service, digest, Instant.MAX),
+      Right(Left(PrincipalError.Expired(Instant.ofEpochSecond(Instant.MAX.getEpochSecond))))
+    )
   }
 
   test("malformed compact JWS inputs fail as PrincipalError.Malformed") {

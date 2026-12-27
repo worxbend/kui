@@ -17,7 +17,7 @@ import sttp.model.Uri
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, RoleName, SchemaId, Secret, Subject, UserName}
 import kui.observability.Telemetry
@@ -194,7 +194,7 @@ final class SubjectListRoutesSuite extends KuiIOSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = SchemaApi.Id,
-          requestDigest = RequestDigest.ofRequestLine("GET", path.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest("GET", path)
         )
       )
     )

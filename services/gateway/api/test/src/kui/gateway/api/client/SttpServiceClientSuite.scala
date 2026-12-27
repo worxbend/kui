@@ -226,13 +226,10 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
     }
   }
 
-  test("theQueryStringIsDeliberatelyOutsideTheDigest") {
-    // Recording a real constraint rather than a preference. `RequestDigest` (KERN-006, ADR-020) is
-    // method, path and body — the service on the other side recomputes exactly those three — so two
-    // calls that differ only in the query string share a digest. What stops a token from being reused
-    // across them is its audience and its 30-second lifetime, not the digest. Widening the digest to
-    // cover the query would have to be a change on both sides at once, which is why it is written down
-    // here rather than fixed locally.
+  test("theQueryStringIsBoundIntoTheDigest") {
+    // Security (SEC-10): `RequestDigest` covers method, path, canonical query string, and body on both
+    // gateway (`SttpServiceClient`) and downstream services (`SecuredRoutes`), so a principal token minted
+    // for one query (e.g. broker/topic/offset filter) cannot be replayed against another query string.
     for {
       stub <- Fixture.stub(ServiceBehaviour.Ok(logDirsBody))
       _ <- Fixture.client(Fixture.Cluster, stub).use { client =>
@@ -245,7 +242,9 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       first = claimsOf(sent.head.header("X-Kui-Principal").getOrElse(fail("no principal header")))
       second = claimsOf(sent(1).header("X-Kui-Principal").getOrElse(fail("no principal header")))
     } yield {
-      assertEquals(first.requestDigest, second.requestDigest)
+      assertNotEquals(first.requestDigest, second.requestDigest)
+      assertEquals(first.requestDigest.query, kui.security.RequestDigest.canonicalQuery(List("brokerId" -> "1")))
+      assertEquals(second.requestDigest.query, "")
       assert(sent.head.uri.contains("brokerId=1"), sent.head.uri)
       assert(!sent(1).uri.contains("brokerId"), sent(1).uri)
     }

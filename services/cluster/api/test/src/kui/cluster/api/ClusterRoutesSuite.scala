@@ -20,7 +20,7 @@ import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 import kui.cluster.application.*
 import kui.cluster.domain.LogDirError
 import kui.contracts.KuiEndpoint
-import kui.http.principal.RbacGuard
+import kui.http.principal.{RbacGuard, SecuredRoutes}
 import kui.kernel.error.{ApplicationError, DomainError, ErrorCode, FieldError, InfrastructureError}
 import kui.kernel.{BrokerId, ClusterId, UserName}
 import kui.observability.Telemetry
@@ -117,7 +117,7 @@ final class ClusterRoutesSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(60L),
           audience = kui.cluster.application.ClusterService.Id,
-          requestDigest = RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest(method, path)
         )
       )
     )

@@ -16,7 +16,7 @@ import sttp.client4.testing.StreamBackendStub
 import sttp.tapir.server.stub4.TapirStreamStubInterpreter
 
 import kui.contracts.KuiEndpoint
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.browse.PollBudget
 import kui.kernel.error.KuiError
 import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, TopicName, UserName}
@@ -105,7 +105,7 @@ final class ServiceRbacGuardSuite extends CatsEffectSuite {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = audience,
-          requestDigest = RequestDigest.ofRequestLine("GET", requestPath.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest("GET", requestPath)
         )
       )
     )

@@ -30,7 +30,6 @@ import kui.security.{
   PrincipalClaims,
   PrincipalKind,
   RequestDigest,
-  RequestDigests,
   SignedPrincipal
 }
 import kui.testkit.KuiIOSuite
@@ -96,7 +95,7 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
       roles: Set[RoleName] = Set.empty
   ): IO[SignedPrincipal] =
     signToken(
-      RequestDigests.of(method, path.takeWhile(_ != '?'), SecuredRoutes.bodyBytes(payload)),
+      SecuredRoutes.requestDigest(method, path, SecuredRoutes.bodyBytes(payload)),
       roles
     )
 
@@ -105,7 +104,7 @@ final class TopicAdminRoutesSuite extends KuiIOSuite {
       method: String,
       roles: Set[RoleName] = Set.empty
   ): IO[SignedPrincipal] =
-    signToken(RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?')), roles)
+    signToken(SecuredRoutes.requestDigest(method, path), roles)
 
   private def sendJson[A: Encoder](
       backend: Backend[IO],

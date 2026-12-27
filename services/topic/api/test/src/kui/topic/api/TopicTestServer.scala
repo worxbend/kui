@@ -15,7 +15,7 @@ import sttp.client4.testing.BackendStub
 import sttp.tapir.server.stub4.TapirStubInterpreter
 
 import kui.cache.{Snapshot, SnapshotCell, SnapshotStatus}
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.{InfrastructureError, KuiError}
 import kui.kernel.{ClusterId, RoleName, Secret, ServiceId, TopicName, UserName}
 import kui.observability.Telemetry
@@ -108,7 +108,7 @@ object TopicTestServer {
           audience = audience,
           // The digest covers the method and the *path*, with no query string: that is what the service
           // builds from `request.uri.path`, and ADR-020 binds a token to a call rather than to a filter.
-          requestDigest = RequestDigest.ofRequestLine(method, requestPath.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest(method, requestPath)
         )
       )
     )

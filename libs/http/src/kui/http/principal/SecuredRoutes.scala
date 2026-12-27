@@ -295,17 +295,37 @@ object SecuredRoutes {
       (envelope, status, envelope.correlationId)
     }
 
+  /** Canonicalizes query parameters of a Tapir/sttp `Uri` for `RequestDigest` verification (SEC-10). */
+  def canonicalQuery(uri: sttp.model.Uri): String =
+    RequestDigest.canonicalQuery(uri.params.toMultiSeq.flatMap { case (k, vs) => vs.map(k -> _) })
+
+  /** Builds a `RequestDigest` from a raw path with optional `?query` string and optional body bytes. */
+  def requestDigest(
+      method: String,
+      rawPathAndQuery: String,
+      body: Array[Byte] = Array.emptyByteArray
+  ): RequestDigest = {
+    val uri = sttp.model.Uri.parse(s"http://localhost$rawPathAndQuery").toOption
+    val path = uri.map(_.path.mkString("/", "/", "")).getOrElse(rawPathAndQuery.takeWhile(_ != '?'))
+    val query = uri.map(canonicalQuery).getOrElse("")
+    if body.isEmpty then RequestDigest.ofRequestLine(method, path, query)
+    else RequestDigests.of(method, path, body, query)
+  }
+
   /** Reads what verification and error reporting need off the request, once.
     *
-    * The digest here covers the request *line* only. A bodied endpoint completes it in
-    * [[SecuredRoutes .withBody]], where the decoded input is available; a body-less one is complete as it
-    * stands, and `RequestDigest.ofRequestLine` says so with a written-down constant rather than with an empty
-    * string somebody could change.
+    * The digest here covers the request *line* including canonical query parameters (SEC-10). A bodied
+    * endpoint completes it in [[SecuredRoutes .withBody]], where the decoded input is available; a body-less
+    * one is complete as it stands.
     */
   val requestContext: EndpointInput[RequestContext] =
     extractFromRequest[RequestContext](request =>
       RequestContext(
-        RequestDigest.ofRequestLine(request.method.method, request.uri.path.mkString("/", "/", "")),
+        RequestDigest.ofRequestLine(
+          request.method.method,
+          request.uri.path.mkString("/", "/", ""),
+          canonicalQuery(request.uri)
+        ),
         request.header(Correlation.HeaderName).flatMap(Correlation.accept)
       )
     )
@@ -317,7 +337,11 @@ object SecuredRoutes {
     extractFromRequest[RequestInfo](request =>
       RequestInfo(
         RequestContext(
-          RequestDigest.ofRequestLine(request.method.method, request.uri.path.mkString("/", "/", "")),
+          RequestDigest.ofRequestLine(
+            request.method.method,
+            request.uri.path.mkString("/", "/", ""),
+            canonicalQuery(request.uri)
+          ),
           request.header(Correlation.HeaderName).flatMap(Correlation.accept)
         ),
         request.pathSegments

@@ -677,7 +677,9 @@ object SttpServiceClient {
         draft.header(KuiEndpoint.PrincipalHeader, token.value, DuplicateHeaderBehavior.Replace)
       else fallback()
 
-    /** Mints a token whose audience is this service and whose digest covers this exact request. */
+    /** Mints a token whose audience is this service and whose digest covers this exact request including
+      * canonical query parameters (SEC-10).
+      */
     private def signed(request: GenericRequest[?, ?], ctx: CallContext): F[SignedPrincipal] =
       Clock[F].realTimeInstant.flatMap { now =>
         principals.sign(
@@ -685,14 +687,17 @@ object SttpServiceClient {
             subject = ctx.principal.name,
             roles = ctx.principal.roles,
             kind = ctx.principal.kind,
-            sessionRef = None,
+            sessionRef = ctx.sessionRef,
             issuedAt = now,
             expiresAt = now.plusSeconds(TokenLifetimeSeconds),
             audience = service,
             requestDigest = RequestDigests.of(
               request.method.method,
               pathOf(request),
-              bodyBytes(request)
+              bodyBytes(request),
+              kui.security.RequestDigest.canonicalQuery(
+                request.uri.params.toMultiSeq.flatMap { case (k, vs) => vs.map(k -> _) }
+              )
             )
           )
         )

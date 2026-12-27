@@ -79,9 +79,11 @@ object PrincipalClaims {
         "exp" -> claims.expiresAt.getEpochSecond.asJson,
         "aud" -> claims.audience.value.asJson,
         "req" -> Json.obj(
-          "m" -> claims.requestDigest.method.asJson,
-          "p" -> claims.requestDigest.path.asJson,
-          "b" -> claims.requestDigest.bodySha256.asJson
+          (List(
+            "m" -> claims.requestDigest.method.asJson,
+            "p" -> claims.requestDigest.path.asJson,
+            "b" -> claims.requestDigest.bodySha256.asJson
+          ) ++ Option.when(claims.requestDigest.query.nonEmpty)("q" -> claims.requestDigest.query.asJson))*
         )
       )
   )
@@ -91,7 +93,8 @@ object PrincipalClaims {
       method <- req.get[String]("m")
       path <- req.get[String]("p")
       bodyHash <- req.get[String]("b")
-    } yield RequestDigest(method, path, bodyHash)
+      query <- req.getOrElse[String]("q")("")
+    } yield RequestDigest(method, path, bodyHash, query)
 
   private def validated[A](
       result: Either[ValidationError, A],

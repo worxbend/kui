@@ -22,7 +22,7 @@ import kui.alerts.application.*
 import kui.alerts.domain.*
 import kui.contracts.KuiEndpoint
 import kui.http.health.HealthEndpoints
-import kui.http.principal.{PrincipalVerification, RbacGuard}
+import kui.http.principal.{PrincipalVerification, RbacGuard, SecuredRoutes}
 import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, Secret, UserName}
 import kui.observability.Telemetry
@@ -246,7 +246,7 @@ object AlertsTestServer {
           issuedAt = now,
           expiresAt = now.plusSeconds(validFor.toSeconds),
           audience = AlertsApi.Id,
-          requestDigest = RequestDigest.ofRequestLine(method, path.takeWhile(_ != '?'))
+          requestDigest = SecuredRoutes.requestDigest(method, path)
         )
       )
     )

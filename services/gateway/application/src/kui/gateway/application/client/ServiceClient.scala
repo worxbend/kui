@@ -43,7 +43,8 @@ final case class CallContext(
     principal: Principal,
     correlationId: CorrelationId,
     cluster: Option[ClusterId],
-    presentQueryKeys: Option[Set[String]] = None
+    presentQueryKeys: Option[Set[String]] = None,
+    sessionRef: Option[kui.security.SessionRef] = None
 )
 
 object CallContext {
@@ -54,7 +55,16 @@ object CallContext {
       correlationId: CorrelationId,
       cluster: Option[ClusterId]
   ): CallContext =
-    new CallContext(principal, correlationId, cluster, None)
+    new CallContext(principal, correlationId, cluster, None, None)
+
+  /** 4-argument compatibility constructor preserving binary and source compatibility. */
+  def apply(
+      principal: Principal,
+      correlationId: CorrelationId,
+      cluster: Option[ClusterId],
+      presentQueryKeys: Option[Set[String]]
+  ): CallContext =
+    new CallContext(principal, correlationId, cluster, presentQueryKeys, None)
 }
 
 /** One service, reachable by calling the endpoint values it published.

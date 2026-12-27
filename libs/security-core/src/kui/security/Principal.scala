@@ -81,7 +81,12 @@ object SessionRef {
   * in this module's JVM source set. The browser never signs anything, so nothing in the shared half needs to
   * hash.
   */
-final case class RequestDigest(method: String, path: String, bodySha256: String)
+final case class RequestDigest(
+    method: String,
+    path: String,
+    bodySha256: String,
+    query: String = ""
+)
 
 object RequestDigest {
 
@@ -91,13 +96,24 @@ object RequestDigest {
   val EmptyBodySha256: String =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+  /** Canonical, injection-proof serialization of decoded query parameters `(name, value)` so query-bearing
+    * internal endpoints (such as `ksql/stream?statement=...` and `messages/stream?...`) are bound into the
+    * signed `X-Kui-Principal` digest (SEC-10).
+    */
+  def canonicalQuery(params: Seq[(String, String)]): String =
+    if params.isEmpty then ""
+    else
+      params.sorted
+        .map { case (k, v) => s"${k.length}:$k=${v.length}:$v" }
+        .mkString("&")
+
   /** The digest for an endpoint whose body is not read as a whole: a streaming response, or a GET.
     *
     * ADR-020 binds streaming endpoints to the request line only, because the gateway must start forwarding a
     * stream before it has seen the end of it, and a digest it cannot compute is a digest it cannot sign.
     */
-  def ofRequestLine(method: String, path: String): RequestDigest =
-    RequestDigest(method.toUpperCase(Locale.ROOT), path, EmptyBodySha256)
+  def ofRequestLine(method: String, path: String, query: String = ""): RequestDigest =
+    RequestDigest(method.toUpperCase(Locale.ROOT), path, EmptyBodySha256, query)
 
   given CanEqual[RequestDigest, RequestDigest] = CanEqual.derived
 }
