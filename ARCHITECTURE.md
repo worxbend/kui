@@ -1137,10 +1137,10 @@ Boundary rules:
 - Regex patterns from config (RBAC values, masking, topic patterns) are compiled once at load
   and linted for catastrophic backtracking; user input never becomes a regex except the
   event-tracking `regex` operator, which runs with a match timeout.
-- Threat model document, planned for M6 as `docs/security/threat-model.md` — **not written**.
-  M6 closed without it and `git ls-files docs/security` is empty; nothing else in this repository is
-  that document. It is stated here rather than left as a commitment a reader would assume was
-  kept, and the controls above are the security decisions that were actually made.
+- Threat model document: [`docs/security/threat-model.md`](docs/security/threat-model.md) documents
+  trust boundaries (B1–B5), critical assets, STRIDE threat and mitigation matrices mapped to automated
+  regression suites, residual operational risks (Kafka `advertised.listeners` egress isolation,
+  single-replica session store TD-003, HS256 → Ed25519 migration roadmap), and OWASP/NIST/CIS mappings.
 
 ## 15. Errors
 
