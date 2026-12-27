@@ -55,7 +55,14 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
   test("SEC-11: rejects cross-principal redemption and single-use replay without burning on failure") {
     val fresh = TopicPlanToken.make[IO](Secret(keyBytes))
     for {
-      token <- fresh.mint(cluster, topic, TopicMutation.Delete, "delete-v3;abc;3;false;10", expiresAt, "alice")
+      token <- fresh.mint(
+        cluster,
+        topic,
+        TopicMutation.Delete,
+        "delete-v3;abc;3;false;10",
+        expiresAt,
+        "alice"
+      )
       wrongUser <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "bob")
       unbound <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "")
       // Wrong-principal attempts must not burn Alice's token; Alice's first redemption succeeds.

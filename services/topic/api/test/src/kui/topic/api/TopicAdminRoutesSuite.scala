@@ -25,13 +25,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, KuiError}
 import kui.kernel.{ClusterId, RoleName, TopicName, UserName}
 import kui.observability.Telemetry
 import kui.security.rbac.*
-import kui.security.{
-  Principal,
-  PrincipalClaims,
-  PrincipalKind,
-  RequestDigest,
-  SignedPrincipal
-}
+import kui.security.{Principal, PrincipalClaims, PrincipalKind, RequestDigest, SignedPrincipal}
 import kui.testkit.KuiIOSuite
 import kui.testkit.fakes.FakeStructuredLogger
 import kui.topic.application.{ConfigAlterResult, Planned, TopicAdminUseCase}

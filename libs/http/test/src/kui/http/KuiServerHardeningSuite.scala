@@ -544,11 +544,13 @@ final class KuiServerHardeningSuite extends CatsEffectSuite {
       KuiServer.AuthMaxRequestBodyBytes
     )
     assertEquals(
-      KuiServer.effectiveMaxRequestBodyBytes("/kui/api/v1/auth/password?x=1", KuiServer.DefaultMaxRequestBodyBytes),
+      KuiServer
+        .effectiveMaxRequestBodyBytes("/kui/api/v1/auth/password?x=1", KuiServer.DefaultMaxRequestBodyBytes),
       KuiServer.AuthMaxRequestBodyBytes
     )
     assertEquals(
-      KuiServer.effectiveMaxRequestBodyBytes("/api/v1/clusters/local/topics", KuiServer.DefaultMaxRequestBodyBytes),
+      KuiServer
+        .effectiveMaxRequestBodyBytes("/api/v1/clusters/local/topics", KuiServer.DefaultMaxRequestBodyBytes),
       KuiServer.DefaultMaxRequestBodyBytes
     )
     assertEquals(

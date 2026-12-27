@@ -243,7 +243,10 @@ final class SttpServiceClientSuite extends CatsEffectSuite {
       second = claimsOf(sent(1).header("X-Kui-Principal").getOrElse(fail("no principal header")))
     } yield {
       assertNotEquals(first.requestDigest, second.requestDigest)
-      assertEquals(first.requestDigest.query, kui.security.RequestDigest.canonicalQuery(List("brokerId" -> "1")))
+      assertEquals(
+        first.requestDigest.query,
+        kui.security.RequestDigest.canonicalQuery(List("brokerId" -> "1"))
+      )
       assertEquals(second.requestDigest.query, "")
       assert(sent.head.uri.contains("brokerId=1"), sent.head.uri)
       assert(!sent(1).uri.contains("brokerId"), sent(1).uri)
