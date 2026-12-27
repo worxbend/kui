@@ -171,6 +171,66 @@ class ToolPins(unittest.TestCase):
         self.assertNotIn("npx --yes http-server", workflow)
 
 
+class FrontendEntrypointSecurity(unittest.TestCase):
+    SCRIPT = ROOT / "deployment/frontend/entrypoint.sh"
+
+    def run_entrypoint(self, **env_vars):
+        with tempfile.TemporaryDirectory(prefix="kui-ep-") as tmp:
+            root = Path(tmp)
+            source = root / "index.html"
+            rendered = root / "rendered.html"
+            conf = root / "default.conf"
+            source.write_text((ROOT / "frontend/index.html").read_text())
+            env = compose_environment(
+                KUI_SOURCE_INDEX=str(source),
+                KUI_RENDERED_INDEX=str(rendered),
+                KUI_NGINX_CONF=str(conf),
+                **env_vars,
+            )
+            proc = subprocess.run(
+                ["sh", str(self.SCRIPT)],
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                env=env,
+            )
+            return proc, (rendered.read_text() if rendered.exists() else ""), (conf.read_text() if conf.exists() else "")
+
+    def test_rejects_injection_in_env_vars(self):
+        cases = [
+            {"KUI_BASE_PATH": "/kui; return 200 pwned;"},
+            {"KUI_BASE_PATH": "/kui/../etc"},
+            {"KUI_GATEWAY_URL": "http://kui:8080; location /x {}"},
+            {"KUI_GATEWAY_URL": "file:///etc/passwd"},
+            {"KUI_BUILD_VERSION": '1.0"}</script><script>alert(1)</script>'},
+        ]
+        for env_vars in cases:
+            with self.subTest(env_vars=env_vars):
+                proc, _, _ = self.run_entrypoint(**env_vars)
+                self.assertNotEqual(proc.returncode, 0, f"expected failure for {env_vars}")
+                self.assertIn("invalid", proc.stderr, f"expected validation error for {env_vars}, got {proc.stderr}")
+
+    def test_renders_hardened_nginx_headers_proto_and_dotfile_deny(self):
+        proc, rendered, conf = self.run_entrypoint(
+            KUI_BASE_PATH="/ops/kui",
+            KUI_GATEWAY_URL="http://kui-gateway:8080",
+            KUI_BUILD_VERSION="0.1.0+abc123",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('<base href="/ops/kui/ui/">', rendered)
+        self.assertIn('"buildVersion":"0.1.0+abc123"', rendered)
+        self.assertIn("map $http_x_forwarded_proto $kui_forwarded_proto", conf)
+        self.assertIn("proxy_set_header X-Forwarded-Proto $kui_forwarded_proto;", conf)
+        self.assertIn("location ~ /\\.", conf)
+        self.assertIn("gzip off;", conf)
+        self.assertIn("Permissions-Policy", conf)
+        self.assertIn("Cross-Origin-Opener-Policy", conf)
+        # Assets location also emits nosniff.
+        assets_section = conf.split("location ^~ /ops/kui/ui/assets/", 1)[1].split("}", 1)[0]
+        self.assertIn("X-Content-Type-Options nosniff", assets_section)
+
+
 class QuickstartBindings(unittest.TestCase):
     def bindings(self, **overrides):
         env = compose_environment(**overrides)

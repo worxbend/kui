@@ -45,6 +45,22 @@ import type { JSX } from "@solidjs/web";
 import { userMessage, type KuiApiClient } from "@kui/api";
 import { Banner, Button, TextField } from "@kui/kernel";
 
+/**
+ * Validates an OIDC `authorizationUrl` returned by the server before assigning `window.location.href`.
+ * Permits `https:` always and `http:` only when the current page itself is served over `http:` (dev).
+ * Rejects `javascript:`, `data:`, malformed URLs, and credentials embedded in the URL.
+ */
+function isSafeAuthorizationUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username !== "" || parsed.password !== "") return false;
+    if (parsed.protocol === "https:") return true;
+    return parsed.protocol === "http:" && window.location.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export interface SignInProps {
   /** What the deployment said about itself. `oidc` draws one button and no password field. */
   readonly authType: string;
@@ -185,6 +201,12 @@ export function SignIn(props: SignInProps): JSX.Element {
     const answer = await props.api.post("/api/v1/auth/oidc/start", {});
     if (!answer.ok) {
       fail(userMessage(answer.error));
+      return;
+    }
+    // Security (SEC-17 / JS-URL-001): validate authorizationUrl protocol before navigation to block
+    // javascript:/data: schemes and prevent http: downgrade from an https: page.
+    if (!isSafeAuthorizationUrl(answer.value.authorizationUrl)) {
+      fail("The sign-in provider returned an invalid redirect URL.");
       return;
     }
     window.location.href = answer.value.authorizationUrl;

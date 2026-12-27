@@ -206,4 +206,23 @@ describe("signing in", () => {
     expect(host.querySelector("form")).not.toBeNull();
     dispose();
   });
+
+  test("rejects non-http(s) OIDC authorizationUrl schemes instead of navigating (SEC-17)", async () => {
+    const { api } = client([ok({ authorizationUrl: "javascript:alert(1)" })]);
+    const { host, dispose } = mount(() => (
+      <SignIn authType="oidc" providerLabel="Okta" api={api} onSignedIn={() => undefined} />
+    ));
+    await flush();
+
+    const before = window.location.href;
+    const button = host.querySelector("button");
+    expect(button).not.toBeNull();
+    button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flush();
+
+    expect(window.location.href).toBe(before);
+    expect(host.textContent).toMatch(/invalid|unsupported|unsafe|sign-in/i);
+    dispose();
+  });
 });

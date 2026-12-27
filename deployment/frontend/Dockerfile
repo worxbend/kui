@@ -33,7 +33,7 @@ FROM node:22.22.0-bookworm-slim AS build
 # Not corepack: the corepack bundled with this Node carries signing keys npm no longer matches, and
 # it fails with "Cannot find matching keyid" — a message that sends people looking at their registry.
 ARG PNPM_VERSION=11.25.0
-RUN npm install --global --no-fund --no-audit "pnpm@${PNPM_VERSION}"
+RUN npm install --global --no-fund --no-audit --ignore-scripts "pnpm@${PNPM_VERSION}"
 
 WORKDIR /build
 
@@ -114,7 +114,9 @@ COPY frontend/ ./
 # Typecheck before building. `vite build` transpiles without checking types, so without this a type
 # error ships as a runtime error in somebody's browser.
 RUN pnpm exec tsc --build --pretty false
-RUN pnpm exec vite build --outDir /ui
+RUN pnpm exec vite build --outDir /ui && \
+    find /ui -name '*.map' -delete && \
+    rm -rf /ui/.vite
 
 # ------------------------------------------------------------------------------------------------
 # Stage 2: serve it.
@@ -126,10 +128,8 @@ FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 COPY --from=build /ui /usr/share/nginx/html/ui
 
-COPY deployment/frontend/entrypoint.sh /docker-entrypoint.d/40-kui-configure.sh
-USER root
-RUN chmod +x /docker-entrypoint.d/40-kui-configure.sh
-USER nginx
+# Security (SEC-03): install read+exec entrypoint without switching to USER root.
+COPY --chmod=0555 deployment/frontend/entrypoint.sh /docker-entrypoint.d/40-kui-configure.sh
 
 EXPOSE 8082/tcp
 
