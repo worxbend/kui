@@ -70,7 +70,7 @@ object ConsumerMutationRoutes {
   ): ServerEndpoint[Any, F] =
     secured.withBody(ConsumerMutationEndpoints.planReset)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
-    ) { _ => (_, cluster, group, request) =>
+    ) { principal => (_, cluster, group, request) =>
       val validated = for {
         spec <- specOf(request)
         explicitPartitions <- explicitPartitionsOf(request)
@@ -80,7 +80,7 @@ object ConsumerMutationRoutes {
         case Left(error) => error.asLeft[ResetPlanDto].pure[F]
         case Right((spec, explicitPartitions)) =>
           reset
-            .plan(cluster, group, ResetScope(request.topic, explicitPartitions), spec)
+            .plan(principal, cluster, group, ResetScope(request.topic, explicitPartitions), spec)
             .map(_.map(ConsumerMapping.plan))
       }
     }

@@ -14,6 +14,7 @@ import cats.effect.kernel.Sync
 
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{ClusterId, Secret, TopicName}
+import kui.security.RedeemedTokenCache
 import kui.topic.domain.TopicMutation
 
 /** The token that says "apply exactly the change the operator was shown" (ADR-045).
@@ -53,11 +54,13 @@ trait TopicPlanToken[F[_]] {
       topic: TopicName,
       operation: TopicMutation,
       detail: String,
-      expiresAt: Instant
+      expiresAt: Instant,
+      principal: String = ""
   ): F[String]
 
-  /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster, topic
-    * or operation. `Right` carries back the `detail` that was signed.
+  /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, a replayed token, a mismatched principal,
+    * or one minted for another cluster, topic or operation. `Right` carries back the `detail` that was
+    * signed.
     *
     * The failures are deliberately not distinguished: telling a caller which part of a forged token was wrong
     * is an oracle.
@@ -67,7 +70,8 @@ trait TopicPlanToken[F[_]] {
       topic: TopicName,
       operation: TopicMutation,
       token: String,
-      now: Instant
+      now: Instant,
+      principal: String = ""
   ): F[Either[KuiError, String]]
 }
 
@@ -75,6 +79,7 @@ object TopicPlanToken {
 
   private val Algorithm: String = "HmacSHA256"
   private val Version: String = "v1"
+  private val VersionV2: String = "v2"
   private val Separator: Char = '.'
   private val SeparatorPattern: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
@@ -114,19 +119,24 @@ object TopicPlanToken {
     private val keySpec: Option[SecretKeySpec] =
       Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
 
+    // Security (SEC-11): single-use redemption cache prevents replaying a confirmed destructive plan token.
+    private val redeemed: RedeemedTokenCache = new RedeemedTokenCache()
+
     def mint(
         cluster: ClusterId,
         topic: TopicName,
         operation: TopicMutation,
         detail: String,
-        expiresAt: Instant
+        expiresAt: Instant,
+        principal: String
     ): F[String] =
       keySpec match {
         case None =>
           Sync[F].raiseError(new IllegalArgumentException("topic plan token signing key must not be empty"))
         case Some(spec) =>
           Sync[F].delay {
-            val bytes = render(cluster, topic, operation, detail, expiresAt).getBytes(StandardCharsets.UTF_8)
+            val bytes =
+              render(cluster, topic, operation, detail, expiresAt, principal).getBytes(StandardCharsets.UTF_8)
             s"${encode(bytes)}$Separator${encode(signBytes(spec, bytes))}"
           }
       }
@@ -136,7 +146,8 @@ object TopicPlanToken {
         topic: TopicName,
         operation: TopicMutation,
         token: String,
-        now: Instant
+        now: Instant,
+        principal: String
     ): F[Either[KuiError, String]] =
       if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
       else
@@ -154,7 +165,9 @@ object TopicPlanToken {
                 _ <- Option.when(
                   parsed.subject == subjectOf(cluster, topic) &&
                     parsed.operation == operation.operation &&
-                    now.toEpochMilli <= parsed.expiresAt.toEpochMilli
+                    samePrincipal(principal, parsed.principal) &&
+                    now.toEpochMilli <= parsed.expiresAt.toEpochMilli &&
+                    redeemed.tryRedeem(token, parsed.expiresAt, now)
                 )(())
               } yield parsed.detail
 
@@ -174,9 +187,16 @@ object TopicPlanToken {
   final private case class ParsedPayload(
       subject: String,
       operation: String,
+      principal: String,
       detail: String,
       expiresAt: Instant
   )
+
+  private def samePrincipal(expected: String, actual: String): Boolean =
+    MessageDigest.isEqual(
+      expected.getBytes(StandardCharsets.UTF_8),
+      actual.getBytes(StandardCharsets.UTF_8)
+    )
 
   private def splitToken(token: String): Option[TokenParts] =
     token.split(SeparatorPattern, -1) match {
@@ -210,17 +230,26 @@ object TopicPlanToken {
       topic: TopicName,
       operation: TopicMutation,
       detail: String,
-      expiresAt: Instant
+      expiresAt: Instant,
+      principal: String
   ): String =
-    List(Version, subjectOf(cluster, topic), operation.operation, detail, expiresAt.toEpochMilli.toString)
-      .mkString(Field.toString)
+    if principal.isEmpty then
+      List(Version, subjectOf(cluster, topic), operation.operation, detail, expiresAt.toEpochMilli.toString)
+        .mkString(Field.toString)
+    else
+      List(
+        VersionV2,
+        subjectOf(cluster, topic),
+        operation.operation,
+        encode(principal.getBytes(StandardCharsets.UTF_8)),
+        detail,
+        expiresAt.toEpochMilli.toString
+      ).mkString(Field.toString)
 
-  /** `(subject, operation, detail, expiry)`.
+  /** `(subject, operation, principal, detail, expiry)`.
     *
-    * Neither `version`, `subject` (`clusterId/topicName`), `operation`, nor `expiry` (epoch millis) can
-    * contain `|`, while `detail` is caller-rendered and may be empty or contain `|`. Locating the first three
-    * `|` delimiters and the final `|` delimiter preserves arbitrary `detail` values losslessly without
-    * changing the `v1` wire format.
+    * Neither `version`, `subject` (`clusterId/topicName`), `operation`, `base64url(principal)`, nor `expiry`
+    * (epoch millis) can contain `|`, while `detail` is caller-rendered and may be empty or contain `|`.
     */
   private def parse(payload: String): Option[ParsedPayload] = {
     val i1 = payload.indexOf(Field)
@@ -230,16 +259,32 @@ object TopicPlanToken {
     if i1 < 0 || i2 < 0 || i3 < 0 || last <= i3 then None
     else {
       val version = payload.substring(0, i1)
-      if version != Version then None
-      else {
-        val subject = payload.substring(i1 + 1, i2)
-        val operation = payload.substring(i2 + 1, i3)
+      val subject = payload.substring(i1 + 1, i2)
+      val operation = payload.substring(i2 + 1, i3)
+      val expiry = payload.substring(last + 1)
+      if version == Version then {
         val detail = payload.substring(i3 + 1, last)
-        val expiry = payload.substring(last + 1)
         expiry.toLongOption.map(millis =>
-          ParsedPayload(subject, operation, detail, Instant.ofEpochMilli(millis))
+          ParsedPayload(subject, operation, "", detail, Instant.ofEpochMilli(millis))
         )
-      }
+      } else if version == VersionV2 then {
+        val i4 = payload.indexOf(Field, i3 + 1)
+        if i4 < 0 || last <= i4 then None
+        else {
+          val principalEncoded = payload.substring(i3 + 1, i4)
+          val detail = payload.substring(i4 + 1, last)
+          for {
+            principalBytes <- decode(principalEncoded)
+            millis <- expiry.toLongOption
+          } yield ParsedPayload(
+            subject,
+            operation,
+            new String(principalBytes, StandardCharsets.UTF_8),
+            detail,
+            Instant.ofEpochMilli(millis)
+          )
+        }
+      } else None
     }
   }
 }

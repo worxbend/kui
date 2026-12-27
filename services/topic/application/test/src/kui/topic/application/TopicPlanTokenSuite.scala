@@ -29,13 +29,44 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
     for {
       token <- tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, "12", expiresAt)
       verified <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, now)
-      atExpiry <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, expiresAt)
+      atExpiryToken <- tokens.mint(
+        cluster,
+        topic,
+        TopicMutation.IncreasePartitions,
+        "12",
+        expiresAt.plusMillis(1L)
+      )
+      atExpiry <- tokens.verify(
+        cluster,
+        topic,
+        TopicMutation.IncreasePartitions,
+        atExpiryToken,
+        expiresAt.plusMillis(1L)
+      )
       emptyToken <- tokens.mint(cluster, topic, TopicMutation.Delete, "", expiresAt)
       emptyVerified <- tokens.verify(cluster, topic, TopicMutation.Delete, emptyToken, now)
     } yield {
       assertEquals(verified, Right("12"))
       assertEquals(atExpiry, Right("12"))
       assertEquals(emptyVerified, Right(""))
+    }
+  }
+
+  test("SEC-11: rejects cross-principal redemption and single-use replay without burning on failure") {
+    val fresh = TopicPlanToken.make[IO](Secret(keyBytes))
+    for {
+      token <- fresh.mint(cluster, topic, TopicMutation.Delete, "delete-v3;abc;3;false;10", expiresAt, "alice")
+      wrongUser <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "bob")
+      unbound <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "")
+      // Wrong-principal attempts must not burn Alice's token; Alice's first redemption succeeds.
+      first <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "alice")
+      // Replaying the already-redeemed token must fail closed.
+      replay <- fresh.verify(cluster, topic, TopicMutation.Delete, token, now, "alice")
+    } yield {
+      assertEquals(wrongUser.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(unbound.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(first, Right("delete-v3;abc;3;false;10"))
+      assertEquals(replay.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
 
@@ -132,17 +163,19 @@ final class TopicPlanTokenSuite extends KuiIOSuite {
     val sameMilliLaterNanos = Instant.parse("2026-09-04T09:05:00.123999999Z")
     val nextMilli = Instant.parse("2026-09-04T09:05:00.124Z")
 
+    val fresh1 = TopicPlanToken.make[IO](Secret(keyBytes))
+    val fresh2 = TopicPlanToken.make[IO](Secret(keyBytes))
     for {
-      token <- tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, "12", subMillisExpiry)
-      atExact <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, subMillisExpiry)
-      withinMilli <- tokens.verify(
+      token <- fresh1.mint(cluster, topic, TopicMutation.IncreasePartitions, "12", subMillisExpiry)
+      atExact <- fresh1.verify(cluster, topic, TopicMutation.IncreasePartitions, token, subMillisExpiry)
+      withinMilli <- fresh2.verify(
         cluster,
         topic,
         TopicMutation.IncreasePartitions,
         token,
         sameMilliLaterNanos
       )
-      afterMilli <- tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, nextMilli)
+      afterMilli <- fresh1.verify(cluster, topic, TopicMutation.IncreasePartitions, token, nextMilli)
     } yield {
       assertEquals(atExact, Right("12"))
       assertEquals(withinMilli, Right("12"))
@@ -222,7 +255,6 @@ final class TopicPlanTokenPropertySuite extends KuiSuite {
 
   private val keyBytes: Array[Byte] =
     "property-test-secret-key-for-topic-plan-tokens".getBytes(StandardCharsets.UTF_8)
-  private val tokens: TopicPlanToken[SyncIO] = TopicPlanToken.make[SyncIO](Secret(keyBytes))
 
   private val clusterGen: Gen[ClusterId] =
     for {
@@ -252,14 +284,16 @@ final class TopicPlanTokenPropertySuite extends KuiSuite {
     } yield (cluster, topic, op, detail, expiresAt)
 
     forAll(gen) { case (cluster, topic, op, detail, expiresAt) =>
-      val token = tokens.mint(cluster, topic, op, detail, expiresAt).unsafeRunSync()
-      assertEquals(tokens.verify(cluster, topic, op, token, expiresAt).unsafeRunSync(), Right(detail))
+      val fresh1 = TopicPlanToken.make[SyncIO](Secret(keyBytes))
+      val fresh2 = TopicPlanToken.make[SyncIO](Secret(keyBytes))
+      val token = fresh1.mint(cluster, topic, op, detail, expiresAt).unsafeRunSync()
+      assertEquals(fresh1.verify(cluster, topic, op, token, expiresAt).unsafeRunSync(), Right(detail))
       assertEquals(
-        tokens.verify(cluster, topic, op, token, expiresAt.minusMillis(1L)).unsafeRunSync(),
+        fresh2.verify(cluster, topic, op, token, expiresAt.minusMillis(1L)).unsafeRunSync(),
         Right(detail)
       )
       assertEquals(
-        tokens.verify(cluster, topic, op, token, expiresAt.plusMillis(1L)).unsafeRunSync().left.map(_.code),
+        fresh1.verify(cluster, topic, op, token, expiresAt.plusMillis(1L)).unsafeRunSync().left.map(_.code),
         Left(ErrorCode.Validation)
       )
     }

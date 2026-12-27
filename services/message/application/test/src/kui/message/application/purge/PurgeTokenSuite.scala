@@ -20,8 +20,10 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
   private val at = Instant.parse("2026-09-04T09:00:00Z")
   private val later = at.plusSeconds(60)
 
-  private val tokens = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
-  private val other = PurgeToken.make[IO](Secret("a different key, equally long here".getBytes("UTF-8")))
+  private def tokens: PurgeToken[IO] =
+    PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+  private def other: PurgeToken[IO] =
+    PurgeToken.make[IO](Secret("a different key, equally long here".getBytes("UTF-8")))
 
   private val planned: List[PlannedPurge] = List(
     PlannedPurge(PartitionId.unsafe(0), Offset.unsafe(900L), Offset.unsafe(1000L)),
@@ -281,14 +283,16 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
           topic: TopicName,
           partitions: List[PlannedPurge],
           expiresAt: Instant,
-          topicId: String
+          topicId: String,
+          principal: String
       ): IO[String] = IO.pure("0123456789x")
       def verify(
           cluster: ClusterId,
           topic: TopicName,
           token: String,
           now: Instant,
-          topicId: String
+          topicId: String,
+          principal: String
       ): IO[Either[KuiError, List[PlannedPurge]]] =
         IO.pure(Left(ApplicationError.Invalid("unused", Nil)))
     }
@@ -361,6 +365,22 @@ final class PurgeTokenSuite extends munit.CatsEffectSuite {
     } yield {
       assert(minToken.isRight, s"expected Long.MinValue epoch millis to succeed, got $minToken")
       assertEquals(verifiedMax, Right(VerifiedPurgeToken(planned, "topic-uuid")))
+    }
+  }
+
+  test("SEC-11: rejects cross-principal redemption and single-use replay without burning on failure") {
+    val fresh = PurgeToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+    for {
+      token <- fresh.mint(cluster, topic, planned, at.plusSeconds(300), "topic-uuid", "alice")
+      wrongUser <- fresh.verifyClaims(cluster, topic, token, later, "bob")
+      unbound <- fresh.verifyClaims(cluster, topic, token, later, "")
+      first <- fresh.verifyClaims(cluster, topic, token, later, "alice")
+      replay <- fresh.verifyClaims(cluster, topic, token, later, "alice")
+    } yield {
+      assertEquals(wrongUser.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(unbound.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(first, Right(VerifiedPurgeToken(planned, "topic-uuid")))
+      assertEquals(replay.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
 }

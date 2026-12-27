@@ -657,7 +657,7 @@ final class MutationSuite extends KuiIOSuite {
         ConsumerRig.At
       )
       now <- IO.realTimeInstant
-      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300))
+      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300), Caller.name.value)
 
       groupRefused <- deleteGroup.delete(Caller, ConsumerRig.Cluster, group)
       offsetsRefused <- deleteOffsets.delete(
@@ -711,7 +711,7 @@ final class MutationSuite extends KuiIOSuite {
         ConsumerRig.At
       )
       now <- IO.realTimeInstant
-      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300))
+      token <- tokens.mint(ConsumerRig.Cluster, plan, now.plusSeconds(300), Caller.name.value)
 
       groupRefused <- deleteGroup.delete(Caller, ConsumerRig.Cluster, group)
       offsetsRefused <- deleteOffsets.delete(Caller, ConsumerRig.Cluster, group, GroupFixtures.Orders)

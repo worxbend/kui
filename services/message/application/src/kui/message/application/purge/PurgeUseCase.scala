@@ -50,6 +50,14 @@ trait PurgeUseCase[F[_]] {
   /** What emptying this topic would destroy. Reads; changes nothing. */
   def plan(cluster: ClusterId, topic: TopicName): F[Either[KuiError, PurgeOffer]]
 
+  /** Principal-bound [[plan]] (SEC-11). Defaults to [[plan]] for test doubles. */
+  def plan(
+      @scala.annotation.unused principal: Principal,
+      cluster: ClusterId,
+      topic: TopicName
+  ): F[Either[KuiError, PurgeOffer]] =
+    plan(cluster, topic)
+
   /** Delete exactly the records the token names, and answer with what the broker reported per partition.
     *
     * @param principal
@@ -75,6 +83,13 @@ object PurgeUseCase {
     new PurgeUseCase[F] {
 
       def plan(cluster: ClusterId, topic: TopicName): F[Either[KuiError, PurgeOffer]] =
+        plan(Principal.Anonymous, cluster, topic)
+
+      override def plan(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName
+      ): F[Either[KuiError, PurgeOffer]] =
         (for {
           // The read-only refusal, made here as well as in the guard, so that a screen never renders a
           // plan the operator is not allowed to apply. It is not a second copy of the policy — both
@@ -97,7 +112,14 @@ object PurgeUseCase {
           plan = PurgePlan.of(topic, partitions, policy, now)
           expiresAt = now.plus(PurgeToken.Ttl)
           token <- EitherT(
-            tokens.mintChecked(cluster, topic, plan.partitions.filterNot(_.isEmpty), expiresAt, identity)
+            tokens.mintChecked(
+              cluster,
+              topic,
+              plan.partitions.filterNot(_.isEmpty),
+              expiresAt,
+              identity,
+              principal.name.value
+            )
           )
           _ <- EitherT.liftF(
             Temporal[F].unit.flatMap { _ =>
@@ -121,8 +143,9 @@ object PurgeUseCase {
           // the refusal as every other mutation's is.
           _ <- EitherT(refusedUnlessWritable(principal, cluster, topic))
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
-          // Verify token length, HMAC signature, expiry, cluster, and topic before contacting Kafka.
-          verified <- EitherT(tokens.verifyClaims(cluster, topic, token, now))
+          // Verify token length, HMAC signature, expiry, cluster, topic, principal, and single-use before
+          // contacting Kafka.
+          verified <- EitherT(tokens.verifyClaims(cluster, topic, token, now, principal.name.value))
           planned = verified.partitions
           identity <- EitherT(deleter.topicId(cluster, topic))
           _ <- EitherT.fromEither[F](

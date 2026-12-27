@@ -40,6 +40,16 @@ trait OffsetResetUseCase[F[_]] {
       spec: ResetSpec
   ): F[Either[KuiError, PlannedReset]]
 
+  /** Principal-bound [[plan]] (SEC-11). Defaults to [[plan]] for test doubles. */
+  def plan(
+      @scala.annotation.unused principal: Principal,
+      cluster: ClusterId,
+      group: GroupId,
+      scope: ResetScope,
+      spec: ResetSpec
+  ): F[Either[KuiError, PlannedReset]] =
+    plan(cluster, group, scope, spec)
+
   /** Apply exactly the plan the token names.
     *
     * Order: verify the token → **re-check the precondition** → the guard (read-only, audit, invalidation) →
@@ -86,6 +96,15 @@ object OffsetResetUseCase {
           group: GroupId,
           scope: ResetScope,
           spec: ResetSpec
+      ): F[Either[KuiError, PlannedReset]] =
+        plan(Principal.Anonymous, cluster, group, scope, spec)
+
+      override def plan(
+          principal: Principal,
+          cluster: ClusterId,
+          group: GroupId,
+          scope: ResetScope,
+          spec: ResetSpec
       ): F[Either[KuiError, PlannedReset]] = {
         val port = admin(cluster)
 
@@ -118,7 +137,7 @@ object OffsetResetUseCase {
             ResetPlanner.plan(group, resolvedScope, spec, window, now).left.map(refusalToError)
           )
           expiresAt = now.plusMillis(TokenTtl.toMillis)
-          token <- EitherT.liftF(tokens.mint(cluster, planned, expiresAt))
+          token <- EitherT.liftF(tokens.mint(cluster, planned, expiresAt, principal.name.value))
           _ <- EitherT.liftF(
             MutationGuard.safeLog(
               logger.info(context(cluster, group))(
@@ -138,7 +157,7 @@ object OffsetResetUseCase {
       ): F[Either[KuiError, ResetPlan]] =
         (for {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
-          plan <- EitherT(tokens.verify(cluster, group, token, now))
+          plan <- EitherT(tokens.verify(cluster, group, token, now, principal.name.value))
           applied <- EitherT(
             guard.guardAudited(principal, cluster, MutationKind.ResetOffsets, group.value) {
               val port = admin(cluster)

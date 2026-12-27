@@ -350,13 +350,22 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       // millisecond, not the nanosecond the plan was answered with. The boundary is asserted at that
       // resolution rather than at the answer's, which is where this case first failed.
       onTheWire = java.time.Instant.ofEpochMilli(plannedReset.expiresAt.toEpochMilli)
-      justAlive <- tokens.verify(ConsumerRig.Cluster, group, plannedReset.token, onTheWire)
-      expired <- tokens.verify(ConsumerRig.Cluster, group, plannedReset.token, onTheWire.plusMillis(1L))
-      wellInside <- tokens.verify(
+      anon = Principal.Anonymous.name.value
+      freshVerifier = PlanToken.make[IO](Secret("a-test-key".getBytes("UTF-8")))
+      justAlive <- tokens.verify(ConsumerRig.Cluster, group, plannedReset.token, onTheWire, anon)
+      expired <- freshVerifier.verify(
         ConsumerRig.Cluster,
         group,
         plannedReset.token,
-        onTheWire.minusMillis(OffsetResetUseCase.TokenTtl.toMillis / 2)
+        onTheWire.plusMillis(1L),
+        anon
+      )
+      wellInside <- freshVerifier.verify(
+        ConsumerRig.Cluster,
+        group,
+        plannedReset.token,
+        onTheWire.minusMillis(OffsetResetUseCase.TokenTtl.toMillis / 2),
+        anon
       )
     } yield {
       wellInside match {
@@ -523,6 +532,37 @@ final class ResetPlanTokenSuite extends KuiIOSuite {
       guard = MutationGuard.make[IO](profiles, audit, snapshots, logger)
       useCase = OffsetResetUseCase.make[IO](_ => port, guard, profiles, tokens, logger)
     } yield (useCase, audit, port)
+
+  test("SEC-11: rejects cross-principal redemption and single-use replay without burning on failure") {
+    val fresh = PlanToken.make[IO](Secret("a-test-key".getBytes("UTF-8")))
+    val cluster = ClusterId.unsafe("prod")
+    val topic = TopicName.unsafe("orders")
+    val now = Instant.parse("2026-09-11T09:00:00Z")
+    val expiresAt = now.plusSeconds(300L)
+    val plan = ResetPlan(
+      group = group,
+      scope = ResetScope(topic, Set(TopicPartition(topic, PartitionId.unsafe(0)))),
+      spec = ResetSpec.ToLatest,
+      partitions = List(
+        PlannedPartition(TopicPartition(topic, PartitionId.unsafe(0)), None, Offset.unsafe(50L), None)
+      ),
+      warnings = Nil,
+      computedAt = now
+    )
+
+    for {
+      token <- fresh.mint(cluster, plan, expiresAt, "alice")
+      wrongUser <- fresh.verify(cluster, group, token, now, "bob")
+      unbound <- fresh.verify(cluster, group, token, now, "")
+      first <- fresh.verify(cluster, group, token, now, "alice")
+      replay <- fresh.verify(cluster, group, token, now, "alice")
+    } yield {
+      assertEquals(wrongUser.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(unbound.left.map(_.code), Left(ErrorCode.Validation))
+      assert(first.isRight, first.toString)
+      assertEquals(replay.left.map(_.code), Left(ErrorCode.Validation))
+    }
+  }
 }
 
 /** ScalaCheck invariants for [[PlanToken]]'s v2 wire codec, canonical sorting, and `@tailrec` offset parser.

@@ -20,8 +20,8 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
   private val key: Secret[Array[Byte]] = Secret(Array.fill[Byte](32)(7))
   private val other: Secret[Array[Byte]] = Secret(Array.fill[Byte](32)(9))
 
-  private val tokens = KsqlPlanToken.make[IO](key)
-  private val elsewhere = KsqlPlanToken.make[IO](other)
+  private def tokens: KsqlPlanToken[IO] = KsqlPlanToken.make[IO](key)
+  private def elsewhere: KsqlPlanToken[IO] = KsqlPlanToken.make[IO](other)
 
   private val cluster = ClusterId.unsafe("prod-eu")
   private val staging = ClusterId.unsafe("staging")
@@ -303,6 +303,22 @@ final class KsqlPlanTokenSuite extends CatsEffectSuite {
       assertEquals(error.code, ErrorCode.Validation)
       assertEquals(error.details.map(_.field), List(Some("token")))
       assertEquals(error.details.flatMap(_.restrictions), List(error.message))
+    }
+  }
+
+  test("SEC-11: rejects cross-principal redemption and single-use replay without burning on failure") {
+    val fresh = KsqlPlanToken.make[IO](key)
+    for {
+      token <- fresh.mint(cluster, statement, expiry, "alice")
+      wrongUser <- fresh.verify(cluster, statement, token, now, "bob")
+      unbound <- fresh.verify(cluster, statement, token, now, "")
+      first <- fresh.verify(cluster, statement, token, now, "alice")
+      replay <- fresh.verify(cluster, statement, token, now, "alice")
+    } yield {
+      assertEquals(wrongUser.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(unbound.left.map(_.code), Left(ErrorCode.Validation))
+      assertEquals(first, Right(()))
+      assertEquals(replay.left.map(_.code), Left(ErrorCode.Validation))
     }
   }
 }

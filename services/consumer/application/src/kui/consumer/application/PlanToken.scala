@@ -18,6 +18,7 @@ import kui.consumer.domain.{PlannedPartition, ResetPlan, ResetScope, ResetSpec}
 import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.group.ResetTarget
 import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, Secret, TopicName}
+import kui.security.RedeemedTokenCache
 
 /** The token that says "apply exactly the offsets the operator was shown" (ADR-045).
   *
@@ -35,15 +36,21 @@ import kui.kernel.{ClusterId, GroupId, Offset, PartitionId, Secret, TopicName}
   */
 trait PlanToken[F[_]] {
 
-  def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant): F[String]
+  def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant, principal: String = ""): F[String]
 
-  /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster or
-    * group.
+  /** `Left(KUI-VALIDATION)` for a bad signature, an expired or replayed token, a mismatched principal, or one
+    * minted for another cluster or group.
     *
-    * The three are deliberately not distinguished in the message: telling a caller which part of a forged
+    * The failures are deliberately not distinguished in the message: telling a caller which part of a forged
     * token was wrong is an oracle. The log line distinguishes them; the response does not.
     */
-  def verify(cluster: ClusterId, group: GroupId, token: String, now: Instant): F[Either[KuiError, ResetPlan]]
+  def verify(
+      cluster: ClusterId,
+      group: GroupId,
+      token: String,
+      now: Instant,
+      principal: String = ""
+  ): F[Either[KuiError, ResetPlan]]
 }
 
 object PlanToken {
@@ -51,6 +58,7 @@ object PlanToken {
   private val Algorithm: String = "HmacSHA256"
   private val VersionV1: String = "v1"
   private val VersionV2: String = "v2"
+  private val VersionV3: String = "v3"
   private val Separator: Char = '.'
   private val Field: Char = '|'
   private val Entry: Char = ','
@@ -75,13 +83,16 @@ object PlanToken {
     private val keySpec: Option[SecretKeySpec] =
       Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
 
-    def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant): F[String] =
+    // Security (SEC-11): single-use redemption cache prevents replaying a confirmed offset reset token.
+    private val redeemed: RedeemedTokenCache = new RedeemedTokenCache()
+
+    def mint(cluster: ClusterId, plan: ResetPlan, expiresAt: Instant, principal: String): F[String] =
       keySpec match {
         case None =>
           Sync[F].raiseError(new IllegalArgumentException("reset plan token signing key must not be empty"))
         case Some(spec) =>
           Sync[F].delay {
-            val payloadBytes = render(plan, cluster, expiresAt).getBytes(StandardCharsets.UTF_8)
+            val payloadBytes = render(plan, cluster, expiresAt, principal).getBytes(StandardCharsets.UTF_8)
             s"${encode(payloadBytes)}$Separator${encode(signBytes(spec, payloadBytes))}"
           }
       }
@@ -90,7 +101,8 @@ object PlanToken {
         cluster: ClusterId,
         group: GroupId,
         token: String,
-        now: Instant
+        now: Instant,
+        principal: String
     ): F[Either[KuiError, ResetPlan]] =
       if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
       else
@@ -110,10 +122,12 @@ object PlanToken {
                       else {
                         val payload = new String(bytes, StandardCharsets.UTF_8)
                         parse(payload, cluster) match {
-                          case Some((plan, expiresAt))
-                              if plan.group == group && plan.scope.topic.value.nonEmpty && !now.isAfter(
-                                expiresAt
-                              ) =>
+                          case Some((plan, tokenPrincipal, expiresAt))
+                              if plan.group == group &&
+                                plan.scope.topic.value.nonEmpty &&
+                                samePrincipal(principal, tokenPrincipal) &&
+                                !now.isAfter(expiresAt) &&
+                                redeemed.tryRedeem(token, expiresAt, now) =>
                             Right(plan)
                           case _ => Left(invalid)
                         }
@@ -150,34 +164,79 @@ object PlanToken {
   private def decodeUtf8(raw: String): Option[String] =
     decode(raw).map(new String(_, StandardCharsets.UTF_8))
 
+  private def samePrincipal(expected: String, actual: String): Boolean =
+    MessageDigest.isEqual(
+      expected.getBytes(StandardCharsets.UTF_8),
+      actual.getBytes(StandardCharsets.UTF_8)
+    )
+
   /** The canonical rendering. Partitions are already sorted by the planner, and re-sorted here, because the
     * token is only as good as the guarantee that the same plan renders to the same bytes.
     *
     * v2 base64url-encodes identifier fields individually so legal group ids carrying `/` or `|` round-trip
-    * losslessly while keeping cluster and group bindings unambiguous.
+    * losslessly while keeping cluster and group bindings unambiguous. v3 additionally binds the minting
+    * principal (SEC-11).
     */
-  private def render(plan: ResetPlan, cluster: ClusterId, expiresAt: Instant): String = {
+  private def render(plan: ResetPlan, cluster: ClusterId, expiresAt: Instant, principal: String): String = {
     val offsets = plan.partitions
       .sortBy(_.partition.partition.value)
       .iterator
       .map(one => s"${one.partition.partition.value}$Pair${one.proposed.value}")
       .mkString(Entry.toString)
 
-    List(
-      VersionV2,
-      encodeUtf8(cluster.value),
-      encodeUtf8(plan.group.value),
-      encodeUtf8(plan.scope.topic.value),
-      plan.spec.target.wire,
-      offsets,
-      expiresAt.toEpochMilli.toString
-    ).mkString(Field.toString)
+    if principal.isEmpty then
+      List(
+        VersionV2,
+        encodeUtf8(cluster.value),
+        encodeUtf8(plan.group.value),
+        encodeUtf8(plan.scope.topic.value),
+        plan.spec.target.wire,
+        offsets,
+        expiresAt.toEpochMilli.toString
+      ).mkString(Field.toString)
+    else
+      List(
+        VersionV3,
+        encodeUtf8(cluster.value),
+        encodeUtf8(plan.group.value),
+        encodeUtf8(plan.scope.topic.value),
+        plan.spec.target.wire,
+        offsets,
+        encodeUtf8(principal),
+        expiresAt.toEpochMilli.toString
+      ).mkString(Field.toString)
   }
 
-  private def parse(payload: String, cluster: ClusterId): Option[(ResetPlan, Instant)] =
+  private def parse(payload: String, cluster: ClusterId): Option[(ResetPlan, String, Instant)] =
     // Pre-compiled literal `|` pattern with `-1` limit preserves an empty offsets field for a plan over no
     // partitions without recompiling a regex per call.
     FieldPattern.split(payload, -1).toList match {
+      case VersionV3 :: clusterEncoded :: groupEncoded :: topicEncoded :: target :: offsets ::
+          principalEncoded :: expiry :: Nil =>
+        for {
+          tokenCluster <- decodeUtf8(clusterEncoded)
+          _ <- Option.when(tokenCluster == cluster.value)(())
+          groupRaw <- decodeUtf8(groupEncoded)
+          group <- GroupId.from(groupRaw).toOption
+          topicRaw <- decodeUtf8(topicEncoded)
+          topicName <- TopicName.from(topicRaw).toOption
+          principal <- decodeUtf8(principalEncoded)
+          spec <- specOf(target)
+          expiresAt <- parseEpochMilli(expiry)
+          planned <- parseOffsets(topicName, offsets)
+        } yield (
+          ResetPlan(
+            group = group,
+            scope = ResetScope(topicName, planned.map(_.partition).toSet),
+            spec = spec,
+            partitions = planned,
+            warnings = Nil,
+            computedAt = Instant.EPOCH
+          ),
+          principal,
+          expiresAt
+        )
+
       case VersionV2 :: clusterEncoded :: groupEncoded :: topicEncoded :: target :: offsets :: expiry :: Nil =>
         for {
           tokenCluster <- decodeUtf8(clusterEncoded)
@@ -200,6 +259,7 @@ object PlanToken {
             warnings = Nil,
             computedAt = Instant.EPOCH
           ),
+          "",
           expiresAt
         )
 
@@ -221,6 +281,7 @@ object PlanToken {
             warnings = Nil,
             computedAt = Instant.EPOCH
           ),
+          "",
           expiresAt
         )
 

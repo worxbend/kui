@@ -327,7 +327,8 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
         ProduceRig.Topic,
         List(planned(0, 40L, 40L), planned(1, 12L, 12L)),
         now.plus(PurgeToken.Ttl),
-        "original-topic-uuid"
+        "original-topic-uuid",
+        Caller.name.value
       )
       applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, zeroWidthToken)
       asked <- built.deleter.asked.get
@@ -348,7 +349,8 @@ final class PurgeUseCaseSuite extends KuiIOSuite {
         ProduceRig.Topic,
         List(planned(0, 40L, 40L), planned(1, 10L, 60L)),
         now.plus(PurgeToken.Ttl),
-        "original-topic-uuid"
+        "original-topic-uuid",
+        Caller.name.value
       )
       applied <- built.purge.apply(Caller, ProduceRig.Cluster, ProduceRig.Topic, mixedToken)
       asked <- built.deleter.asked.get

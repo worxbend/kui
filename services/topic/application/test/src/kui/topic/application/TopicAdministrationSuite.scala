@@ -479,7 +479,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
 
     for {
       f <- fixture()
-      legacy <- tokens.mint(cluster, orders, TopicMutation.Delete, legacyDetail, expiresAt)
+      legacy <- tokens.mint(cluster, orders, TopicMutation.Delete, legacyDetail, expiresAt, Caller.name.value)
       answer <- f.admin.applyDelete(Caller, cluster, orders, legacy)
       calls <- f.writer.calls.get
       records <- f.records.get
@@ -648,9 +648,13 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
       recordsAfterReadOnly <- records.get
 
       // Also verify unknown/removed cluster refuses and audits Failed without touching Kafka.
+      // Use a fresh token verifier so single-use redemption from the read-only check does not mask
+      // the unknown-cluster refusal (SEC-11).
       _ <- refs.set(Nil)
-      partMissing <- useCase.applyPartitions(Caller, cluster, orders, partToken)
-      delMissing <- useCase.applyDelete(Caller, cluster, orders, delToken)
+      tokens2 = TopicPlanToken.make[IO](Secret("a key long enough for HMAC-SHA256".getBytes("UTF-8")))
+      useCase2 = TopicAdminUseCase.make[IO](spyAdmin, spyWriter, profileSource, guard, tokens2, logger)
+      partMissing <- useCase2.applyPartitions(Caller, cluster, orders, partToken)
+      delMissing <- useCase2.applyDelete(Caller, cluster, orders, delToken)
       callsAfterMissing <- kafkaCalls.get
       allRecords <- records.get
     } yield {
@@ -770,7 +774,7 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
     malformedPayloads.traverse_ { case (label, payload) =>
       for {
         f <- fixture()
-        signed <- tokens.mint(cluster, orders, TopicMutation.Delete, payload, expiresAt)
+        signed <- tokens.mint(cluster, orders, TopicMutation.Delete, payload, expiresAt, Caller.name.value)
         answer <- f.admin.applyDelete(Caller, cluster, orders, signed)
         calls <- f.writer.calls.get
         audited <- f.records.get
@@ -1082,7 +1086,14 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
     malformedPayloads.traverse_ { case (label, payload) =>
       for {
         f <- fixture()
-        signed <- tokens.mint(cluster, orders, TopicMutation.IncreasePartitions, payload, expiresAt)
+        signed <- tokens.mint(
+          cluster,
+          orders,
+          TopicMutation.IncreasePartitions,
+          payload,
+          expiresAt,
+          Caller.name.value
+        )
         answer <- f.admin.applyPartitions(Caller, cluster, orders, signed)
         calls <- f.writer.calls.get
         audited <- f.records.get
@@ -1117,7 +1128,8 @@ final class TopicAdministrationSuite extends munit.CatsEffectSuite {
           orders,
           TopicMutation.Delete,
           s"delete-v3;$badId;3;false;15",
-          expiresAt
+          expiresAt,
+          Caller.name.value
         )
         applied <- f.admin.applyDelete(Caller, cluster, orders, signed)
         calls <- f.writer.calls.get

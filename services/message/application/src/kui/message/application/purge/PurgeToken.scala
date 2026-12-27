@@ -1,6 +1,7 @@
 package kui.message.application.purge
 
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 
 import scala.annotation.unused
@@ -14,6 +15,7 @@ import kui.kernel.error.{ApplicationError, ErrorCode, FieldError, KuiError}
 import kui.kernel.{ClusterId, Offset, PartitionId, Secret, TopicName}
 import kui.message.application.SignedEnvelope
 import kui.message.domain.PlannedPurge
+import kui.security.RedeemedTokenCache
 
 /** Authenticated payload recovered from a [[PurgeToken]] after HMAC, expiry, cluster, and topic verification.
   *
@@ -55,7 +57,8 @@ trait PurgeToken[F[_]] {
       topic: TopicName,
       partitions: List[PlannedPurge],
       expiresAt: Instant,
-      topicId: String = ""
+      topicId: String = "",
+      principal: String = ""
   ): F[String]
 
   /** Mints a purge token and verifies its encoded length fits within [[maxBytes]], matching the bound
@@ -69,16 +72,17 @@ trait PurgeToken[F[_]] {
       topic: TopicName,
       partitions: List[PlannedPurge],
       expiresAt: Instant,
-      topicId: String = ""
+      topicId: String = "",
+      principal: String = ""
   )(using Functor[F]): F[Either[KuiError, String]] =
-    Functor[F].map(mint(cluster, topic, partitions, expiresAt, topicId)) { encoded =>
+    Functor[F].map(mint(cluster, topic, partitions, expiresAt, topicId, principal)) { encoded =>
       PurgeToken.checkSize(encoded, partitions.size, maxBytes)
     }
 
-  /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster or
-    * topic. `Right` carries the offsets that were signed.
+  /** `Left(KUI-VALIDATION)` for a bad signature, an expired or replayed token, a mismatched principal, or one
+    * minted for another cluster or topic. `Right` carries the offsets that were signed.
     *
-    * The three are deliberately not distinguished in the message: telling a caller which part of a forged
+    * The failures are deliberately not distinguished in the message: telling a caller which part of a forged
     * token was wrong is an oracle.
     */
   def verify(
@@ -86,12 +90,13 @@ trait PurgeToken[F[_]] {
       topic: TopicName,
       token: String,
       now: Instant,
-      topicId: String = ""
+      topicId: String = "",
+      principal: String = ""
   ): F[Either[KuiError, List[PlannedPurge]]]
 
-  /** Verifies length, HMAC signature, expiry, cluster, and topic without requiring the live topic UUID first,
-    * returning both the signed partition plan and the signed `topicId` for caller-side comparison against the
-    * broker.
+  /** Verifies length, HMAC signature, expiry, cluster, topic, principal, and single-use redemption without
+    * requiring the live topic UUID first, returning both the signed partition plan and the signed `topicId`
+    * for caller-side comparison against the broker.
     *
     * The default delegates to [[verify]] with an empty `topicId` and returns `VerifiedPurgeToken(_, "")`
     * solely for source and binary compatibility with legacy test doubles. Implementers supporting topic-UUID
@@ -102,9 +107,10 @@ trait PurgeToken[F[_]] {
       cluster: ClusterId,
       topic: TopicName,
       token: String,
-      now: Instant
+      now: Instant,
+      principal: String = ""
   )(using Functor[F]): F[Either[KuiError, VerifiedPurgeToken]] =
-    Functor[F].map(verify(cluster, topic, token, now, ""))(_.map(VerifiedPurgeToken(_, "")))
+    Functor[F].map(verify(cluster, topic, token, now, "", principal))(_.map(VerifiedPurgeToken(_, "")))
 }
 
 object PurgeToken {
@@ -113,6 +119,7 @@ object PurgeToken {
   val DefaultMaxBytes: Int = SignedEnvelope.DefaultMaxBytes
 
   private val Version: String = "v2"
+  private val VersionV3: String = "v3"
   private val Operation: String = "message.purge"
   private val Field: Char = '|'
   private val Entry: Char = ','
@@ -133,26 +140,31 @@ object PurgeToken {
     private val envelope: SignedEnvelope =
       SignedEnvelope.make(key, maxBytes, "purge token signing key must not be empty")
 
+    // Security (SEC-11): single-use redemption cache prevents replaying a confirmed purge token.
+    private val redeemed: RedeemedTokenCache = new RedeemedTokenCache()
+
     def mint(
         cluster: ClusterId,
         topic: TopicName,
         partitions: List[PlannedPurge],
         expiresAt: Instant,
-        topicId: String
+        topicId: String,
+        principal: String
     ): F[String] =
-      Sync[F].delay(mintSync(cluster, topic, partitions, expiresAt, topicId))
+      Sync[F].delay(mintSync(cluster, topic, partitions, expiresAt, topicId, principal))
 
     override def mintChecked(
         cluster: ClusterId,
         topic: TopicName,
         partitions: List[PlannedPurge],
         expiresAt: Instant,
-        topicId: String
+        topicId: String,
+        principal: String
     )(using @unused F: Functor[F]): F[Either[KuiError, String]] =
       Sync[F].delay {
         for {
           expiresAtMillis <- PurgeToken.validateForMint(partitions, expiresAt)
-          encoded = envelope.sealUtf8(render(cluster, topic, partitions, expiresAtMillis, topicId))
+          encoded = envelope.sealUtf8(render(cluster, topic, partitions, expiresAtMillis, topicId, principal))
           checked <- PurgeToken.checkSize(encoded, partitions.size, maxBytes)
         } yield checked
       }
@@ -162,33 +174,37 @@ object PurgeToken {
         topic: TopicName,
         partitions: List[PlannedPurge],
         expiresAt: Instant,
-        topicId: String
+        topicId: String,
+        principal: String
     ): String =
-      envelope.sealUtf8(render(cluster, topic, partitions, expiresAt.toEpochMilli, topicId))
+      envelope.sealUtf8(render(cluster, topic, partitions, expiresAt.toEpochMilli, topicId, principal))
 
     def verify(
         cluster: ClusterId,
         topic: TopicName,
         token: String,
         now: Instant,
-        topicId: String
+        topicId: String,
+        principal: String
     ): F[Either[KuiError, List[PlannedPurge]]] =
-      Sync[F].delay(verifySync(cluster, topic, token, now, Some(topicId)).map(_.partitions))
+      Sync[F].delay(verifySync(cluster, topic, token, now, Some(topicId), principal).map(_.partitions))
 
     override def verifyClaims(
         cluster: ClusterId,
         topic: TopicName,
         token: String,
-        now: Instant
+        now: Instant,
+        principal: String
     )(using Functor[F]): F[Either[KuiError, VerifiedPurgeToken]] =
-      Sync[F].delay(verifySync(cluster, topic, token, now, None))
+      Sync[F].delay(verifySync(cluster, topic, token, now, None, principal))
 
     private def verifySync(
         cluster: ClusterId,
         topic: TopicName,
         token: String,
         now: Instant,
-        expectedTopicId: Option[String]
+        expectedTopicId: Option[String],
+        principal: String
     ): Either[KuiError, VerifiedPurgeToken] = {
       // Collapse all envelope and claim verification failures into one non-oracular error.
       val verified =
@@ -200,7 +216,9 @@ object PurgeToken {
           _ <- Option.when(
             subject.cluster == cluster.value &&
               subject.topic == topic.value &&
-              expectedTopicId.forall(_ == subject.topicId)
+              expectedTopicId.forall(_ == subject.topicId) &&
+              samePrincipal(principal, parsed.principal) &&
+              redeemed.tryRedeem(token, parsed.expiresAt, now)
           )(())
         } yield VerifiedPurgeToken(parsed.partitions, subject.topicId)
 
@@ -230,8 +248,19 @@ object PurgeToken {
       Nil
     )
 
-  final private case class ParsedPayload(subject: String, partitions: List[PlannedPurge], expiresAt: Instant)
+  final private case class ParsedPayload(
+      subject: String,
+      partitions: List[PlannedPurge],
+      principal: String,
+      expiresAt: Instant
+  )
   final private case class ParsedSubject(cluster: String, topic: String, topicId: String)
+
+  private def samePrincipal(expected: String, actual: String): Boolean =
+    MessageDigest.isEqual(
+      expected.getBytes(StandardCharsets.UTF_8),
+      actual.getBytes(StandardCharsets.UTF_8)
+    )
 
   /** A topic name cannot contain `/` — `TopicName`'s own pattern allows only letters, digits, `.`, `_` and
     * `-` — so a cluster and a topic can be joined without a name chosen to look like a pair confusing them.
@@ -294,15 +323,26 @@ object PurgeToken {
       topic: TopicName,
       partitions: List[PlannedPurge],
       expiresAtMillis: Long,
-      topicId: String
+      topicId: String,
+      principal: String
   ): String = {
     val rendered = partitions
       .sortBy(_.partition.value)
       .map(one => s"${one.partition.value}$Pair${one.lowWatermark.value}$Pair${one.highWatermark.value}")
       .mkString(Entry.toString)
 
-    List(Version, subjectOf(cluster, topic, topicId), Operation, rendered, expiresAtMillis.toString)
-      .mkString(Field.toString)
+    if principal.isEmpty then
+      List(Version, subjectOf(cluster, topic, topicId), Operation, rendered, expiresAtMillis.toString)
+        .mkString(Field.toString)
+    else
+      List(
+        VersionV3,
+        subjectOf(cluster, topic, topicId),
+        Operation,
+        rendered,
+        SignedEnvelope.encodeBase64Url(principal.getBytes(StandardCharsets.UTF_8)),
+        expiresAtMillis.toString
+      ).mkString(Field.toString)
   }
 
   /** Literal single-character splitting keeps `-1` trailing-empty semantics — preserving an empty offsets
@@ -315,7 +355,14 @@ object PurgeToken {
         for {
           expiresAt <- expiry.toLongOption.map(Instant.ofEpochMilli)
           parsed <- parseOffsets(offsets)
-        } yield ParsedPayload(subject, parsed, expiresAt)
+        } yield ParsedPayload(subject, parsed, "", expiresAt)
+      case version :: subject :: operation :: offsets :: principalEncoded :: expiry :: Nil
+          if version == VersionV3 && operation == Operation =>
+        for {
+          principalBytes <- SignedEnvelope.decodeBase64Url(principalEncoded)
+          expiresAt <- expiry.toLongOption.map(Instant.ofEpochMilli)
+          parsed <- parseOffsets(offsets)
+        } yield ParsedPayload(subject, parsed, new String(principalBytes, StandardCharsets.UTF_8), expiresAt)
       case _ => None
     }
 

@@ -14,6 +14,7 @@ import cats.effect.kernel.Sync
 
 import kui.kernel.error.{ApplicationError, FieldError, KuiError}
 import kui.kernel.{ClusterId, Secret}
+import kui.security.RedeemedTokenCache
 import kui.security.audit.MutationKind
 
 /** The token that says "run exactly the statement the operator was shown" (ADR-045).
@@ -54,15 +55,21 @@ import kui.security.audit.MutationKind
 trait KsqlPlanToken[F[_]] {
 
   /** Signs one planned statement. */
-  def mint(cluster: ClusterId, statement: String, expiresAt: Instant): F[String]
+  def mint(cluster: ClusterId, statement: String, expiresAt: Instant, principal: String = ""): F[String]
 
-  /** `Left(KUI-VALIDATION)` for a bad signature, an expired token, or one minted for another cluster or
-    * another statement.
+  /** `Left(KUI-VALIDATION)` for a bad signature, an expired or replayed token, a mismatched principal, or one
+    * minted for another cluster or another statement.
     *
     * The failures are deliberately not distinguished in the message: telling a caller which part of a forged
     * token was wrong is an oracle. The log line distinguishes them; the response does not.
     */
-  def verify(cluster: ClusterId, statement: String, token: String, now: Instant): F[Either[KuiError, Unit]]
+  def verify(
+      cluster: ClusterId,
+      statement: String,
+      token: String,
+      now: Instant,
+      principal: String = ""
+  ): F[Either[KuiError, Unit]]
 }
 
 object KsqlPlanToken {
@@ -70,6 +77,7 @@ object KsqlPlanToken {
   private val Algorithm: String = "HmacSHA256"
   private val Digest: String = "SHA-256"
   private val Version: String = "v1"
+  private val VersionV2: String = "v2"
   private val Separator: Char = '.'
   private val SeparatorPattern: String = Pattern.quote(Separator.toString)
   private val Field: Char = '|'
@@ -108,13 +116,17 @@ object KsqlPlanToken {
     private val keySpec: Option[SecretKeySpec] =
       Option.when(key.value.nonEmpty)(new SecretKeySpec(key.value, Algorithm))
 
-    def mint(cluster: ClusterId, statement: String, expiresAt: Instant): F[String] =
+    // Security (SEC-11): single-use redemption cache prevents replaying a confirmed destructive ksql token.
+    private val redeemed: RedeemedTokenCache = new RedeemedTokenCache()
+
+    def mint(cluster: ClusterId, statement: String, expiresAt: Instant, principal: String): F[String] =
       keySpec match {
         case None =>
           Sync[F].raiseError(new IllegalArgumentException("ksql plan token signing key must not be empty"))
         case Some(spec) =>
           Sync[F].delay {
-            val payloadBytes = render(cluster, statement, expiresAt).getBytes(StandardCharsets.UTF_8)
+            val payloadBytes =
+              render(cluster, statement, expiresAt, principal).getBytes(StandardCharsets.UTF_8)
             s"${encode(payloadBytes)}$Separator${encode(signBytes(spec, payloadBytes))}"
           }
       }
@@ -123,7 +135,8 @@ object KsqlPlanToken {
         cluster: ClusterId,
         statement: String,
         token: String,
-        now: Instant
+        now: Instant,
+        principal: String
     ): F[Either[KuiError, Unit]] =
       if token.length > MaxTokenLength then Sync[F].pure(Left(invalid))
       else
@@ -140,7 +153,7 @@ object KsqlPlanToken {
                       else {
                         val payload = new String(bytes, StandardCharsets.UTF_8)
                         parse(payload) match {
-                          case Some((subject, operation, fingerprint, expiresAt))
+                          case Some((subject, operation, fingerprint, tokenPrincipal, expiresAt))
                               if subject == cluster.value &&
                                 operation == Operation &&
                                 // Constant-time again: the fingerprint is derived from the caller's own
@@ -150,7 +163,9 @@ object KsqlPlanToken {
                                   fingerprint.getBytes(StandardCharsets.UTF_8),
                                   fingerprintOf(statement).getBytes(StandardCharsets.UTF_8)
                                 ) &&
-                                !now.isAfter(expiresAt) =>
+                                samePrincipal(principal, tokenPrincipal) &&
+                                !now.isAfter(expiresAt) &&
+                                redeemed.tryRedeem(token, expiresAt, now) =>
                             Right(())
                           case _ => Left(invalid)
                         }
@@ -193,19 +208,47 @@ object KsqlPlanToken {
   def fingerprintOf(statement: String): String =
     encode(MessageDigest.getInstance(Digest).digest(statement.getBytes(StandardCharsets.UTF_8)))
 
-  private def render(cluster: ClusterId, statement: String, expiresAt: Instant): String =
-    List(Version, cluster.value, Operation, fingerprintOf(statement), expiresAt.toEpochMilli.toString)
-      .mkString(Field.toString)
+  private def samePrincipal(expected: String, actual: String): Boolean =
+    MessageDigest.isEqual(
+      expected.getBytes(StandardCharsets.UTF_8),
+      actual.getBytes(StandardCharsets.UTF_8)
+    )
 
-  /** `(cluster, operation, fingerprint, expiry)`.
+  private def render(cluster: ClusterId, statement: String, expiresAt: Instant, principal: String): String =
+    if principal.isEmpty then
+      List(Version, cluster.value, Operation, fingerprintOf(statement), expiresAt.toEpochMilli.toString)
+        .mkString(Field.toString)
+    else
+      List(
+        VersionV2,
+        cluster.value,
+        Operation,
+        fingerprintOf(statement),
+        encode(principal.getBytes(StandardCharsets.UTF_8)),
+        expiresAt.toEpochMilli.toString
+      ).mkString(Field.toString)
+
+  /** `(cluster, operation, fingerprint, principal, expiry)`.
     *
     * `split(String)` is a regex split and `|` is alternation, so the delimiter is quoted. Quoting rather than
     * using the `Char` overload keeps the `-1` limit, which is what preserves an empty field.
     */
-  private def parse(payload: String): Option[(String, String, String, Instant)] =
+  private def parse(payload: String): Option[(String, String, String, String, Instant)] =
     payload.split(FieldPattern, -1).toList match {
       case version :: cluster :: operation :: fingerprint :: expiry :: Nil if version == Version =>
-        expiry.toLongOption.map(millis => (cluster, operation, fingerprint, Instant.ofEpochMilli(millis)))
+        expiry.toLongOption.map(millis => (cluster, operation, fingerprint, "", Instant.ofEpochMilli(millis)))
+      case version :: cluster :: operation :: fingerprint :: principalEncoded :: expiry :: Nil
+          if version == VersionV2 =>
+        for {
+          principalBytes <- decode(principalEncoded)
+          millis <- expiry.toLongOption
+        } yield (
+          cluster,
+          operation,
+          fingerprint,
+          new String(principalBytes, StandardCharsets.UTF_8),
+          Instant.ofEpochMilli(millis)
+        )
       case _ => None
     }
 }

@@ -114,8 +114,8 @@ object TopicAdminRoutes {
   ): ServerEndpoint[Any, F] =
     secured.withBody(TopicAdminEndpoints.planPartitions)((_, _, _, request) =>
       SecuredRoutes.bodyBytes(request)
-    ) { _ => (_, cluster, topic, request) =>
-      admin.planPartitions(cluster, topic, request.partitions).map(_.map(offerPartitions))
+    ) { principal => (_, cluster, topic, request) =>
+      admin.planPartitions(principal, cluster, topic, request.partitions).map(_.map(offerPartitions))
     }
 
   /** Raise the partition count to exactly what the token names. */
@@ -134,8 +134,8 @@ object TopicAdminRoutes {
       admin: TopicAdminUseCase[F],
       secured: TopicApi.Securing[F]
   ): ServerEndpoint[Any, F] =
-    secured(TopicAdminEndpoints.planDeletion) { _ => (_, cluster, topic) =>
-      admin.planDelete(cluster, topic).map(_.map(offerDeletion))
+    secured(TopicAdminEndpoints.planDeletion) { principal => (_, cluster, topic) =>
+      admin.planDelete(principal, cluster, topic).map(_.map(offerDeletion))
     }
 
   /** Delete exactly the topic the token names. */

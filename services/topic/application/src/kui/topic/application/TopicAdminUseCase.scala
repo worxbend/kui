@@ -127,6 +127,15 @@ trait TopicAdminUseCase[F[_]] {
       target: Int
   ): F[Either[KuiError, Planned[PartitionPlan]]]
 
+  /** Principal-bound [[planPartitions]] (SEC-11). Defaults to [[planPartitions]] for test doubles. */
+  def planPartitions(
+      @scala.annotation.unused principal: Principal,
+      cluster: ClusterId,
+      topic: TopicName,
+      target: Int
+  ): F[Either[KuiError, Planned[PartitionPlan]]] =
+    planPartitions(cluster, topic, target)
+
   /** Raise the partition count to exactly what the token names. */
   def applyPartitions(
       principal: Principal,
@@ -137,6 +146,14 @@ trait TopicAdminUseCase[F[_]] {
 
   /** What deleting this topic would destroy, and whether it would come straight back. Changes nothing. */
   def planDelete(cluster: ClusterId, topic: TopicName): F[Either[KuiError, Planned[DeletionPlan]]]
+
+  /** Principal-bound [[planDelete]] (SEC-11). Defaults to [[planDelete]] for test doubles. */
+  def planDelete(
+      @scala.annotation.unused principal: Principal,
+      cluster: ClusterId,
+      topic: TopicName
+  ): F[Either[KuiError, Planned[DeletionPlan]]] =
+    planDelete(cluster, topic)
 
   /** Delete exactly the topic the token names. */
   def applyDelete(
@@ -351,6 +368,14 @@ object TopicAdminUseCase {
           topic: TopicName,
           target: Int
       ): F[Either[KuiError, Planned[PartitionPlan]]] =
+        planPartitions(Principal.Anonymous, cluster, topic, target)
+
+      override def planPartitions(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName,
+          target: Int
+      ): F[Either[KuiError, Planned[PartitionPlan]]] =
         (for {
           _ <- EitherT(MutationGuard.checkWritable(profiles, cluster, TopicMutation.IncreasePartitions))
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
@@ -361,7 +386,14 @@ object TopicAdminUseCase {
           expiresAt = now.plus(TopicPlanToken.Ttl)
           approval = PartitionApproval.of(detail, plan)
           token <- EitherT.liftF(
-            tokens.mint(cluster, topic, TopicMutation.IncreasePartitions, approval.render, expiresAt)
+            tokens.mint(
+              cluster,
+              topic,
+              TopicMutation.IncreasePartitions,
+              approval.render,
+              expiresAt,
+              principal.name.value
+            )
           )
           _ <- EitherT.liftF(
             MutationGuard.safeLog(
@@ -380,7 +412,16 @@ object TopicAdminUseCase {
       ): F[Either[KuiError, PartitionPlan]] =
         (for {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
-          signed <- EitherT(tokens.verify(cluster, topic, TopicMutation.IncreasePartitions, token, now))
+          signed <- EitherT(
+            tokens.verify(
+              cluster,
+              topic,
+              TopicMutation.IncreasePartitions,
+              token,
+              now,
+              principal.name.value
+            )
+          )
           // A token from before `partitions-v2` verifies (same key, same subject) and then fails to parse
           // here, which is the same answer as a changed precondition: preview again.
           approved <- EitherT.fromEither[F](
@@ -417,6 +458,13 @@ object TopicAdminUseCase {
       // -------------------------------------------------------------------------------------- delete
 
       def planDelete(cluster: ClusterId, topic: TopicName): F[Either[KuiError, Planned[DeletionPlan]]] =
+        planDelete(Principal.Anonymous, cluster, topic)
+
+      override def planDelete(
+          principal: Principal,
+          cluster: ClusterId,
+          topic: TopicName
+      ): F[Either[KuiError, Planned[DeletionPlan]]] =
         (for {
           _ <- EitherT(MutationGuard.checkWritable(profiles, cluster, TopicMutation.Delete))
           detail <- EitherT(admin.detail(cluster, topic)).leftMap(toKui)
@@ -432,7 +480,14 @@ object TopicAdminUseCase {
           expiresAt = now.plus(TopicPlanToken.Ttl)
           approval <- EitherT.fromEither[F](DeleteApproval.of(detail, plan))
           token <- EitherT.liftF(
-            tokens.mint(cluster, topic, TopicMutation.Delete, approval.render, expiresAt)
+            tokens.mint(
+              cluster,
+              topic,
+              TopicMutation.Delete,
+              approval.render,
+              expiresAt,
+              principal.name.value
+            )
           )
           _ <- EitherT.liftF(
             MutationGuard.safeLog(
@@ -451,7 +506,9 @@ object TopicAdminUseCase {
       ): F[Either[KuiError, DeletionPlan]] =
         (for {
           now <- EitherT.liftF(Temporal[F].realTimeInstant)
-          signed <- EitherT(tokens.verify(cluster, topic, TopicMutation.Delete, token, now))
+          signed <- EitherT(
+            tokens.verify(cluster, topic, TopicMutation.Delete, token, now, principal.name.value)
+          )
           // A token from before `delete-v3` verifies (same key, same subject) and then fails to parse
           // here, which is the same answer as a changed precondition: preview again. Such tokens expire
           // within `TopicPlanToken.Ttl` anyway.

@@ -162,7 +162,9 @@ object KsqlUseCases {
                     for {
                       now <- Clock[F].realTimeInstant
                       minted <- binding
-                        .traverse(value => tokens.mint(cluster, value, now.plus(KsqlPlanToken.Ttl)))
+                        .traverse(value =>
+                          tokens.mint(cluster, value, now.plus(KsqlPlanToken.Ttl), principal.name.value)
+                        )
                     } yield StatementPlan(
                       statement,
                       warnings,
@@ -207,7 +209,7 @@ object KsqlUseCases {
             )((profile, clientOpt) =>
               if !profile.configured then notConfigured(cluster).asLeft[KsqlClient[F]].pure[F]
               else
-                confirmed(cluster, statement, token, clientOpt).flatMap {
+                confirmed(principal, cluster, statement, token, clientOpt).flatMap {
                   case Left(refusal) => refusal.asLeft[KsqlClient[F]].pure[F]
                   case Right(_) =>
                     clientOpt.toRight(notWired(cluster)).pure[F]
@@ -329,6 +331,7 @@ object KsqlUseCases {
         * fail on the request after a confirmed one.
         */
       private def confirmed(
+          principal: Principal,
           cluster: ClusterId,
           statement: KsqlStatement,
           token: Option[String],
@@ -349,7 +352,9 @@ object KsqlUseCases {
               describe(cluster, statement, clientOpt).flatMap {
                 case Left(error) => error.asLeft[Unit].pure[F]
                 case Right((_, Some(binding))) =>
-                  Clock[F].realTimeInstant.flatMap(now => tokens.verify(cluster, binding, value, now))
+                  Clock[F].realTimeInstant.flatMap(now =>
+                    tokens.verify(cluster, binding, value, now, principal.name.value)
+                  )
                 case _ =>
                   ApplicationError
                     .Invalid(

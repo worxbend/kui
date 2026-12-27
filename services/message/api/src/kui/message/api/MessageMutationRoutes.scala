@@ -77,8 +77,8 @@ object MessageMutationRoutes {
       purge: PurgeUseCase[F],
       secured: MessageApi.Securing[F]
   ): ServerEndpoint[Any, F] =
-    secured(MessageMutationEndpoints.planPurge) { _ => (_, cluster, topic) =>
-      purge.plan(cluster, topic).map(_.map(offer))
+    secured(MessageMutationEndpoints.planPurge) { principal => (_, cluster, topic) =>
+      purge.plan(principal, cluster, topic).map(_.map(offer))
     }
 
   /** Empty the topic up to exactly the offsets the token names. */
