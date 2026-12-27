@@ -1,6 +1,9 @@
 package kui.identity.application
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
+import java.util.HexFormat
 
 import cats.effect.kernel.{Clock, Sync}
 import cats.syntax.all.*
@@ -11,7 +14,7 @@ import kui.kernel.error.{ApplicationError, KuiError}
 import kui.kernel.{Secret, UserName}
 import kui.security.audit.{AuthAuditSink, AuthenticationEvent, AuthenticationRecord}
 import kui.security.rbac.{IdentityAttributes, Provider, Rbac, SubjectKind}
-import kui.security.{Principal, PrincipalKind}
+import kui.security.{AccountName, Principal, PrincipalKind}
 
 /** What a completed sign-in produces, before anything has been written into a session.
   *
@@ -131,7 +134,9 @@ final class LoginUseCase[F[_]: Sync](
       .defer(
         logger.info(
           Map(
-            "auth.subject" -> IdentityLogSanitizer.sanitize(username),
+            // Security (SEC-22): hash the refused login subject instead of logging raw usernames so
+            // passwords accidentally typed into the username box never enter INFO logs.
+            "auth.subject" -> LoginUseCase.hashedSubject(username),
             "auth.reason" -> reason.label
           )
         )(
@@ -209,7 +214,18 @@ final class LoginUseCase[F[_]: Sync](
 
 object LoginUseCase {
 
+  private val Hex: HexFormat = HexFormat.of()
+
   /** The one sentence a rejected sign-in gets, whatever was actually wrong with it. */
   val Refusal: KuiError =
     ApplicationError.Unauthenticated("that username and password are not right")
+
+  /** Pseudonymous digest for refused login attempts so a password mistyped into the username field never
+    * lands in INFO logs (SEC-22). Uses the first 8 bytes (16 hex chars) of SHA-256 over canonical form.
+    */
+  private[application] def hashedSubject(username: String): String = {
+    val canonical = AccountName.canonical(username)
+    val digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8))
+    s"sha256:${Hex.formatHex(digest, 0, 8)}"
+  }
 }

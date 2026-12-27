@@ -80,6 +80,20 @@ final class ClusterWriteMappingSuite extends ScalaCheckSuite {
     }
   }
 
+  test("propertiesOf blocks raw inline PEM store keys and client.dns.lookup overrides (SEC-19)") {
+    val forbidden = List(
+      "ssl.keystore.key",
+      "ssl.keystore.certificate.chain",
+      "ssl.truststore.certificates",
+      "client.dns.lookup"
+    )
+    forbidden.foreach { key =>
+      val req = validRequest(properties = Map(key -> "injected"))
+      val errors = invalidFields(ClusterWriteMapping.profileOf(ProdId, ProfileVersion.Static, req))
+      assert(errors.nonEmpty, s"expected $key to be rejected")
+    }
+  }
+
   test("securityOf builds SSL with inline truststore, keystore, and verifyHostname flag") {
     val trust = StoreMaterialWrite(Secret("dHJ1c3Q="), Some(Secret("trust-pw")))
     val key = StoreMaterialWrite(Secret("a2V5"), Some(Secret("key-pw")))

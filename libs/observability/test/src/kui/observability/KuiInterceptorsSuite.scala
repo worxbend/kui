@@ -635,6 +635,34 @@ final class KuiInterceptorsSuite extends CatsEffectSuite {
     checkTracers *> checkMeters
   }
 
+  test("server spans strip url.query and query strings from url.full so SQL/filters never leak (SEC-21)") {
+    OtelJavaTestkit.inMemory[IO]().use { testkit =>
+      val telemetry = Telemetry.fromProviders(testkit.tracerProvider, testkit.meterProvider)
+      for {
+        interceptors <- KuiInterceptors.serverInterceptors[IO](telemetry, serviceName)
+        backend = TapirStubInterpreter(interceptors, BackendStub[IO](summon))
+          .whenServerEndpointsRunLogic(endpoints)
+          .backend()
+        resp <- basicRequest
+          .get(uri"http://x/clusters/prod-eu/topics?statement=SELECT+secret_pii&cursor=signed-token-123")
+          .response(asStringAlways)
+          .send(backend)
+        spans <- testkit.finishedSpans
+      } yield {
+        assertEquals(resp.code.code, 200)
+        assert(spans.nonEmpty)
+        spans.foreach { span =>
+          val attrs = span.getAttributes.asMap.asScala.map((k, v) => k.getKey -> v.toString).toMap
+          assert(!attrs.contains("url.query"), s"url.query leaked into span: $attrs")
+          attrs.values.foreach { value =>
+            assert(!value.contains("secret_pii"), s"query leaked into span attribute: $attrs")
+            assert(!value.contains("signed-token-123"), s"cursor leaked into span attribute: $attrs")
+          }
+        }
+      }
+    }
+  }
+
   private def scriptedClockAsync(
       base: Async[IO],
       monotonicNow: Ref[IO, FiniteDuration],

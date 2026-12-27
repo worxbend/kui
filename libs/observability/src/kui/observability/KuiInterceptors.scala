@@ -164,7 +164,19 @@ object KuiInterceptors {
     Otel4sTracingConfig(
       tracer = tracer,
       spanNameFromEndpointAndAttributes = (request, endpoint) => {
-        val base = Otel4sTracingConfig.Defaults.requestAttributes(request)
+        // Security (SEC-21): strip `url.query` and any query component of `url.full` from server
+        // spans so sensitive query parameters (ksqlDB SQL statements, message filters, signed
+        // cursors) never leak into OpenTelemetry trace collectors.
+        val rawBase = Otel4sTracingConfig.Defaults.requestAttributes(request)
+        val sanitized = rawBase.toList.flatMap { attr =>
+          if attr.key.name == "url.query" then None
+          else if attr.key.name == "url.full" then {
+            val text = attr.value.toString
+            val qIdx = text.indexOf('?')
+            Some(Attribute("url.full", if qIdx >= 0 then text.substring(0, qIdx) else text))
+          } else Some(attr)
+        }
+        val base = org.typelevel.otel4s.Attributes.fromSpecific(sanitized)
         val attributes =
           correlationIdOf(request).fold(base)(id => base + Attribute(ContextKeys.CorrelationId, id))
         (endpointCache.get(endpoint).spanName, attributes)

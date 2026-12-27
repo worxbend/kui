@@ -329,10 +329,11 @@ final class LoginUseCaseSuite extends KuiIOSuite {
     }
   }
 
-  test("refused sign-in logs sanitize control characters and cap auth.subject without splitting surrogates") {
+  test("refused sign-in logs hash auth.subject so mistyped passwords never enter INFO logs (SEC-22)") {
     val injected = "alice\r\nforged\t\u001b[31m\u007f\u0085\u009b\u2028\u2029bob"
     // 511 ASCII chars + 2-char surrogate pair = 513 UTF-16 code units; cap at 512 must drop the split pair.
     val overlongWithSurrogate = ("u" * 511) + "\uD83D\uDE00" + "tail"
+    val mistypedPassword = "S3cr3t-Password-Typed-In-Username!"
     val overlongPassword = Secret("x" * (kui.identity.domain.PasswordRules.MaximumLength + 1))
 
     for {
@@ -343,26 +344,26 @@ final class LoginUseCaseSuite extends KuiIOSuite {
       logger <- FakeStructuredLogger[IO]
       login = new LoginUseCase[IO](formConfig(), users, hasher, challenges, audit, logger)
       _ <- login(Credentials("ada", Secret("wrong-password")))
-      _ <- login(Credentials(injected, Secret("wrong-password")))
+      _ <- login(Credentials(mistypedPassword, Secret("wrong-password")))
       _ <- login(Credentials(overlongWithSurrogate, overlongPassword))
       entries <- logger.entries
     } yield {
       val subjects = entries.filter(_.level == "info").flatMap(_.context.get("auth.subject"))
       assertEquals(subjects.size, 3)
-      // Normal single-line username passes through unchanged.
-      assertEquals(subjects.head, "ada")
-      // Control characters (C0, DEL, C1, U+2028, U+2029) are escaped so no raw control chars remain.
+      subjects.foreach { subject =>
+        assert(subject.startsWith("sha256:") && subject.length == 23, subject)
+        assert(!subject.contains("ada"), subject)
+        assert(!subject.contains(mistypedPassword), subject)
+      }
+      // Verify IdentityLogSanitizer directly still escapes control characters and caps without splitting surrogates.
+      val sanitizedInjected = IdentityLogSanitizer.sanitize(injected)
       assertEquals(
-        subjects(1),
+        sanitizedInjected,
         "alice\\r\\nforged\\t\\u001b[31m\\u007f\\u0085\\u009b\\u2028\\u2029bob"
       )
-      assert(
-        !subjects(1).exists(c => Character.isISOControl(c) || c == '\u2028' || c == '\u2029'),
-        subjects(1)
-      )
-      // Overlong username is capped at 512 with truncation suffix and no dangling high surrogate.
-      assertEquals(subjects(2), ("u" * 511) + "...(truncated)")
-      assert(!subjects(2).exists(Character.isHighSurrogate), subjects(2))
+      val sanitizedOverlong = IdentityLogSanitizer.sanitize(overlongWithSurrogate)
+      assertEquals(sanitizedOverlong, ("u" * 511) + "...(truncated)")
+      assert(!sanitizedOverlong.exists(Character.isHighSurrogate), sanitizedOverlong)
     }
   }
 }

@@ -236,4 +236,18 @@ final class LoggingKsqlStatementSinkSuite extends CatsEffectSuite {
       assertEquals(entries.head.detail.get(LoggingKsqlStatementSink.DestructiveDetail), Some("false"))
     }
   }
+
+  test("redacts DEFINE secret variables and embedded JDBC/URL credentials in WITH clauses (SEC-19)") {
+    val defineSql = "DEFINE db_password = 'define-secret-canary';"
+    val jdbcSql =
+      "CREATE SOURCE CONNECTOR pg WITH ('connection.url' = 'jdbc:postgresql://admin:jdbc-pass-canary@db.internal:5432/orders');"
+
+    val redactedDefine = KsqlStatementRedactor.redact(defineSql)
+    assertEquals(redactedDefine, "DEFINE db_password = '***';")
+    assert(!redactedDefine.contains("define-secret-canary"), redactedDefine)
+
+    val redactedJdbc = KsqlStatementRedactor.redact(jdbcSql)
+    assert(!redactedJdbc.contains("jdbc-pass-canary"), redactedJdbc)
+    assert(redactedJdbc.contains("jdbc:postgresql://***@db.internal:5432/orders"), redactedJdbc)
+  }
 }

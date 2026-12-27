@@ -2,16 +2,17 @@ package kui.ksql.infrastructure
 
 import scala.annotation.tailrec
 
-import kui.config.ClientPropertyOverrides
+import kui.config.{ClientPropertyOverrides, SafeUrl}
 
 /** Lexer-aware secret redaction for ksqlDB statements before they enter the audit log.
   *
   * ksqlDB statements can carry inline credentials in connector property maps (`CREATE SOURCE/SINK CONNECTOR
-  * ... WITH ('connection.password' = '...', 'sasl.jaas.config' = '...')`) and session overrides (`SET
-  * 'ksql.schema.registry.basic.auth.user.info' = 'user:secret';`). This pass scans SQL tokens — respecting
-  * single/double/backtick quotes, SQL doubled-quote escapes (`''`), and `--` / `/* ... */` comments — and
-  * replaces only the single-quoted literal values assigned to secret-matching keys inside `WITH (...)` and
-  * `SET <key> = '<value>'` clauses with `'***'`. Non-secret statements are returned verbatim.
+  * ... WITH ('connection.password' = '...', 'sasl.jaas.config' = '...')`), session overrides (`SET
+  * 'ksql.schema.registry.basic.auth.user.info' = 'user:secret';`), session variables (`DEFINE secret_key =
+  * '...';`), and embedded URL/JDBC credentials (`WITH ('connection.url' =
+  * 'jdbc:postgresql://user:pass@...')`). This pass scans SQL tokens — respecting single/double/backtick
+  * quotes, SQL doubled-quote escapes (`''`), and `--` / `/* ... */` comments — and redacts both secret-key
+  * values and URL/JDBC credentials (SEC-19).
   */
 object KsqlStatementRedactor {
 
@@ -23,28 +24,28 @@ object KsqlStatementRedactor {
     case Punct(start: Int, end: Int, ch: Char)
   }
 
-  final private case class Span(start: Int, end: Int)
+  final private case class Replacement(start: Int, end: Int, text: String)
 
   def redact(statement: String): String = {
     val tokens = tokenize(statement)
-    val spans = collectSecretValueSpans(tokens)
-    if spans.isEmpty then statement
-    else applyRedactions(statement, spans)
+    val replacements = collectRedactions(tokens, statement)
+    if replacements.isEmpty then statement
+    else applyRedactions(statement, replacements)
   }
 
-  private def applyRedactions(statement: String, spans: Vector[Span]): String = {
+  private def applyRedactions(statement: String, replacements: Vector[Replacement]): String = {
     val builder = new java.lang.StringBuilder(statement.length)
 
     @tailrec
     def loop(index: Int, cursor: Int): String =
-      if index >= spans.length then {
+      if index >= replacements.length then {
         val _ = builder.append(statement, cursor, statement.length)
         builder.toString
       } else {
-        val span = spans(index)
-        val _ = builder.append(statement, cursor, span.start)
-        val _ = builder.append(RedactedLiteral)
-        loop(index + 1, span.end)
+        val rep = replacements(index)
+        val _ = builder.append(statement, cursor, rep.start)
+        val _ = builder.append(rep.text)
+        loop(index + 1, rep.end)
       }
 
     loop(0, 0)
@@ -60,8 +61,25 @@ object KsqlStatementRedactor {
   private def isSecretProperty(name: String): Boolean =
     ClientPropertyOverrides.isSecretKey(name)
 
-  private def collectSecretValueSpans(tokens: Vector[Token]): Vector[Span] = {
-    val acc = Vector.newBuilder[Span]
+  private def recordValueRedaction(
+      acc: scala.collection.mutable.Builder[Replacement, Vector[Replacement]],
+      statement: String,
+      name: String,
+      vStart: Int,
+      vEnd: Int
+  ): Unit =
+    if isSecretProperty(name) then {
+      val _ = acc.addOne(Replacement(vStart, vEnd, RedactedLiteral))
+    } else {
+      val rawLiteral = statement.substring(vStart, vEnd)
+      val redacted = SafeUrl.redactUserInfo(rawLiteral)
+      if redacted != rawLiteral then {
+        val _ = acc.addOne(Replacement(vStart, vEnd, redacted))
+      }
+    }
+
+  private def collectRedactions(tokens: Vector[Token], statement: String): Vector[Replacement] = {
+    val acc = Vector.newBuilder[Replacement]
 
     @tailrec
     def scanWithClause(index: Int, depth: Int): Int =
@@ -76,9 +94,7 @@ object KsqlStatementRedactor {
           case candidate if depth == 1 && index + 2 < tokens.length =>
             (keyName(candidate), tokens(index + 1), tokens(index + 2)) match {
               case (Some(name), Token.Punct(_, _, '='), Token.Quoted(vStart, vEnd, _, '\'')) =>
-                if isSecretProperty(name) then {
-                  val _ = acc.addOne(Span(vStart, vEnd))
-                }
+                recordValueRedaction(acc, statement, name, vStart, vEnd)
                 scanWithClause(index + 3, depth)
               case _ =>
                 scanWithClause(index + 1, depth)
@@ -88,16 +104,16 @@ object KsqlStatementRedactor {
         }
 
     @tailrec
-    def scan(index: Int): Vector[Span] =
+    def scan(index: Int): Vector[Replacement] =
       if index >= tokens.length then acc.result()
       else
         tokens(index) match {
-          case Token.Word(_, _, raw) if raw.equalsIgnoreCase("SET") && index + 3 < tokens.length =>
+          case Token.Word(_, _, raw)
+              if (raw
+                .equalsIgnoreCase("SET") || raw.equalsIgnoreCase("DEFINE")) && index + 3 < tokens.length =>
             (keyName(tokens(index + 1)), tokens(index + 2), tokens(index + 3)) match {
               case (Some(name), Token.Punct(_, _, '='), Token.Quoted(vStart, vEnd, _, '\'')) =>
-                if isSecretProperty(name) then {
-                  val _ = acc.addOne(Span(vStart, vEnd))
-                }
+                recordValueRedaction(acc, statement, name, vStart, vEnd)
                 scan(index + 4)
               case _ =>
                 scan(index + 1)

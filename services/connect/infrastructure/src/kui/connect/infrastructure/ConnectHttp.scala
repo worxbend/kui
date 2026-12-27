@@ -311,7 +311,7 @@ final class ConnectHttp[F[_]: Async](
       ),
       state = ConnectorState(state),
       workerId = text(connectorNode.get[String]("worker_id").toOption),
-      trace = text(connectorNode.get[String]("trace").toOption),
+      trace = sanitizeTrace(connectorNode.get[String]("trace").toOption),
       tasks = tasks
     )
 
@@ -338,7 +338,7 @@ final class ConnectHttp[F[_]: Async](
                 id = id,
                 state = ConnectorState(state),
                 workerId = text(cursor.get[String]("worker_id").toOption),
-                trace = text(cursor.get[String]("trace").toOption)
+                trace = sanitizeTrace(cursor.get[String]("trace").toOption)
               )
             }
             .map(_.sortBy(_.id.value))
@@ -351,6 +351,16 @@ final class ConnectHttp[F[_]: Async](
     * would put an empty sentence under a healthy connector.
     */
   private def text(raw: Option[String]): Option[String] = raw.map(_.trim).filter(_.nonEmpty)
+
+  /** Security (SEC-26): cap Connect worker/task stack traces and redact embedded URL/JDBC credentials
+    * (`scheme://user:pass@`) before surfacing them to clients.
+    */
+  private def sanitizeTrace(raw: Option[String]): Option[String] =
+    text(raw).map { value =>
+      val redacted = kui.config.SafeUrl.redactUserInfo(value)
+      if redacted.length <= ConnectHttp.MaxTraceChars then redacted
+      else redacted.take(ConnectHttp.MaxTraceChars) + "\n...(truncated)"
+    }
 
   private def get(uri: Uri, connector: Option[ConnectorName] = None): F[Either[KuiError, String]] =
     send(basicRequest.get(uri), connector)
@@ -506,6 +516,9 @@ object ConnectHttp {
 
   /** Maximum length for an upstream Kafka Connect error message reflected into a `KuiError`. */
   private[infrastructure] val MaxErrorDetailLength: Int = 512
+
+  /** Maximum length for a Connect worker or task stack trace returned to callers (SEC-26). */
+  private[infrastructure] val MaxTraceChars: Int = 8192
 
   /** The one path segment every request in this file starts from. */
   val ConnectorsPath: String = "connectors"
