@@ -10,6 +10,7 @@ import cats.effect.testkit.TestControl
 import munit.CatsEffectSuite
 import org.typelevel.log4cats.StructuredLogger
 
+import kui.kernel.UserName
 import kui.security.Principal
 import kui.testkit.fakes.FakeStructuredLogger
 
@@ -83,6 +84,7 @@ final class SessionSweepSuite extends CatsEffectSuite {
           def get(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
           def rotate(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
           def delete(id: SessionId): IO[Unit] = IO.unit
+          def deleteByUser(user: UserName): IO[Unit] = IO.unit
           def retire(id: SessionId, now: Instant): IO[Unit] = IO.unit
           def isRetired(id: SessionId, now: Instant): IO[Boolean] = IO.pure(false)
           def sweep(now: Instant): IO[Int] =
@@ -143,6 +145,7 @@ final class SessionSweepSuite extends CatsEffectSuite {
           def get(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
           def rotate(id: SessionId, now: Instant): IO[Option[Session]] = IO.pure(None)
           def delete(id: SessionId): IO[Unit] = IO.unit
+          def deleteByUser(user: UserName): IO[Unit] = IO.unit
           def retire(id: SessionId, now: Instant): IO[Unit] = IO.unit
           def isRetired(id: SessionId, now: Instant): IO[Boolean] = IO.pure(false)
           def sweep(now: Instant): IO[Int] =

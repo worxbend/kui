@@ -102,6 +102,25 @@ final class CorsSuite extends CatsEffectSuite {
     }
   }
 
+  test("SEC-16: preflight enforces explicit allowed headers instead of reflecting arbitrary request headers") {
+    TestServer.resource(List(ping), cors = allowed).use { server =>
+      server
+        .request(
+          basicRequest
+            .method(Method.OPTIONS, server.at("/ping"))
+            .header("Origin", "https://console.example.com")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "X-Evil-Header, Content-Type")
+        )
+        .map { response =>
+          val allowHeaders = response.header("Access-Control-Allow-Headers").getOrElse("")
+          assert(!allowHeaders.contains("X-Evil-Header"), s"arbitrary header was reflected: $allowHeaders")
+          assert(allowHeaders.contains("Content-Type"), allowHeaders)
+          assert(allowHeaders.contains("X-Csrf-Token"), allowHeaders)
+        }
+    }
+  }
+
   /** A YAML file on disk, because the loader takes paths and this suite needs exactly one file. */
   private def writeYaml(contents: String): java.nio.file.Path = {
     val directory = java.nio.file.Files.createTempDirectory("kui-cors")

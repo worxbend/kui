@@ -309,4 +309,28 @@ final class InMemorySessionStoreSuite extends CatsEffectSuite {
       }
     }
   }
+
+  test("SEC-14: deleteByUser revokes all authenticated sessions for the user without affecting others") {
+    val t0 = java.time.Instant.parse("2026-09-04T09:00:00Z")
+    val alice = Principal(kui.kernel.UserName.unsafe("Alice"), Set.empty, kui.security.PrincipalKind.Session)
+    val bob = Principal(kui.kernel.UserName.unsafe("bob"), Set.empty, kui.security.PrincipalKind.Session)
+    InMemorySessionStore.resource[IO](shortConfig).use { sessions =>
+      for {
+        a1 <- sessions.create(alice, t0)
+        a2 <- sessions.create(alice, t0)
+        b1 <- sessions.create(bob, t0)
+        anon <- sessions.create(Principal.Anonymous, t0)
+        _ <- sessions.deleteByUser(kui.kernel.UserName.unsafe("alice"))
+        gotA1 <- sessions.get(a1.id, t0)
+        gotA2 <- sessions.get(a2.id, t0)
+        gotB1 <- sessions.get(b1.id, t0)
+        gotAnon <- sessions.get(anon.id, t0)
+      } yield {
+        assertEquals(gotA1, None)
+        assertEquals(gotA2, None)
+        assert(gotB1.isDefined)
+        assert(gotAnon.isDefined)
+      }
+    }
+  }
 }

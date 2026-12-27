@@ -9,8 +9,8 @@ import scala.collection.immutable.TreeMap
 import cats.effect.kernel.{Async, Ref, Resource, Sync}
 import cats.syntax.all.*
 
-import kui.kernel.Secret
-import kui.security.{Principal, PrincipalKind}
+import kui.kernel.{Secret, UserName}
+import kui.security.{AccountName, Principal, PrincipalKind}
 
 /** The M0–M5 [[SessionStore]] adapter: everything lives in one process's heap, guarded by one lock-free
   * [[Ref]] (ADR-019).
@@ -47,6 +47,22 @@ object InMemorySessionStore {
       sessions.get(id).fold(this) { case (seq, _) =>
         Pool(sessions - id, order - seq)
       }
+
+    def removeByCanonicalUser(canonical: String): Pool = {
+      val remainingSessions = Map.newBuilder[SessionId, (Long, Session)]
+      val remainingOrder = TreeMap.newBuilder[Long, SessionId]
+      var removed = 0
+      val iter = sessions.iterator
+      while iter.hasNext do {
+        val entry = iter.next()
+        if AccountName.canonical(entry._2._2.principal.name.value) == canonical then removed += 1
+        else {
+          remainingSessions += entry
+          remainingOrder += (entry._2._1 -> entry._1)
+        }
+      }
+      if removed == 0 then this else Pool(remainingSessions.result(), remainingOrder.result())
+    }
 
     def put(session: Session, seq: Long, maxSessions: Int): Pool = {
       val withoutOld = remove(session.id)
@@ -260,6 +276,11 @@ object InMemorySessionStore {
 
     def delete(id: SessionId): F[Unit] =
       ref.update(remove(_, id))
+
+    def deleteByUser(user: UserName): F[Unit] = {
+      val canonical = AccountName.canonical(user.value)
+      ref.update(state => state.copy(authenticated = state.authenticated.removeByCanonicalUser(canonical)))
+    }
 
     def retire(id: SessionId, now: Instant): F[Unit] =
       ref.update(retireState(_, id, now))

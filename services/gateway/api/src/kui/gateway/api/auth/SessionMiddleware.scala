@@ -385,6 +385,20 @@ object SessionMiddleware {
       sameSite = Some(Cookie.SameSite.Lax)
     )
 
+  /** Emits an expired `Set-Cookie: kui_session=; Max-Age=0` header so browsers drop the session cookie
+    * immediately on `POST /api/v1/auth/logout` (SEC-14).
+    */
+  def clearCookie(basePath: String, secure: Boolean): CookieWithMeta =
+    CookieWithMeta.unsafeApply(
+      name = CookieName,
+      value = "",
+      maxAge = Some(0L),
+      path = Some(if basePath.isEmpty then "/" else s"$basePath/"),
+      secure = secure,
+      httpOnly = true,
+      sameSite = Some(Cookie.SameSite.Lax)
+    )
+
   // -----------------------------------------------------------------------------------------------
   // 1. Attach a session, ahead of any endpoint's own input decoding.
   // -----------------------------------------------------------------------------------------------

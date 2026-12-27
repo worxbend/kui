@@ -182,10 +182,17 @@ object AuthEndpoints {
       .summary("Clears the session cookie")
       .tag("auth")
 
+  /** [[logout]] with the expired `Set-Cookie: kui_session=; Max-Age=0` header emitted by the server (SEC-14).
+    * Server-side and OpenAPI only, matching [[loginWithSession]] so browser fetch clients built from
+    * [[logout]] do not fail on the forbidden `Set-Cookie` response header.
+    */
+  val logoutWithSession: PublicEndpoint[Unit, ErrorEnvelope, CookieValueWithMeta, Any] =
+    logout.out(setCookie(SessionCookie))
+
   /** For the published OpenAPI document, which describes what the *server* sends — so the cookie-bearing
-    * value is the one listed. `oidcCallback` keeps its cookie output on the single value it has, because
+    * values are the ones listed. `oidcCallback` keeps its cookie output on the single value it has, because
     * nothing decodes that response in a script: it is a redirect the browser follows.
     */
   val all: List[AnyEndpoint] =
-    List(me, settings, loginWithSession, changePassword, oidcStart, oidcCallback, logout)
+    List(me, settings, loginWithSession, changePassword, oidcStart, oidcCallback, logoutWithSession)
 }

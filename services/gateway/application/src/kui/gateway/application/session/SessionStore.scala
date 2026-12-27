@@ -4,6 +4,7 @@ import java.time.Instant
 
 import scala.concurrent.duration.FiniteDuration
 
+import kui.kernel.UserName
 import kui.security.Principal
 
 /** How the gateway remembers a browser between requests (ADR-019).
@@ -31,6 +32,11 @@ trait SessionStore[F[_]] {
 
   /** Removes a session outright. What `POST /api/v1/auth/logout` calls. */
   def delete(id: SessionId): F[Unit]
+
+  /** Removes every authenticated session belonging to `user` (case-insensitive canonical account match).
+    * Called after password changes (SEC-14) so stolen or parallel sessions are revoked immediately.
+    */
+  def deleteByUser(user: UserName): F[Unit]
 
   /** Invalidates a pre-login id and remembers its retirement for a bounded grace period. Late requests must
     * not mint a cookie that overwrites the replacement authenticated session.

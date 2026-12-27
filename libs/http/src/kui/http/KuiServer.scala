@@ -27,6 +27,7 @@ import io.netty.handler.codec.http.{
   HttpVersion,
   LastHttpContent
 }
+import io.netty.handler.timeout.{IdleState, IdleStateEvent, IdleStateHandler}
 import io.netty.util.ReferenceCountUtil
 import org.typelevel.log4cats.StructuredLogger
 import sttp.capabilities.fs2.Fs2Streams
@@ -66,6 +67,14 @@ object KuiServer {
     * `SecuredRoutes.withBody` or public login routes).
     */
   val DefaultMaxRequestBodyBytes: Long = 16L * 1024L * 1024L
+
+  /** Tighter body ceiling for unauthenticated credential routes (`/auth/login`, `/auth/password`, SEC-16). */
+  val AuthMaxRequestBodyBytes: Long = 32L * 1024L
+
+  /** Reader-idle timeout closing stalled or slowloris connections that send no bytes while not inside an
+    * active outbound streaming response (SEC-16).
+    */
+  val DefaultReaderIdleTimeout: FiniteDuration = 60.seconds
 
   /** How long a request may take before Netty stops waiting for the handler and closes the connection.
     *
@@ -156,6 +165,11 @@ object KuiServer {
             // enforce the inbound request body byte ceiling before HttpStreamsServerHandler buffers bodies.
             NettyConfig.defaultInitPipeline(config)(pipeline, handler)
             val codecName = pipeline.context(classOf[HttpServerCodec]).name()
+            val _ = pipeline.addBefore(
+              codecName,
+              "readerIdleStateHandler",
+              new IdleStateHandler(DefaultReaderIdleTimeout.toSeconds.toInt, 0, 0)
+            )
             val _ = pipeline.replace(
               classOf[HttpServerCodec],
               codecName,
@@ -190,6 +204,13 @@ object KuiServer {
     } yield ServerBinding(binding.hostName, binding.port, basePath)
   }
 
+  private[http] def effectiveMaxRequestBodyBytes(rawUri: String, defaultMax: Long): Long = {
+    val path = rawUri.takeWhile(c => c != '?' && c != '#').reverse.dropWhile(_ == '/').reverse
+    if path.endsWith("/api/v1/auth/login") || path.endsWith("/api/v1/auth/password") then
+      math.min(defaultMax, AuthMaxRequestBodyBytes)
+    else defaultMax
+  }
+
   /** Enforces a hard inbound request body byte limit directly after `HttpServerCodec`, rejecting both
     * oversized `Content-Length` headers and chunked streams with `413 Payload Too Large` before downstream
     * handlers buffer the request body while preserving HTTP/1.1 exchange boundaries across `1xx` interim
@@ -197,6 +218,17 @@ object KuiServer {
     */
   final private class RequestBodyLimitHandler(maxRequestBodyBytes: Long) extends ChannelDuplexHandler {
     private val state = new AtomicReference[ChannelState](ChannelState.Initial)
+
+    override def userEventTriggered(ctx: ChannelHandlerContext, evt: AnyRef): Unit =
+      evt match {
+        case idle: IdleStateEvent if idle.state() == IdleState.READER_IDLE =>
+          // Security (SEC-16): close idle / slowloris connections while preserving active outbound SSE streams.
+          if !state.get().finalResponseStarted then {
+            val _ = ctx.close()
+          }
+        case _ =>
+          val _ = ctx.fireUserEventTriggered(evt)
+      }
 
     override def channelRead(ctx: ChannelHandlerContext, msg: AnyRef): Unit = {
       val current = state.get()
@@ -207,10 +239,14 @@ object KuiServer {
             case full: FullHttpRequest => full.content().readableBytes().toLong
             case _ => 0L
           }
-          current.onRequest(request.protocolVersion(), declaredLength, inlineBytes, maxRequestBodyBytes)
+          val requestLimit = effectiveMaxRequestBodyBytes(request.uri(), maxRequestBodyBytes)
+          current.onRequest(request.protocolVersion(), declaredLength, inlineBytes, requestLimit)
 
         case content: HttpContent =>
-          current.onContent(content.content().readableBytes().toLong, maxRequestBodyBytes)
+          current.onContent(
+            content.content().readableBytes().toLong,
+            current.activeLimit(maxRequestBodyBytes)
+          )
 
         case _ =>
           current.onOtherRead
@@ -326,8 +362,11 @@ object KuiServer {
       requestsForwarded: Long,
       responsesCompleted: Long,
       finalResponseStarted: Boolean,
-      rejection: RejectionState
+      rejection: RejectionState,
+      requestBodyLimit: Option[Long] = None
   ) {
+
+    def activeLimit(defaultMax: Long): Long = requestBodyLimit.getOrElse(defaultMax)
 
     def isDrained(afterCompletedCount: Long): Boolean =
       responsesCompleted >= afterCompletedCount && !finalResponseStarted
@@ -348,7 +387,8 @@ object KuiServer {
           copy(
             bytesRead = inlineBytes,
             protocolVersion = version,
-            requestsForwarded = requestsForwarded + 1L
+            requestsForwarded = requestsForwarded + 1L,
+            requestBodyLimit = Some(maxRequestBodyBytes)
           ),
           ReadAction.Forward
         )

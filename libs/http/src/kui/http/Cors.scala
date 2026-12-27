@@ -29,6 +29,21 @@ object Cors {
   val AllowedMethods: List[Method] =
     List(Method.GET, Method.POST, Method.PUT, Method.PATCH, Method.DELETE, Method.HEAD, Method.OPTIONS)
 
+  /** Explicit request header allowlist for cross-origin calls (SEC-16). Replaces arbitrary header reflection
+    * (`reflectHeaders`) so cross-origin preflights only approve headers KUI's API actually consumes.
+    */
+  val AllowedHeaders: List[String] =
+    List(
+      "Content-Type",
+      "X-Csrf-Token",
+      "Accept",
+      "If-Match",
+      "If-None-Match",
+      "Last-Event-ID",
+      "Authorization",
+      "X-Kui-Correlation-Id"
+    )
+
   /** The interceptor, or `None` when CORS is off.
     *
     * `None` rather than a permissive interceptor is deliberate: a disabled configuration must add no CORS
@@ -50,7 +65,7 @@ object Cors {
         // the pairing that `*` would make unsafe, and the reason `*` is refused at load time.
         .allowCredentials
         .allowMethods(AllowedMethods*)
-        .reflectHeaders
+        .allowHeaders(AllowedHeaders*)
         .exposeNoHeaders
 
       Some(CORSInterceptor.customOrThrow[F](corsConfig))

@@ -236,6 +236,12 @@ final class SessionMiddlewareSuite extends KuiIOSuite {
         revoked <- server.sessions.get(SessionId.unsafe(cookie.split('=').last), Instant.now())
       } yield {
         assertEquals(loggedOut.code.code, 200, loggedOut.body)
+        // Security (SEC-14): logout must emit Set-Cookie: kui_session=; Max-Age=0 to expire the browser cookie.
+        val clearedCookie = loggedOut.headers.filter(_.is("Set-Cookie")).map(_.value)
+        assert(
+          clearedCookie.exists(v => v.startsWith(s"${SessionMiddleware.CookieName}=;") && v.contains("Max-Age=0")),
+          s"expected expired session cookie on logout, got: $clearedCookie"
+        )
         assertEquals(revoked, None, "the session survived the logout that was supposed to delete it")
         // The old session is gone; a request that presents its cookie again gets a *new* anonymous
         // session rather than an error — anonymous mode has nothing to fail on, and a fresh session is

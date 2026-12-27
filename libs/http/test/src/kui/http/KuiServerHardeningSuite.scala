@@ -538,6 +538,25 @@ final class KuiServerHardeningSuite extends CatsEffectSuite {
       }
   }
 
+  test("SEC-16: auth login and password endpoints enforce a tight 32 KiB body ceiling") {
+    assertEquals(
+      KuiServer.effectiveMaxRequestBodyBytes("/api/v1/auth/login", KuiServer.DefaultMaxRequestBodyBytes),
+      KuiServer.AuthMaxRequestBodyBytes
+    )
+    assertEquals(
+      KuiServer.effectiveMaxRequestBodyBytes("/kui/api/v1/auth/password?x=1", KuiServer.DefaultMaxRequestBodyBytes),
+      KuiServer.AuthMaxRequestBodyBytes
+    )
+    assertEquals(
+      KuiServer.effectiveMaxRequestBodyBytes("/api/v1/clusters/local/topics", KuiServer.DefaultMaxRequestBodyBytes),
+      KuiServer.DefaultMaxRequestBodyBytes
+    )
+    assertEquals(
+      KuiServer.effectiveMaxRequestBodyBytes("/api/v1/auth/login", 1024L),
+      1024L
+    )
+  }
+
   private def syncThrowingLogger: StructuredLogger[IO] =
     new StructuredLogger[IO] {
       private def boom: IO[Unit] = throw new IllegalStateException("sync logger throw")

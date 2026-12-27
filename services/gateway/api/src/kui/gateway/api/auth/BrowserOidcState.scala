@@ -51,6 +51,10 @@ final class BrowserOidcState[F[_]: Sync] private (
         }
       }
     }
+
+  /** Drops any pending OIDC login state bound to `session` (called on logout, SEC-14). */
+  def clear(session: SessionId): F[Unit] =
+    pending.update(_.remove(session))
 }
 
 object BrowserOidcState {

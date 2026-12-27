@@ -70,7 +70,12 @@ object AuthRoutes {
       identity: Option[ServiceClient[F]],
       basePath: String,
       secureCookies: Boolean,
-      limiter: EdgeRateLimiter[F],
+      // Security (SEC-16): isolate per-IP, per-username, password-change, and OIDC rate-limit tables so
+      // flooding random usernames cannot evict or exhaust IP/OIDC buckets.
+      loginIpLimiter: EdgeRateLimiter[F],
+      loginUserLimiter: EdgeRateLimiter[F],
+      passwordIpLimiter: EdgeRateLimiter[F],
+      oidcLimiter: EdgeRateLimiter[F],
       oidcStates: BrowserOidcState[F],
       canonicalTrustedProxies: Set[String]
   )
@@ -96,12 +101,16 @@ object AuthRoutes {
       loginLimiter: Option[EdgeRateLimiter[F]] = None,
       oidcStates: Option[BrowserOidcState[F]] = None
   ): List[ServerEndpoint[Any, F]] = {
+    val ipLimiter = loginLimiter.getOrElse(EdgeRateLimiter.unsafe[F]())
     val ctx = AuthContext(
       store = store,
       identity = identity,
       basePath = basePath,
       secureCookies = secureCookies,
-      limiter = loginLimiter.getOrElse(EdgeRateLimiter.unsafe[F]()),
+      loginIpLimiter = ipLimiter,
+      loginUserLimiter = EdgeRateLimiter.unsafe[F](),
+      passwordIpLimiter = EdgeRateLimiter.unsafe[F](),
+      oidcLimiter = EdgeRateLimiter.unsafe[F](),
       oidcStates = oidcStates.getOrElse(new BrowserOidcState[F]),
       canonicalTrustedProxies = ClientAddress.canonicalize(auth.trustedProxies)
     )
@@ -113,11 +122,12 @@ object AuthRoutes {
       changePassword[F](ctx),
       oidcStart[F](ctx),
       oidcCallback[F](ctx),
-      logout[F](store)
+      logout[F](ctx)
     )
   }
 
-  /** Pure `F`-allocated factory owning its own [[EdgeRateLimiter]] and [[BrowserOidcState]]. */
+  /** Pure `F`-allocated factory owning its own isolated [[EdgeRateLimiter]] tables and [[BrowserOidcState]].
+    */
   def make[F[_]: Sync](
       store: SessionStore[F],
       policy: RbacPolicy = RbacPolicy.Disabled,
@@ -127,18 +137,34 @@ object AuthRoutes {
       secureCookies: Boolean = true
   ): F[List[ServerEndpoint[Any, F]]] =
     for {
-      loginLimiter <- EdgeRateLimiter.make[F]()
+      loginIpLimiter <- EdgeRateLimiter.make[F]()
+      loginUserLimiter <- EdgeRateLimiter.make[F]()
+      passwordIpLimiter <- EdgeRateLimiter.make[F]()
+      oidcLimiter <- EdgeRateLimiter.make[F]()
       oidcStates <- BrowserOidcState.make[F]()
-    } yield apply[F](
-      store,
-      policy,
-      auth,
-      identity,
-      basePath,
-      secureCookies,
-      Some(loginLimiter),
-      Some(oidcStates)
-    )
+    } yield {
+      val ctx = AuthContext(
+        store = store,
+        identity = identity,
+        basePath = basePath,
+        secureCookies = secureCookies,
+        loginIpLimiter = loginIpLimiter,
+        loginUserLimiter = loginUserLimiter,
+        passwordIpLimiter = passwordIpLimiter,
+        oidcLimiter = oidcLimiter,
+        oidcStates = oidcStates,
+        canonicalTrustedProxies = ClientAddress.canonicalize(auth.trustedProxies)
+      )
+      List(
+        me[F](policy, auth),
+        settings[F](auth, policy),
+        login[F](ctx),
+        changePassword[F](ctx),
+        oidcStart[F](ctx),
+        oidcCallback[F](ctx),
+        logout[F](ctx)
+      )
+    }
 
   // -----------------------------------------------------------------------------------------------
   // Reads, answered from this process alone
@@ -178,12 +204,15 @@ object AuthRoutes {
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (credentials, req) =>
-        withinRateLimit[F, (LoginResponse, Option[CookieValueWithMeta])](
-          ctx.limiter,
+        withinRateLimits[F, (LoginResponse, Option[CookieValueWithMeta])](
           req,
           List(
-            s"login:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" -> MaxLoginAttemptsPerIp,
-            loginUserKey(credentials.username) -> MaxLoginAttemptsPerUser
+            (
+              ctx.loginIpLimiter,
+              s"login:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}",
+              MaxLoginAttemptsPerIp
+            ),
+            (ctx.loginUserLimiter, loginUserKey(credentials.username), MaxLoginAttemptsPerUser)
           )
         ) {
           answering[F, (LoginResponse, Option[CookieValueWithMeta])](req) {
@@ -212,16 +241,29 @@ object AuthRoutes {
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (change, req) =>
-        withinRateLimit[F, Unit](
-          ctx.limiter,
+        withinRateLimits[F, Unit](
           req,
           List(
-            s"password:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+            (
+              ctx.passwordIpLimiter,
+              s"password:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}",
               MaxPasswordChangeAttemptsPerIp
+            )
           )
         ) {
           answering[F, Unit](req) {
-            withIdentity(ctx.identity)(client => call(client, req)(IdentityEndpoints.changePassword, change))
+            withIdentity(ctx.identity) { client =>
+              call(client, req)(IdentityEndpoints.changePassword, change).flatTap {
+                case Right(()) =>
+                  // Security (SEC-14): revoke all active sessions for the authenticated user on password change.
+                  sessionOf[F](req).flatMap { session =>
+                    if session.principal.kind != PrincipalKind.Anonymous then
+                      ctx.store.deleteByUser(session.principal.name)
+                    else Sync[F].unit
+                  }
+                case Left(_) => Sync[F].unit
+              }
+            }
           }
         }
       }
@@ -239,12 +281,14 @@ object AuthRoutes {
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { req =>
-        withinRateLimit[F, OidcStartResponse](
-          ctx.limiter,
+        withinRateLimits[F, OidcStartResponse](
           req,
           List(
-            s"oidc:start:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+            (
+              ctx.oidcLimiter,
+              s"oidc:start:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}",
               MaxOidcStartsPerIp
+            )
           )
         ) {
           answering[F, OidcStartResponse](req) {
@@ -279,12 +323,14 @@ object AuthRoutes {
       .in(request)
       .errorOut(retryAfterHeader)
       .serverLogic[F] { (code, state, req) =>
-        withinRateLimit[F, (StatusCode, String, CookieValueWithMeta)](
-          ctx.limiter,
+        withinRateLimits[F, (StatusCode, String, CookieValueWithMeta)](
           req,
           List(
-            s"oidc:callback:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}" ->
+            (
+              ctx.oidcLimiter,
+              s"oidc:callback:ip:${ClientAddress.bucketOfCanonical(req, ctx.canonicalTrustedProxies)}",
               MaxOidcCallbacksPerIp
+            )
           )
         ) {
           answering[F, (StatusCode, String, CookieValueWithMeta)](req) {
@@ -329,9 +375,14 @@ object AuthRoutes {
           .map(cookie => onSignedIn(cookie).asRight[KuiError])
     }
 
-  private def logout[F[_]: Sync](store: SessionStore[F]): ServerEndpoint[Any, F] =
-    AuthEndpoints.logout.in(request).serverLogicSuccess[F] { req =>
-      sessionOf[F](req).flatMap(session => store.delete(session.id))
+  private def logout[F[_]: Sync](ctx: AuthContext[F]): ServerEndpoint[Any, F] =
+    AuthEndpoints.logoutWithSession.in(request).serverLogicSuccess[F] { req =>
+      for {
+        session <- sessionOf[F](req)
+        _ <- ctx.store.delete(session.id)
+        // Security (SEC-14): also purge any pending OIDC browser state and expire the session cookie.
+        _ <- ctx.oidcStates.clear(session.id)
+      } yield SessionMiddleware.clearCookie(ctx.basePath, ctx.secureCookies).valueWithMeta
     }
 
   // -----------------------------------------------------------------------------------------------
@@ -401,21 +452,20 @@ object AuthRoutes {
   private[auth] val MaxOidcStartsPerIp: Int = 20
   private[auth] val MaxOidcCallbacksPerIp: Int = 20
 
-  /** Runs `action` only while every key in `limits` is still under its own budget for this window, and
-    * answers `429 KUI-AUTH-RATE-LIMITED` the moment one of them is not. Each key is charged in order and the
-    * chain stops at the first refusal, so a caller who is already over one budget does not also spend a token
-    * out of the other.
+  /** Runs `action` only while every `(limiter, key, limit)` triple is still under its budget for this window,
+    * and answers `429 KUI-AUTH-RATE-LIMITED` the moment one of them is not. Each key is charged in order and
+    * the chain stops at the first refusal, so a caller who is already over one budget does not also spend a
+    * token out of the other.
     */
-  private def withinRateLimit[F[_]: Sync, A](
-      limiter: EdgeRateLimiter[F],
+  private def withinRateLimits[F[_]: Sync, A](
       req: ServerRequest,
-      limits: List[(String, Int)]
+      limits: List[(EdgeRateLimiter[F], String, Int)]
   )(action: => F[Either[AuthError, A]]): F[Either[AuthError, A]] =
     limits
-      .foldLeft(Option.empty[FiniteDuration].pure[F]) { (acc, limit) =>
+      .foldLeft(Option.empty[FiniteDuration].pure[F]) { (acc, entry) =>
         acc.flatMap {
           case denied @ Some(_) => denied.pure[F]
-          case None => limiter.tryAcquireWithRetryAfter(limit._1, limit._2, RateLimitWindow)
+          case None => entry._1.tryAcquireWithRetryAfter(entry._2, entry._3, RateLimitWindow)
         }
       }
       .flatMap {
