@@ -22,7 +22,7 @@
 # ------------------------------------------------------------------------------------------------
 # Stage 1: compile.
 # ------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:21-jdk AS build
+FROM eclipse-temurin:25-jdk AS build
 
 WORKDIR /src
 
@@ -45,7 +45,7 @@ RUN ./mill deployment.docker.allinone.assembly \
 # ------------------------------------------------------------------------------------------------
 # Stage 2: run. Nothing from stage 1 comes along except the jar.
 # ------------------------------------------------------------------------------------------------
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:25-jre
 
 LABEL "org.opencontainers.image.title"="kui-allinone"
 LABEL "org.opencontainers.image.description"="KUI all-in-one: the gateway and every service in one process"
