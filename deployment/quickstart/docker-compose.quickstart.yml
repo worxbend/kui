@@ -313,7 +313,7 @@ services:
   # select from.
   # ---------------------------------------------------------------------------------------------
   ksql-seed:
-    image: apicurio/apicurio-registry:3.0.6
+    image: apicurio/apicurio-registry:3.4.1
     container_name: kui-quickstart-ksql-seed
     depends_on:
       ksqldb-server:
@@ -343,7 +343,7 @@ services:
   # that wait worth anything.
   # ---------------------------------------------------------------------------------------------
   connect-seed:
-    image: apicurio/apicurio-registry:3.0.6
+    image: apicurio/apicurio-registry:3.4.1
     container_name: kui-quickstart-connect-seed
     depends_on:
       kafka-connect:
@@ -398,7 +398,7 @@ services:
   # kept in the registry, so nothing they did is lost with it.
   # ---------------------------------------------------------------------------------------------
   schema-registry:
-    image: apicurio/apicurio-registry:3.0.6
+    image: apicurio/apicurio-registry:3.4.1
     container_name: kui-quickstart-schema-registry
     environment:
       QUARKUS_PROFILE: prod
@@ -556,7 +556,7 @@ services:
     # with busybox `wget` and no `curl`, so every run of the quickstart failed here with
     # `curl: command not found` and no Avro records were ever produced. The registry image is
     # already being pulled by this same file, has bash, curl and sed, and adds no download.
-    image: apicurio/apicurio-registry:3.0.6
+    image: apicurio/apicurio-registry:3.4.1
     container_name: kui-quickstart-avro-seed
     depends_on:
       schema-registry:
