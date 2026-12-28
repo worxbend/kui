@@ -124,7 +124,7 @@ RUN pnpm exec vite build --outDir /ui && \
 #
 # Unprivileged nginx: the stock image chowns its cache directories at start-up, which `cap_drop: ALL`
 # forbids, and the container then restart-loops with an error about a directory nobody configured.
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginxinc/nginx-unprivileged:1.31-alpine
 
 COPY --from=build /ui /usr/share/nginx/html/ui
 
