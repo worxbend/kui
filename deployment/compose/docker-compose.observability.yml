@@ -38,7 +38,7 @@ services:
         condition: service_started
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.115.1
+    image: otel/opentelemetry-collector-contrib:0.167.0
     container_name: kui-otel-collector
     command: ["--config", "/etc/otel/config.yaml"]
     volumes:
