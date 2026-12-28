@@ -155,7 +155,7 @@ services:
   # does not" is a real difference between clusters, and it is the difference KUI has to render:
   # the schema screen says `not_configured` for Production and Secured rather than showing an error.
   schema-registry-dev:
-    image: confluentinc/cp-schema-registry:7.7.1
+    image: confluentinc/cp-schema-registry:8.4.1
     container_name: kui-demo-schema-registry-dev
     depends_on:
       seed-dev:
@@ -185,7 +185,7 @@ services:
   # stack that contains `kafka-avro-console-producer` -- the tool that registers a schema, learns
   # the id the registry gave it, and writes that id into the header of every record it encodes.
   seed-avro-dev:
-    image: confluentinc/cp-schema-registry:7.7.1
+    image: confluentinc/cp-schema-registry:8.4.1
     container_name: kui-demo-seed-avro-dev
     depends_on:
       schema-registry-dev:
