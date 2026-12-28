@@ -24,7 +24,7 @@ services:
   # Kafka project publishes itself, and it carries the command-line tools the seed step uses.
   # ---------------------------------------------------------------------------------------------
   kafka:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-quickstart-kafka
     ports:
       # Published so you can point your own console tools, kcat, or an IDE at the same broker.
@@ -206,7 +206,7 @@ services:
   # running something on 8083 moves it rather than losing the quickstart.
   # ---------------------------------------------------------------------------------------------
   kafka-connect:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-quickstart-kafka-connect
     ports:
       - "${KUI_QUICKSTART_BIND_ADDRESS:-127.0.0.1}:${KUI_QUICKSTART_CONNECT_PORT:-8083}:8083"
@@ -368,7 +368,7 @@ services:
   # Kafka's shell tools, so the quickstart never has to build or pull a second image.
   # ---------------------------------------------------------------------------------------------
   seed:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-quickstart-seed
     depends_on:
       kafka:
@@ -430,7 +430,7 @@ services:
   # newcomer who only ever sees dead groups has no idea which of them is the broken one.
   # ---------------------------------------------------------------------------------------------
   consumer:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-quickstart-consumer
     depends_on:
       seed:
