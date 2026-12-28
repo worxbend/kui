@@ -564,7 +564,7 @@ services:
   # publishing it means this stack and the quickstart can run side by side on one machine.
   # ===============================================================================================
   kafka:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-compose-kafka
     environment:
       CLUSTER_ID: kui-compose-000000000001
@@ -699,7 +699,7 @@ services:
   # run against and skipped. The empty-worker answer is this stack's to keep; the busy-worker answer
   # is the quickstart's. Seeding one HERE would leave the empty state covered nowhere.
   kafka-connect:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-compose-kafka-connect
     # ORDERED AFTER THE BROKER, AND THIS IS HEADROOM RATHER THAN A REPAIR -- run in both directions
     # before the line was written, because the last `depends_on` in this file to be described as a
