@@ -33,7 +33,7 @@ name: kui-demo
 # more than a demonstration's eight topics and a few hundred messages will ever need.
 # -------------------------------------------------------------------------------------------------
 x-kafka-common: &kafka-common
-  image: apache/kafka:4.3.1
+  image: apache/kafka:4.4.0
   restart: unless-stopped
   environment: &kafka-common-env
     KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
@@ -100,7 +100,7 @@ services:
   # and the secured one is a third, smaller shape again. Switching clusters in KUI therefore shows
   # you something, which is the entire point of running three.
   seed-dev:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-seed-dev
     depends_on:
       kafka-dev:
@@ -122,7 +122,7 @@ services:
   # session open, and a seed job exits. The two states look completely different on a consumer-groups
   # screen, and a reader who only ever sees dead groups cannot tell which of them is the broken one.
   consumer-dev:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-consumer-dev
     depends_on:
       seed-dev:
@@ -303,7 +303,7 @@ services:
   # wait-for-brokers.sh waits for all three to be registered AND for a three-replica topic to be
   # accepted. Everything that touches this cluster waits for this service to exit successfully.
   kafka-prod-ready:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-kafka-prod-ready
     depends_on:
       kafka-prod-1: { condition: service_healthy }
@@ -319,7 +319,7 @@ services:
     restart: "no"
 
   seed-prod:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-seed-prod
     depends_on:
       kafka-prod-ready:
@@ -342,7 +342,7 @@ services:
     restart: "no"
 
   consumer-prod:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-consumer-prod
     depends_on:
       seed-prod:
@@ -422,7 +422,7 @@ services:
 
   # Creates the SCRAM user KUI authenticates as, then seeds the same data as the other two clusters.
   seed-secured:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-seed-secured
     depends_on:
       kafka-secured:
@@ -444,7 +444,7 @@ services:
     restart: "no"
 
   consumer-secured:
-    image: apache/kafka:4.3.1
+    image: apache/kafka:4.4.0
     container_name: kui-demo-consumer-secured
     depends_on:
       seed-secured:
