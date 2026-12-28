@@ -648,7 +648,7 @@ services:
   # (ADR-014 Amendment 1); it is the same image the quickstart already pulls, so this adds no
   # download to a machine that has run either.
   schema-registry:
-    image: apicurio/apicurio-registry:3.0.6
+    image: apicurio/apicurio-registry:3.4.1
     container_name: kui-compose-schema-registry
     environment:
       QUARKUS_PROFILE: prod
