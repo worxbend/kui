@@ -86,7 +86,7 @@ RUN pnpm exec storybook build --output-dir /storybook --quiet
 # `nginx-unprivileged` runs as uid 101 throughout and keeps its temporary paths under `/tmp`, so it
 # needs no capability at all. It also cannot bind below port 1024, which is why this listens on
 # 8081.
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+FROM nginxinc/nginx-unprivileged:1.31-alpine
 
 # Storybook is a single-page application: it routes on the fragment and the path, so a deep link to
 # one story must be answered with `index.html` rather than a 404. Without this, every link anybody
